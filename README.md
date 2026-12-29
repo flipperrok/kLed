@@ -4,6 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-30d158.svg)](LICENSE)
 [![Gateway firmware](https://img.shields.io/badge/gateway%20firmware-v2.8.1-ff9f0a.svg)](firmware/kled_gateway)
 [![Docker](https://img.shields.io/badge/docker-compose-0a84ff.svg)](docker-compose.yml)
+[![Docker Hub](https://img.shields.io/docker/v/flipperrok/kled?label=docker%20hub&color=0a84ff)](https://hub.docker.com/r/flipperrok/kled)
 
 **Self-hosted web controller + ESP32 Wi‑Fi ↔ BLE gateway** for **PixelJoy LED matrix panels** (`64×16`, `AC6951C`, tested on `P0AE_E721`, firmware `1.8.9`).
 
@@ -24,11 +25,28 @@ Browser / PWA  ──►  kLed Docker container (:8088, embedded BLE bridge)  �
 
 The BLE bridge that talks to the ESP32 gateway is **built into the container** (`BLE_BRIDGE_URL=embedded`) — there is nothing else to run on the host.
 
+**Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
+
+```bash
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.14.0
+docker run -d --name kled --restart unless-stopped \
+  -p 8088:8080 \
+  -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
+  -e TZ=Etc/UTC \
+  --add-host=host.docker.internal:host-gateway \
+  -v "$PWD/data:/data" \
+  flipperrok/kled:latest
+```
+
+**Or build from source with Docker Compose:**
+
 ```bash
 git clone https://github.com/flipperrok/kLed.git
 cd kLed
 docker compose up -d --build
 ```
+
+If you cloned the repo and prefer the prebuilt image over a local build: `docker compose pull && docker compose up -d` (the compose file references `flipperrok/kled:latest`; override with `KLED_IMAGE=...`).
 
 Open **<http://localhost:8088>** (the external port is set by `KLED_PORT`, default `8088`).
 

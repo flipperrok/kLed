@@ -1,6 +1,7 @@
 name: kled
 services:
   web:
+    image: ${KLED_IMAGE:-flipperrok/kled:latest}
     build: .
     container_name: kled
     restart: unless-stopped

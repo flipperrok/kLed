@@ -3,6 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/flipperrok/kLed?color=0071e3)](https://github.com/flipperrok/kLed/releases)
 [![License](https://img.shields.io/badge/license-MIT-30d158.svg)](LICENSE)
 [![Gateway firmware](https://img.shields.io/badge/gateway%20firmware-v2.8.1-ff9f0a.svg)](firmware/kled_gateway)
+[![Docker Hub](https://img.shields.io/docker/v/flipperrok/kled?label=docker%20hub&color=0a84ff)](https://hub.docker.com/r/flipperrok/kled)
 
 Самодостаточная веб‑панель управления и прошивка **ESP32 BLE‑шлюза** для гибких светодиодных матриц **PixelJoy** (`64×16`, чип `AC6951C`, проверено на `P0AE_E721`, прошивка `1.8.9`).
 
@@ -23,11 +24,27 @@
 
 Мост для работы с ESP32‑шлюзом **уже встроен внутрь контейнера** (`BLE_BRIDGE_URL=embedded`) — запускать отдельные скрипты на хосте не нужно.
 
+**Готовый образ из Docker Hub** (`linux/amd64` + `linux/arm64`, публичный — вход не нужен):
+
+```bash
+docker pull flipperrok/kled:latest        # или зафиксировать релиз: flipperrok/kled:v0.14.0
+docker run -d --name kled --restart unless-stopped \
+  -p 8088:8080 \
+  -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
+  --add-host=host.docker.internal:host-gateway \
+  -v "$PWD/data:/data" \
+  flipperrok/kled:latest
+```
+
+**Или сборка из исходников через Docker Compose:**
+
 ```bash
 git clone https://github.com/flipperrok/kLed.git
 cd kLed
 docker compose up -d --build
 ```
+
+Если репозиторий уже склонирован и хочется использовать готовый образ, а не собирать локально: `docker compose pull && docker compose up -d` (в compose указан `flipperrok/kled:latest`, можно переопределить через `KLED_IMAGE=...`).
 
 Откройте **<http://localhost:8088>** (внешний порт задаётся переменной `KLED_PORT`, по умолчанию `8088`).
 Все пользовательские настройки, коллекция пиксель‑арта, события, будильники, плейлист, MQTT и адрес шлюза сохраняются в `./data` (`/data` внутри контейнера).
