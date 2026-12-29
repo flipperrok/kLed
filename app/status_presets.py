@@ -28,6 +28,14 @@ POMODORO_STATUS_S = 3.0
 POMODORO_STATUS_AT_S = POMODORO_CYCLE_S - POMODORO_STATUS_S
 POMODORO_TEXT_DEFAULT = "ЗАНЯТ"
 POMODORO_TEXT_MAX = 9
+PRESET_TEXT_EN = {"busy": "BUSY", "call": "MEETING", "free": "FREE", "busy_timer": "BUSY"}
+PRESET_TEXT_RU = {"busy": "ЗАНЯТ", "call": "ЗВОНОК", "free": "СВОБОДЕН", "busy_timer": "ЗАНЯТ"}
+
+
+def preset_text(pid: str, lang: str = "en") -> str:
+    """Localized LED-panel label for a status preset (English default, Russian only on selection)."""
+    tbl = PRESET_TEXT_RU if str(lang or "en").strip().lower() == "ru" else PRESET_TEXT_EN
+    return tbl.get(pid, tbl["busy"])
 ALL_DEFS = PERSISTENT + [TIMED]
 DEF_BY_ID = {d["id"]: d for d in ALL_DEFS}
 

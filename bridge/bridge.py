@@ -1341,6 +1341,22 @@ async def gateway_sync_alarms(payload: dict):
         return {"ok": True, "synced": False}
 
 
+@app.post("/gateway/lang")
+async def gateway_set_lang(payload: dict):
+    lang = "ru" if str((payload or {}).get("lang") or "en").strip().lower() == "ru" else "en"
+    url = gateway_url()
+    if not url:
+        return {"ok": True, "lang": lang, "synced": False}
+    if gateway_client.base_url != url:
+        gateway_client.set_url(url)
+    try:
+        res = await gateway_client.call("set_lang", timeout=6.0, lang=lang)
+        return {"ok": True, "lang": res.get("lang", lang) if isinstance(res, dict) else lang, "synced": True}
+    except Exception as e:  # noqa: BLE001
+        log.debug("gateway set_lang deferred: %s", e)
+        return {"ok": True, "lang": lang, "synced": False}
+
+
 @app.post("/gateway/transport")
 async def gateway_set_transport(req: GatewayTransportReq):
     """Switch transport immediately; BLE reconnect runs in the background."""

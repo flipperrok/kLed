@@ -407,17 +407,20 @@ def _draw_center(d, text, font, fill, x0=0, width=W, yoff=0):
     d.text((x, y), text, font=font, fill=fill)
 
 
-def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False) -> Image.Image:
+def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False, lang: str = "en") -> Image.Image:
     img = Image.new("RGB", (W, H), BLACK)
     accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
     ic = _icon_14(event.get("icon") or "gift", accent)
     img.paste(ic, (1, 1), ic)
+    ru = str(lang or "en").strip().lower() == "ru"
     if days < 0:
-        txt = "ПРОШЛО"
+        txt = "ПРОШЛО" if ru else "PASSED"
     elif days == 0 and target_today:
-        txt = "СЕГОДНЯ!"
-    else:
+        txt = "СЕГОДНЯ!" if ru else "TODAY!"
+    elif ru:
         txt = f"{days} дн." if days % 10 not in (1,) or days % 100 == 11 else f"{days} день"
+    else:
+        txt = f"{days} d."
     fkey = kfonts.normalize_font(cfg.get("font"))
     mask = kfonts.fit_strip_mask(txt, font_key=fkey, max_w=47, panel_h=H, max_size=14)
     if mask.width > 47 and fkey != "pixel":
@@ -581,7 +584,7 @@ def _draw_sparkles_around_text(im: Image.Image, t_sec: float, mask: Image.Image,
             _add_px(px, sx, sy, c[0] * k, c[1] * k, c[2] * k)
 
 
-def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True) -> dict:
+def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en") -> dict:
     """Title-only GIF used after the live per-second '< 24h' countdown interval."""
     title_s = event_title_duration(event, cfg)
     frames = _event_title_frames(event, cfg, title_s)
@@ -602,14 +605,15 @@ def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True)
         "frames": len(frames),
         "interval_ms": iv,
         "total_s": total_s,
-        "label": f"событие «{event.get('name') or ''}»",
+        "label": f"событие «{event.get('name') or ''}»" if str(lang or "en").strip().lower() == "ru" else f"event “{event.get('name') or ''}”",
     }
 
 
-def build_event_celebrate_media(event: dict, cfg: dict) -> dict:
+def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dict:
     """Салют 1 (event arrived!): full-screen fireworks bursts <-> crisp event title with sparkles."""
+    ru = str(lang or "en").strip().lower() == "ru"
     accent = _rgb(event.get("color") or cfg.get("color"), (255, 210, 60))
-    title = (event.get("name") or "").strip() or "Праздник!"
+    title = (event.get("name") or "").strip() or ("Праздник!" if ru else "Holiday!")
     iv = EVENT_FIREWORK_MS
 
     # Part 1: 44 frames (3.52 s) of seamless full-screen multi-rocket fireworks (2 * 1.76 s period)
@@ -655,7 +659,7 @@ def build_event_celebrate_media(event: dict, cfg: dict) -> dict:
         "interval_ms": iv,
         "total_s": total_s,
         "phase": "celebrate",
-        "label": f"событие «{title}» · салют!",
+        "label": f"событие «{title}» · салют!" if ru else f"event “{title}” · fireworks!",
     }
 
 
@@ -701,11 +705,12 @@ def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Im
     return frames
 
 
-def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False) -> dict:
+def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False, lang: str = "en") -> dict:
     now = now or datetime.now()
+    ru = str(lang or "en").strip().lower() == "ru"
     phase, val = event_phase(event, now)
     if phase == "celebrate":
-        return build_event_celebrate_media(event, cfg)
+        return build_event_celebrate_media(event, cfg, lang)
     count_s = float(max(EVENT_MIN_SCREEN_S, min(60, int(cfg.get("duration", EVENT_MIN_SCREEN_S)))))
     title_s = event_title_duration(event, cfg)
     title_scrolls = event_title_mask(cfg, event.get("name") or "").width > W
@@ -738,11 +743,11 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
             "title_s": title_s,
             "days": 0,
             "phase": "countdown",
-            "label": f"событие «{event['name']}» · {hh:02d}:{mm:02d}:{ss:02d}",
+            "label": f"событие «{event['name']}» · {hh:02d}:{mm:02d}:{ss:02d}" if ru else f"event “{event['name']}” · {hh:02d}:{mm:02d}:{ss:02d}",
         }
 
     days = val
-    a = _event_days_frame(event, cfg, days, False)
+    a = _event_days_frame(event, cfg, days, False, lang)
     n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
     frames = [a] * n_count
     bframes = _event_title_frames(event, cfg, title_s)
@@ -764,10 +769,15 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     else:
         total_s = len(frames) * EVENT_FRAME_MS / 1000.0
     sprite = _sprite_png(frames)
-    day_label = "прошло" if days < 0 else f"{days} дн."
+    if ru:
+        day_label = "прошло" if days < 0 else f"{days} дн."
+        ev_label = f"событие «{event['name']}» · {day_label}"
+    else:
+        day_label = "passed" if days < 0 else f"{days} d."
+        ev_label = f"event “{event['name']}” · {day_label}"
     return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": EVENT_FRAME_MS,
             "total_s": total_s, "count_s": count_s, "title_s": title_s, "days": days,
-            "phase": phase, "label": f"событие «{event['name']}» · {day_label}"}
+            "phase": phase, "label": ev_label}
 
 
 # =========================================================================== reminders

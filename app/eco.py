@@ -137,49 +137,56 @@ def _get_json(url: str, timeout: float = 8.0):
     return r.json()
 
 
-def classify_aqi(eaqi: Optional[int]) -> tuple[str, str, tuple[int, int, int]]:
+def _is_ru(lang: str) -> bool:
+    return str(lang or "en").strip().lower() == "ru"
+
+
+def classify_aqi(eaqi: Optional[int], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    ru = _is_ru(lang)
     if eaqi is None:
-        return ("Нет данных", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
     v = int(eaqi)
     if v <= 25:
-        return ("Отличный", "ЧИСТО", COL_GREEN)
+        return ("Отличный" if ru else "Excellent", "ЧИСТО" if ru else "CLEAN", COL_GREEN)
     if v <= 50:
-        return ("Хороший", "НОРМА", COL_GREEN)
+        return ("Хороший" if ru else "Good", "НОРМА" if ru else "GOOD", COL_GREEN)
     if v <= 75:
-        return ("Умеренный", "УМЕР.", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "УМЕР." if ru else "MOD.", COL_YELLOW)
     if v <= 100:
-        return ("Средний", "СРЕДН.", COL_ORANGE)
-    return ("Плохой", "СМОГ", COL_RED)
+        return ("Средний" if ru else "Fair", "СРЕДН." if ru else "FAIR", COL_ORANGE)
+    return ("Плохой" if ru else "Poor", "СМОГ" if ru else "POOR", COL_RED)
 
 
-def classify_uv(uv: Optional[float]) -> tuple[str, str, tuple[int, int, int]]:
+def classify_uv(uv: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    ru = _is_ru(lang)
     if uv is None:
-        return ("Нет данных", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
     v = float(uv)
     if v < 3.0:
-        return ("Низкий", "НИЗК.", COL_GREEN)
+        return ("Низкий" if ru else "Low", "НИЗК." if ru else "LOW", COL_GREEN)
     if v < 6.0:
-        return ("Умеренный", "УМЕР.", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "УМЕР." if ru else "MOD.", COL_YELLOW)
     if v < 8.0:
-        return ("Высокий", "ВЫСОК.", COL_ORANGE)
-    return ("Опасный", "ОПАСНО", COL_RED)
+        return ("Высокий" if ru else "High", "ВЫСОК." if ru else "HIGH", COL_ORANGE)
+    return ("Опасный" if ru else "Extreme", "ОПАСНО" if ru else "EXTREME", COL_RED)
 
 
-def classify_kp(kp: Optional[float]) -> tuple[str, str, tuple[int, int, int]]:
+def classify_kp(kp: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    ru = _is_ru(lang)
     if kp is None:
-        return ("Нет данных", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
     v = float(kp)
     if v < 4.0:
-        return ("Спокойно", "НОРМА", COL_GREEN)
+        return ("Спокойно" if ru else "Quiet", "НОРМА" if ru else "QUIET", COL_GREEN)
     if v < 5.0:
-        return ("Возмущённо", "ВОЗМУЩ", COL_YELLOW)
+        return ("Возмущённо" if ru else "Unsettled", "ВОЗМУЩ" if ru else "UNSET.", COL_YELLOW)
     if v < 6.0:
-        return ("Магнитная буря G1", "БУРЯ G1", COL_ORANGE)
+        return ("Магнитная буря G1" if ru else "Storm G1", "БУРЯ G1" if ru else "G1", COL_ORANGE)
     if v < 7.0:
-        return ("Магнитная буря G2", "БУРЯ G2", COL_RED)
+        return ("Магнитная буря G2" if ru else "Storm G2", "БУРЯ G2" if ru else "G2", COL_RED)
     if v < 8.0:
-        return ("Сильная буря G3", "БУРЯ G3", COL_RED)
-    return ("Шторм G4+", "БУРЯ G4", COL_RED)
+        return ("Сильная буря G3" if ru else "Strong storm G3", "БУРЯ G3" if ru else "G3", COL_RED)
+    return ("Шторм G4+" if ru else "Storm G4+", "БУРЯ G4" if ru else "G4+", COL_RED)
 
 
 def _fetch_air_sync(lat: float, lon: float) -> dict:
@@ -227,7 +234,8 @@ def _fetch_kp_sync() -> Optional[float]:
     return None
 
 
-def _fetch_all_sync(city: dict) -> dict:
+def _fetch_all_sync(city: dict, lang: str = "en") -> dict:
+    ru = _is_ru(lang)
     lat = float(city.get("lat", 55.7558))
     lon = float(city.get("lon", 37.6173))
     now = time.time()
@@ -259,12 +267,13 @@ def _fetch_all_sync(city: dict) -> dict:
     if air["eaqi"] is None and kp_val is None and air_err:
         raise RuntimeError(air_err)
 
-    aqi_title, aqi_short, _ = classify_aqi(air["eaqi"])
-    uv_title, uv_short, _ = classify_uv(air["uv"])
-    kp_title, kp_short, _ = classify_kp(kp_val)
+    aqi_title, aqi_short, _ = classify_aqi(air["eaqi"], lang)
+    uv_title, uv_short, _ = classify_uv(air["uv"], lang)
+    kp_title, kp_short, _ = classify_kp(kp_val, lang)
     return {
         "fetched_at": now,
-        "city": {"name": city.get("name", "Москва"), "country": city.get("country", ""), "lat": lat, "lon": lon},
+        "lang": "ru" if ru else "en",
+        "city": {"name": city.get("name", "Москва" if ru else "Moscow"), "country": city.get("country", ""), "lat": lat, "lon": lon},
         "eaqi": air["eaqi"],
         "us_aqi": air["us_aqi"],
         "aqi_label": aqi_title,
@@ -281,8 +290,10 @@ def _fetch_all_sync(city: dict) -> dict:
     }
 
 
-async def get_summary(city: dict, force: bool = False) -> dict:
-    ck = f"{float(city.get('lat', 55.7558)):.3f},{float(city.get('lon', 37.6173)):.3f}"
+async def get_summary(city: dict, force: bool = False, lang: str = "en") -> dict:
+    lang = "ru" if _is_ru(lang) else "en"
+    ru = lang == "ru"
+    ck = f"{float(city.get('lat', 55.7558)):.3f},{float(city.get('lon', 37.6173)):.3f}|{lang}"
     now = time.time()
     with _lock:
         ent = _cache.get(ck)
@@ -293,20 +304,22 @@ async def get_summary(city: dict, force: bool = False) -> dict:
         d["stale"] = True
         return d
     try:
-        data = await asyncio.to_thread(_fetch_all_sync, city)
+        data = await asyncio.to_thread(_fetch_all_sync, city, lang)
     except Exception:  # noqa: BLE001
         if ent and ent.get("data"):
             d = dict(ent["data"])
             d["stale"] = True
             return d
         # Safe offline fallback so panel/UI never breaks without internet
+        no_net = "Нет сети" if ru else "No network"
         return {
             "fetched_at": now,
-            "city": {"name": city.get("name", "Москва"), "country": city.get("country", "")},
-            "eaqi": None, "us_aqi": None, "aqi_label": "Нет сети", "aqi_short": "—",
+            "lang": lang,
+            "city": {"name": city.get("name", "Москва" if ru else "Moscow"), "country": city.get("country", "")},
+            "eaqi": None, "us_aqi": None, "aqi_label": no_net, "aqi_short": "—",
             "pm2_5": None, "pm10": None,
-            "uv": None, "uv_label": "Нет сети", "uv_short": "—",
-            "kp": None, "kp_label": "Нет сети", "kp_short": "—",
+            "uv": None, "uv_label": no_net, "uv_short": "—",
+            "kp": None, "kp_label": no_net, "kp_short": "—",
             "stale": True,
         }
     with _lock:
@@ -316,7 +329,7 @@ async def get_summary(city: dict, force: bool = False) -> dict:
 
 def summary_key(s: dict) -> str:
     c = s.get("city") or {}
-    return "|".join(str(x) for x in (c.get("lat"), c.get("lon"), s.get("eaqi"), s.get("pm2_5"), s.get("uv"), s.get("kp")))
+    return "|".join(str(x) for x in (c.get("lat"), c.get("lon"), s.get("eaqi"), s.get("pm2_5"), s.get("uv"), s.get("kp"), s.get("lang", "en")))
 
 
 def _screen_aqi(summary: dict, step: int) -> Image.Image:
@@ -324,7 +337,7 @@ def _screen_aqi(summary: dict, step: int) -> Image.Image:
     px = im.load()
     eaqi = summary.get("eaqi")
     pm = summary.get("pm2_5")
-    _, _, col = classify_aqi(eaqi)
+    _, _, col = classify_aqi(eaqi, summary.get("lang", "en"))
     hi = (min(255, col[0] + 95), min(255, col[1] + 40), min(255, col[2] + 65))
     st_col = (max(20, col[0] // 2), max(40, int(col[1] * 0.65)), max(20, col[2] // 2))
     leaf = (
@@ -371,7 +384,7 @@ def _screen_uv(summary: dict, step: int) -> Image.Image:
     im = Image.new("RGB", (W, H), BLACK)
     px = im.load()
     uv = summary.get("uv")
-    _, short, col = classify_uv(uv)
+    _, short, col = classify_uv(uv, summary.get("lang", "en"))
     cx, cy = 8, 8
     for dy in range(-3, 4):
         for dx in range(-3, 4):
@@ -385,7 +398,10 @@ def _screen_uv(summary: dict, step: int) -> Image.Image:
         k = 0.52 + 0.48 * (0.5 + 0.5 * math.sin(ang + (0.0 if idx < 4 else math.pi)))
         px[cx + dx, cy + dy] = (int(col[0] * k), int(col[1] * k), int(col[2] * k))
 
-    l1 = f"УФ {uv:.1f}" if uv is not None else "УФ —"
+    if summary.get("lang") == "ru":
+        l1 = f"УФ {uv:.1f}" if uv is not None else "УФ —"
+    else:
+        l1 = f"UV {uv:.1f}" if uv is not None else "UV —"
     draw_5x6(im, 19, 1, l1, col)
     draw_5x6(im, 19, 9, short, (214, 210, 184))
     return im
@@ -395,7 +411,7 @@ def _screen_kp(summary: dict, step: int) -> Image.Image:
     im = Image.new("RGB", (W, H), BLACK)
     px = im.load()
     kp = summary.get("kp")
-    _, _, col = classify_kp(kp)
+    _, _, col = classify_kp(kp, summary.get("lang", "en"))
     # 7x7 Earth centered at (8, 8) + pulsing magnetosphere arcs inside x=2..14, y=3..13
     for dy in range(-3, 4):
         for dx in range(-3, 4):
@@ -445,10 +461,14 @@ def build_media_from_summary(summary: dict) -> dict:
         sp.paste(fr, (i * W, 0))
     buf = io.BytesIO()
     sp.save(buf, "PNG")
-    city_nm = (summary.get("city") or {}).get("name") or "Город"
+    ru = summary.get("lang") == "ru"
+    city_nm = (summary.get("city") or {}).get("name") or ("Город" if ru else "City")
     eaqi = summary.get("eaqi")
     kp = summary.get("kp")
-    label = f"экология · {city_nm} · AQI {eaqi if eaqi is not None else '—'} · Kp {kp if kp is not None else '—'}"
+    if ru:
+        label = f"экология · {city_nm} · AQI {eaqi if eaqi is not None else '—'} · Kp {kp if kp is not None else '—'}"
+    else:
+        label = f"ecology · {city_nm} · AQI {eaqi if eaqi is not None else '—'} · Kp {kp if kp is not None else '—'}"
     return {
         "gif": gif,
         "sprite": buf.getvalue(),

@@ -100,7 +100,7 @@
 #define KLED_BG_TASK_CORE 1
 #endif
 
-#define FW_VERSION "2.8.0"
+#define FW_VERSION "2.8.1"
 #define BLE_CMD_SHAKE_FIRST 0x00
 #define BLE_CMD_SHAKE_SECOND 0x01
 #define BLE_CMD_SEND_TIME 0x01
@@ -121,6 +121,7 @@ Preferences prefs;
 static String g_wifiSsid;
 static String g_wifiPass;
 static bool g_wifiFromNvs = false;
+static String g_uiLang = "en";
 static bool g_apActive = false;
 static String g_apSsid;
 static uint32_t g_apStopAtMs = 0;
@@ -149,6 +150,7 @@ struct EinkSnapshot {
   char bleAddr[24] = {0};
   char mac[24] = {0};
   char autoTip[32] = {0};
+  char lang[4] = "en";
 };
 #if KLED_HAS_DISPLAY
 static portMUX_TYPE einkMux = portMUX_INITIALIZER_UNLOCKED;
@@ -408,6 +410,7 @@ static void buildStatus(JsonDocument &d) {
   d["rssi"] = wifiOk ? WiFi.RSSI() : 0;
   d["wifi_configured"] = (g_wifiSsid.length() > 0);
   if (g_apActive) d["setup_ap"] = g_apSsid;
+  d["lang"] = g_uiLang;
   d["adopted"] = adoptedNow();
   d["scanning"] = g_scanning;
   d["ota"] = true;
@@ -540,6 +543,12 @@ static void saveWifiToNvs(const String &ssid, const String &pass) {
   prefs.end();
 }
 
+static void saveLangToNvs(const String &lang) {
+  prefs.begin("kled", false);
+  prefs.putString("lang", lang);
+  prefs.end();
+}
+
 static void loadNvsState() {
   prefs.begin("kled", true);
   savedPanel.autoAllowed = prefs.getBool("p_auto", false);
@@ -551,7 +560,9 @@ static void loadNvsState() {
   String al = prefs.getString("alarms", "");
   String nvsSsid = prefs.getString("w_ssid", "");
   String nvsPass = prefs.getString("w_pass", "");
+  String nvsLang = prefs.getString("lang", "en");
   prefs.end();
+  g_uiLang = (nvsLang == "ru") ? "ru" : "en";
   if (isConfiguredWifiSsid(nvsSsid)) {
     g_wifiSsid = nvsSsid;
     g_wifiPass = nvsPass;
@@ -2098,6 +2109,17 @@ static void handleCommand(String text) {
     res["id"] = id;
     res["ok"] = true;
     sendJson(res);
+  } else if (op == "set_lang") {
+    String lg = doc["lang"].is<const char *>() ? String(doc["lang"].as<const char *>()) : String("en");
+    lg.trim();
+    lg.toLowerCase();
+    g_uiLang = (lg == "ru") ? "ru" : "en";
+    saveLangToNvs(g_uiLang);
+    JsonDocument res;
+    res["id"] = id;
+    res["ok"] = true;
+    res["lang"] = g_uiLang;
+    sendJson(res);
   } else if (op == "epoch") {
     epochUnixMs = (uint64_t)(doc["ms"] | 0.0);
     epochSetAt = millis();
@@ -2194,19 +2216,22 @@ static bool isApClient() {
 }
 
 static const char kWifiPortalHtml[] PROGMEM = R"KLEDHTML(<!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>kLed · Настройка Wi‑Fi шлюза</title>
+<title>kLed · Wi-Fi Setup</title>
 <style>
 :root{color-scheme:dark;--bg:#0b0d12;--card:#141821;--line:#252b39;--txt:#f2f4f8;--sub:#9aa3b5;--acc:#0a84ff;--ok:#30d158;--err:#ff453a}
 *{box-sizing:border-box}
 body{margin:0;padding:18px;font-family:-apple-system,system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);display:flex;justify-content:center}
 .wrap{width:100%;max-width:420px}
-.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
 .brand{font-size:19px;font-weight:700;letter-spacing:-.01em}
+.hright{display:flex;align-items:center;gap:8px}
 .ver{font-size:12px;color:var(--sub);font-family:ui-monospace,monospace;background:var(--card);border:1px solid var(--line);padding:3px 8px;border-radius:99px}
+.langbtn{font-size:11px;font-weight:700;padding:4px 8px;border-radius:8px;background:var(--card);border:1px solid var(--line);color:var(--sub);cursor:pointer}
+.langbtn.on{background:var(--acc);border-color:var(--acc);color:#fff}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px}
 .lbl{display:block;font-size:12px;color:var(--sub);margin-bottom:6px;text-transform:uppercase;letter-spacing:.05em}
 input[type=text],input[type=password]{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--line);background:#0d1017;color:var(--txt);font-size:15px;outline:none}
@@ -2231,62 +2256,105 @@ button:disabled{opacity:.55;cursor:default}
 <body>
 <div class="wrap">
   <div class="head">
-    <div class="brand">kLed · BLE-шлюз</div>
-    <span class="ver" id="chipVer">ESP32</span>
+    <div class="brand" id="brandTxt">kLed · BLE Gateway</div>
+    <div class="hright">
+      <button type="button" class="langbtn" id="langEn" onclick="setLang('en')">EN</button>
+      <button type="button" class="langbtn" id="langRu" onclick="setLang('ru')">RU</button>
+      <span class="ver" id="chipVer">ESP32</span>
+    </div>
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:4px">
-      <span class="lbl" style="margin:0">Сети Wi‑Fi (2.4 ГГц)</span>
-      <button type="button" id="scanBtn" style="padding:6px 11px;font-size:12.5px">Обновить</button>
+      <span class="lbl" id="netLbl" style="margin:0">Wi-Fi networks (2.4 GHz)</span>
+      <button type="button" id="scanBtn" style="padding:6px 11px;font-size:12.5px">Refresh</button>
     </div>
-    <div class="hint" id="curState">Ищу доступные сети 2.4 ГГц…</div>
+    <div class="hint" id="curState">Scanning for 2.4 GHz networks…</div>
     <div class="nets" id="netList"></div>
   </div>
   <form class="card" id="wfForm">
     <div class="field">
-      <label class="lbl" for="ssid">Название сети (SSID · только 2.4 ГГц)</label>
-      <input id="ssid" type="text" maxlength="32" placeholder="Выберите выше или введите вручную" autocomplete="off" required>
+      <label class="lbl" for="ssid" id="ssidLbl">Network name (SSID · 2.4 GHz only)</label>
+      <input id="ssid" type="text" maxlength="32" placeholder="Pick above or type manually" autocomplete="off" required>
     </div>
     <div class="field">
-      <label class="lbl" for="pass">Пароль Wi‑Fi</label>
+      <label class="lbl" for="pass" id="passLbl">Wi-Fi password</label>
       <div class="row">
-        <input id="pass" type="password" maxlength="64" placeholder="Оставьте пустым для открытой сети" autocomplete="off">
-        <button type="button" id="eyeBtn" title="Показать пароль" style="padding:11px 12px">Показать</button>
+        <input id="pass" type="password" maxlength="64" placeholder="Leave empty for an open network" autocomplete="off">
+        <button type="button" id="eyeBtn" title="Show password" style="padding:11px 12px">Show</button>
       </div>
     </div>
-    <button type="submit" class="pri" id="saveBtn">Сохранить и подключить</button>
+    <button type="submit" class="pri" id="saveBtn">Save &amp; connect</button>
     <div class="msg" id="msgBox"></div>
   </form>
-  <div class="hint" style="text-align:center">ESP32 поддерживает только диапазон <b>2.4 ГГц</b>. После подключения запишите полученный IP‑адрес и укажите его в <b>kLed → Настройки → Шлюз BLE</b>.</div>
+  <div class="hint" id="footHint" style="text-align:center">ESP32 supports <b>2.4 GHz</b> only. After connecting, note the IP address and enter it in <b>kLed → Settings → BLE Gateway</b>.</div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
-$('eyeBtn').onclick=()=>{const p=$('pass');const s=p.type==='password';p.type=s?'text':'password';$('eyeBtn').textContent=s?'Скрыть':'Показать';};
+let LANG='en';
+const TXT={
+  en:{brand:'kLed · BLE Gateway',netLbl:'Wi-Fi networks (2.4 GHz)',refresh:'Refresh',scanning:'Scanning for 2.4 GHz networks…',
+      ssidLbl:'Network name (SSID · 2.4 GHz only)',ssidPh:'Pick above or type manually',passLbl:'Wi-Fi password',passPh:'Leave empty for an open network',
+      show:'Show',hide:'Hide',save:'Save & connect',connecting:'Connecting to ',foot:'ESP32 supports <b>2.4 GHz</b> only. After connecting, note the IP address and enter it in <b>kLed → Settings → BLE Gateway</b>.',
+      connectedTo:'Connected to <b>',savedNet:'Saved network “',noLink:'” (no link). Pick a network:',pickNet:'Pick a 2.4 GHz network from the list:',open:' (open)',noNets:'No networks found — click “Refresh” or type the SSID manually.',scanFail:'Could not fetch networks — type the SSID manually.',
+      done:'Done! Gateway connected to Wi-Fi.<span class="ip">IP: ',hintIp:'</span>Enter this address in <b>kLed → Settings → BLE Gateway</b> (also available as <code>http://',hintHost:'</code>). The setup access point will turn off shortly.',
+      failConn:'Could not connect. Check the password and that the network runs on 2.4 GHz.',savedSwitching:'Settings saved — gateway is switching to your Wi-Fi network. Check its new IP in the router or at kled-gateway.local.',dbm:' dBm'},
+  ru:{brand:'kLed · BLE-шлюз',netLbl:'Сети Wi‑Fi (2.4 ГГц)',refresh:'Обновить',scanning:'Сканирую эфир 2.4 ГГц…',
+      ssidLbl:'Название сети (SSID · только 2.4 ГГц)',ssidPh:'Выберите выше или введите вручную',passLbl:'Пароль Wi‑Fi',passPh:'Оставьте пустым для открытой сети',
+      show:'Показать',hide:'Скрыть',save:'Сохранить и подключить',connecting:'Подключаюсь к ',foot:'ESP32 поддерживает только диапазон <b>2.4 ГГц</b>. После подключения запишите полученный IP‑адрес и укажите его в <b>kLed → Настройки → Шлюз BLE</b>.',
+      connectedTo:'Сейчас подключён к <b>',savedNet:'Сохранена сеть «',noLink:'» (нет связи). Выберите сеть:',pickNet:'Выберите сеть 2.4 ГГц из списка:',open:' (открытая)',noNets:'Сети не найдены — нажмите «Обновить» или впишите SSID вручную.',scanFail:'Не удалось получить список сетей — впишите SSID вручную.',
+      done:'Готово! Шлюз подключён к Wi‑Fi.<span class="ip">IP: ',hintIp:'</span>Введите этот адрес в <b>kLed → Настройки → Шлюз BLE</b> (также доступен как <code>http://',hintHost:'</code>). Точка доступа сейчас выключится.',
+      failConn:'Не удалось подключиться. Проверьте пароль и что выбранная сеть работает на 2.4 ГГц.',savedSwitching:'Настройки сохранены — шлюз переключается в домашнюю сеть Wi‑Fi. Посмотрите его новый IP в роутере или по адресу kled-gateway.local.',dbm:' дБм'}
+};
+function T(k){return (TXT[LANG]&&TXT[LANG][k])||TXT.en[k]||'';}
+function applyLangUI(){
+  document.documentElement.lang=LANG;
+  $('langEn').className='langbtn'+(LANG==='en'?' on':'');
+  $('langRu').className='langbtn'+(LANG==='ru'?' on':'');
+  $('brandTxt').textContent=T('brand');
+  $('netLbl').textContent=T('netLbl');
+  $('scanBtn').textContent=T('refresh');
+  $('ssidLbl').textContent=T('ssidLbl');
+  $('ssid').placeholder=T('ssidPh');
+  $('passLbl').textContent=T('passLbl');
+  $('pass').placeholder=T('passPh');
+  $('eyeBtn').textContent=$('pass').type==='password'?T('show'):T('hide');
+  $('saveBtn').textContent=T('save');
+  $('footHint').innerHTML=T('foot');
+}
+async function setLang(lg){
+  LANG=(lg==='ru')?'ru':'en';
+  applyLangUI();
+  try{await fetch('/wifi/lang',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lang:LANG})});}catch(e){}
+  scan();
+}
+window.setLang=setLang;
+$('eyeBtn').onclick=()=>{const p=$('pass');const s=p.type==='password';p.type=s?'text':'password';$('eyeBtn').textContent=s?T('hide'):T('show');};
 async function scan(){
-  $('scanBtn').disabled=true;$('curState').textContent='Сканирую эфир 2.4 ГГц…';
+  $('scanBtn').disabled=true;$('curState').textContent=T('scanning');
   try{
     const r=await fetch('/wifi/scan?t='+Date.now());
     const d=await r.json();
+    if(d.lang&&d.lang!==LANG){LANG=d.lang==='ru'?'ru':'en';applyLangUI();}
     if(d.chip||d.fw)$('chipVer').textContent=(d.chip||'ESP32')+' · v'+(d.fw||'');
     if(d.connected&&d.ip){
-      $('curState').innerHTML='Сейчас подключён к <b>'+(d.saved_ssid||'')+'</b> · IP: <b>'+d.ip+'</b>';
+      $('curState').innerHTML=T('connectedTo')+(d.saved_ssid||'')+'</b> · IP: <b>'+d.ip+'</b>';
     }else if(d.saved_ssid){
-      $('curState').textContent='Сохранена сеть «'+d.saved_ssid+'» (нет связи). Выберите сеть:';
+      $('curState').textContent=T('savedNet')+d.saved_ssid+T('noLink');
       if(!$('ssid').value)$('ssid').value=d.saved_ssid;
     }else{
-      $('curState').textContent='Выберите сеть 2.4 ГГц из списка:';
+      $('curState').textContent=T('pickNet');
     }
     const box=$('netList');box.innerHTML='';
     (d.networks||[]).forEach(n=>{
       const b=document.createElement('button');b.type='button';b.className='net';
-      const s1=document.createElement('span');s1.className='n-ssid';s1.textContent=n.ssid+(n.open?' (открытая)':'');
-      const s2=document.createElement('span');s2.className='n-rssi';s2.textContent=n.rssi+' дБм';
+      const s1=document.createElement('span');s1.className='n-ssid';s1.textContent=n.ssid+(n.open?T('open'):'');
+      const s2=document.createElement('span');s2.className='n-rssi';s2.textContent=n.rssi+T('dbm');
       b.appendChild(s1);b.appendChild(s2);
       b.onclick=()=>{document.querySelectorAll('.net').forEach(x=>x.classList.remove('sel'));b.classList.add('sel');$('ssid').value=n.ssid;$('pass').focus();};
       box.appendChild(b);
     });
-    if(!(d.networks||[]).length)$('curState').textContent='Сети не найдены — нажмите «Обновить» или впишите SSID вручную.';
-  }catch(e){$('curState').textContent='Не удалось получить список сетей — впишите SSID вручную.';}
+    if(!(d.networks||[]).length)$('curState').textContent=T('noNets');
+  }catch(e){$('curState').textContent=T('scanFail');}
   $('scanBtn').disabled=false;
 }
 $('scanBtn').onclick=scan;
@@ -2295,23 +2363,24 @@ $('wfForm').onsubmit=async(ev)=>{
   const ssid=$('ssid').value.trim(),pass=$('pass').value;
   if(!ssid)return;
   const mb=$('msgBox');mb.className='msg';mb.style.display='none';
-  $('saveBtn').disabled=true;$('saveBtn').textContent='Подключаюсь к '+ssid+'…';
+  $('saveBtn').disabled=true;$('saveBtn').textContent=T('connecting')+ssid+'…';
   try{
-    const r=await fetch('/wifi/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid,pass})});
+    const r=await fetch('/wifi/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid,pass,lang:LANG})});
     const d=await r.json();
     if(d.connected&&d.ip){
       mb.className='msg ok';
-      mb.innerHTML='Готово! Шлюз подключён к Wi‑Fi.<span class="ip">IP: '+d.ip+'</span>Введите этот адрес в <b>kLed → Настройки → Шлюз BLE</b> (также доступен как <code>http://'+(d.host||'kled-gateway.local')+'</code>). Точка доступа сейчас выключится.';
+      mb.innerHTML=T('done')+d.ip+T('hintIp')+(d.host||'kled-gateway.local')+T('hintHost');
     }else{
       mb.className='msg err';
-      mb.textContent=d.error||'Не удалось подключиться. Проверьте пароль и что выбранная сеть работает на 2.4 ГГц.';
+      mb.textContent=T('failConn');
     }
   }catch(e){
     mb.className='msg ok';
-    mb.textContent='Настройки сохранены — шлюз переключается в домашнюю сеть Wi‑Fi. Посмотрите его новый IP в роутере или по адресу kled-gateway.local.';
+    mb.textContent=T('savedSwitching');
   }
-  $('saveBtn').disabled=false;$('saveBtn').textContent='Сохранить и подключить';
+  $('saveBtn').disabled=false;$('saveBtn').textContent=T('save');
 };
+applyLangUI();
 scan();
 </script>
 </body>
@@ -2389,6 +2458,7 @@ static void httpWifiScan() {
   d["chip"] = ESP.getChipModel();
   d["ap"] = g_apSsid;
   d["saved_ssid"] = g_wifiSsid;
+  d["lang"] = g_uiLang;
   bool conn = (WiFi.status() == WL_CONNECTED);
   d["connected"] = conn;
   d["ip"] = conn ? WiFi.localIP().toString() : String("");
@@ -2400,6 +2470,27 @@ static void httpWifiScan() {
     o["rssi"] = list[i].rssi;
     o["open"] = list[i].open;
   }
+  httpSendJson(d);
+}
+
+static void httpWifiLang() {
+  String lg;
+  if (server.hasArg("lang")) {
+    lg = server.arg("lang");
+  } else {
+    String body = server.arg("plain");
+    JsonDocument doc;
+    if (!deserializeJson(doc, body) && doc["lang"].is<const char *>()) {
+      lg = String(doc["lang"].as<const char *>());
+    }
+  }
+  lg.trim();
+  lg.toLowerCase();
+  g_uiLang = (lg == "ru") ? "ru" : "en";
+  saveLangToNvs(g_uiLang);
+  JsonDocument d;
+  d["ok"] = true;
+  d["lang"] = g_uiLang;
   httpSendJson(d);
 }
 
@@ -2416,6 +2507,12 @@ static void httpWifiSave() {
     if (!deserializeJson(doc, body)) {
       if (doc["ssid"].is<const char *>()) ssid = String(doc["ssid"].as<const char *>());
       if (doc["pass"].is<const char *>()) pass = String(doc["pass"].as<const char *>());
+      if (doc["lang"].is<const char *>()) {
+        String lg = String(doc["lang"].as<const char *>());
+        lg.toLowerCase();
+        g_uiLang = (lg == "ru") ? "ru" : "en";
+        saveLangToNvs(g_uiLang);
+      }
       resetReq = doc["reset"] | false;
     }
   }
@@ -2438,7 +2535,7 @@ static void httpWifiSave() {
     JsonDocument d;
     d["ok"] = false;
     d["connected"] = false;
-    d["error"] = "Некорректное имя сети (SSID)";
+    d["error"] = "Invalid network name (SSID)";
     httpSendJson(d);
     return;
   }
@@ -2645,6 +2742,7 @@ static void einkDrawBars(int x, int yBottom, int level) {
 
 static void einkDraw(const EinkSnapshot &s) {
   if (!epdOk) return;
+  bool ru = (strcmp(s.lang, "ru") == 0);
   epd.setRotation(3);  // landscape 250x122
   epd.setFullWindow();
 
@@ -2655,16 +2753,16 @@ static void einkDraw(const EinkSnapshot &s) {
     do {
       epd.fillScreen(GxEPD_WHITE);
       epd.fillRect(0, 0, 250, 24, GxEPD_BLACK);
-      epdPutText(7, 5, kEpdFont_LabelBold, "kLed · ШЛЮЗ", GxEPD_WHITE);
-      String hdr = "НАСТРОЙКА";
+      epdPutText(7, 5, kEpdFont_LabelBold, ru ? "kLed · ШЛЮЗ" : "kLed · GW", GxEPD_WHITE);
+      String hdr = ru ? "НАСТРОЙКА" : "SETUP";
       epdPutText(104 + max(0, (98 - epdTextWidth(kEpdFont_LabelBold, hdr)) / 2), 5, kEpdFont_LabelBold, hdr, GxEPD_WHITE);
       epdPutText(243 - epdTextWidth(kEpdFont_Mono12, ver), 6, kEpdFont_Mono12, ver, GxEPD_WHITE);
 
       epd.drawRoundRect(5, 28, 240, 76, 4, GxEPD_BLACK);
-      epdPutText(12, 34, kEpdFont_LabelBold, "1. Подключитесь к Wi-Fi:", GxEPD_BLACK);
+      epdPutText(12, 34, kEpdFont_LabelBold, ru ? "1. Подключитесь к Wi-Fi:" : "1. Connect to Wi-Fi:", GxEPD_BLACK);
       epdPutText(12, 54, kEpdFont_Mono14B, apName, GxEPD_BLACK);
       epd.drawFastHLine(12, 74, 226, GxEPD_BLACK);
-      epdPutText(12, 82, kEpdFont_Mono12, "2. Откройте: http://192.168.4.1", GxEPD_BLACK);
+      epdPutText(12, 82, kEpdFont_Mono12, ru ? "2. Откройте: http://192.168.4.1" : "2. Open: http://192.168.4.1", GxEPD_BLACK);
 
       String foot = String("MAC ") + String(s.mac);
       epdPutText(6, 108, kEpdFont_Mono12, foot, GxEPD_BLACK);
@@ -2672,14 +2770,16 @@ static void einkDraw(const EinkSnapshot &s) {
     return;
   }
 
-  String ipText = String(s.ip).length() ? String(s.ip) : String("нет сети");
-  String pn = String(s.panel).length() ? String(s.panel) : String("панель");
+  String ipText = String(s.ip).length() ? String(s.ip) : String(ru ? "нет сети" : "no network");
+  String pn = String(s.panel).length() ? String(s.panel) : String(ru ? "панель" : "panel");
   if (pn.length() > 12) pn = pn.substring(0, 12);
-  String wifiText = s.wifi ? (String("Wi-Fi ") + String(s.rssi) + " дБм") : String("Wi-Fi нет");
+  String wifiText = s.wifi
+      ? (String("Wi-Fi ") + String(s.rssi) + (ru ? " дБм" : " dBm"))
+      : String(ru ? "Wi-Fi нет" : "Wi-Fi N/A");
   String bleRssiText;
-  if (s.bleReady && s.bleRssi < 0) bleRssiText = String("BLE ") + String(s.bleRssi) + " дБм";
+  if (s.bleReady && s.bleRssi < 0) bleRssiText = String("BLE ") + String(s.bleRssi) + (ru ? " дБм" : " dBm");
   else if (s.bleReady) bleRssiText = String("BLE —");
-  else bleRssiText = String("BLE нет");
+  else bleRssiText = String(ru ? "BLE нет" : "BLE N/A");
   String bottomText = s.bleReady ? (String("BLE ") + String(s.bleAddr)) : (String("MAC ") + String(s.mac));
   String autoBadge = (!s.adopted && String(s.autoTip).length()) ? String(s.autoTip) : String("");
   int wifiBars = s.wifi ? einkRssiBars(s.rssi) : 0;
@@ -2691,7 +2791,7 @@ static void einkDraw(const EinkSnapshot &s) {
 
     // 1) Inverted black top bar (24 px tall)
     epd.fillRect(0, 0, 250, 24, GxEPD_BLACK);
-    epdPutText(7, 5, kEpdFont_LabelBold, "kLed · ШЛЮЗ", GxEPD_WHITE);
+    epdPutText(7, 5, kEpdFont_LabelBold, ru ? "kLed · ШЛЮЗ" : "kLed · GW", GxEPD_WHITE);
     int ipW = epdTextWidth(kEpdFont_Mono14B, ipText);
     epdPutText(104 + max(0, (98 - ipW) / 2), 5, kEpdFont_Mono14B, ipText, GxEPD_WHITE);
     String ver = "v" FW_VERSION;
@@ -2703,9 +2803,9 @@ static void einkDraw(const EinkSnapshot &s) {
     else epd.drawCircle(14, 38, 3, GxEPD_BLACK);
     epdPutText(22, 32, kEpdFont_LabelBold, "kLed", GxEPD_BLACK);
     if (s.adopted) {
-      epdPutText(12, 53, kEpdFont_LabelBold, "ПОДКЛЮЧЁН", GxEPD_BLACK);
+      epdPutText(12, 53, kEpdFont_LabelBold, ru ? "ПОДКЛЮЧЁН" : "CONNECTED", GxEPD_BLACK);
     } else {
-      String offTxt = "НЕТ СВЯЗИ";
+      String offTxt = ru ? "НЕТ СВЯЗИ" : "NO LINK";
       int ow = epdTextWidth(kEpdFont_LabelBold, offTxt);
       epd.fillRoundRect(11, 50, ow + 12, 18, 2, GxEPD_BLACK);
       epdPutText(11 + 6, 53, kEpdFont_LabelBold, offTxt, GxEPD_WHITE);
@@ -2714,15 +2814,15 @@ static void einkDraw(const EinkSnapshot &s) {
     einkDrawBars(11, 95, wifiBars);
     epdPutText(115 - epdTextWidth(kEpdFont_Mono12, wifiText), 84, kEpdFont_Mono12, wifiText, GxEPD_BLACK);
 
-    // 3) Right card (x=128..244, y=28..103): ПАНЕЛЬ + BLE signal
+    // 3) Right card (x=128..244, y=28..103): PANEL + BLE signal
     epd.drawRoundRect(128, 28, 117, 76, 4, GxEPD_BLACK);
     if (s.bleReady) epd.fillCircle(137, 38, 3, GxEPD_BLACK);
     else epd.drawCircle(137, 38, 3, GxEPD_BLACK);
-    epdPutText(145, 32, kEpdFont_LabelBold, "ПАНЕЛЬ", GxEPD_BLACK);
+    epdPutText(145, 32, kEpdFont_LabelBold, ru ? "ПАНЕЛЬ" : "PANEL", GxEPD_BLACK);
     if (s.bleReady) {
       epdPutText(135, 53, kEpdFont_Mono14B, pn, GxEPD_BLACK);
     } else {
-      String pOff = "НЕТ СВЯЗИ";
+      String pOff = ru ? "НЕТ СВЯЗИ" : "NO LINK";
       int pw = epdTextWidth(kEpdFont_LabelBold, pOff);
       epd.fillRoundRect(134, 50, pw + 12, 18, 2, GxEPD_BLACK);
       epdPutText(134 + 6, 53, kEpdFont_LabelBold, pOff, GxEPD_WHITE);
@@ -2771,6 +2871,7 @@ static void displayTask(void *arg) {
 
 static void oledDraw(const EinkSnapshot &s) {
   if (!oledOk) return;
+  bool ru = (strcmp(s.lang, "ru") == 0);
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x12_t_cyrillic);
   oled.drawBox(0, 0, 128, 14);
@@ -2780,14 +2881,14 @@ static void oledDraw(const EinkSnapshot &s) {
   oled.setDrawColor(1);
 
   if (!s.wifi && s.apMode) {
-    oled.drawUTF8(2, 28, "Wi-Fi точка:");
+    oled.drawUTF8(2, 28, ru ? "Wi-Fi точка:" : "Wi-Fi AP:");
     oled.drawUTF8(2, 42, String(s.apSsid).length() ? s.apSsid : "kLed-Gateway");
     oled.drawUTF8(2, 58, "http://192.168.4.1");
   } else {
-    String l1 = s.wifi ? (String("IP: ") + String(s.ip)) : String("Wi-Fi: поиск...");
-    String l2 = String("kLed: ") + (s.adopted ? "ОНЛАЙН" : "ОЖИДАНИЕ");
+    String l1 = s.wifi ? (String("IP: ") + String(s.ip)) : String(ru ? "Wi-Fi: поиск..." : "Wi-Fi: scanning...");
+    String l2 = String("kLed: ") + (s.adopted ? (ru ? "ОНЛАЙН" : "ONLINE") : (ru ? "ОЖИДАНИЕ" : "WAITING"));
     if (s.wifi) l2 += String(" (") + String(s.rssi) + ")";
-    String l3 = String("BLE: ") + (s.bleReady ? (String(s.panel).length() ? String(s.panel) : String("OK")) : String("нет"));
+    String l3 = String("BLE: ") + (s.bleReady ? (String(s.panel).length() ? String(s.panel) : String("OK")) : String(ru ? "нет" : "none"));
     if (s.bleReady && s.bleRssi < 0) l3 += String(" (") + String(s.bleRssi) + ")";
     oled.drawUTF8(2, 28, l1.c_str());
     oled.drawUTF8(2, 44, l2.c_str());
@@ -2851,6 +2952,7 @@ static void pushDisplaySnapshot(bool adopted, bool wifi, bool apMode, bool armed
   strlcpy(einkShared.bleAddr, ba.c_str(), sizeof(einkShared.bleAddr));
   strlcpy(einkShared.mac, mac.c_str(), sizeof(einkShared.mac));
   strlcpy(einkShared.autoTip, autoTip.c_str(), sizeof(einkShared.autoTip));
+  strlcpy(einkShared.lang, g_uiLang.c_str(), sizeof(einkShared.lang));
   portEXIT_CRITICAL(&einkMux);
   einkSeq = einkSeq + 1;
 #else
@@ -3163,6 +3265,7 @@ void setup() {
   server.on("/", HTTP_GET, httpRoot);
   server.on("/status", HTTP_GET, httpStatus);
   server.on("/wifi", HTTP_GET, httpWifiPortal);
+  server.on("/wifi/lang", HTTP_POST, httpWifiLang);
   server.on("/wifi/scan", HTTP_GET, httpWifiScan);
   server.on("/wifi/save", HTTP_POST, httpWifiSave);
   server.on("/generate_204", HTTP_GET, httpCaptiveRedirect);
@@ -3227,9 +3330,10 @@ void loop() {
     bool armed = autoCfg.synced && autoCfg.enabled && (countActiveAlarms() > 0 || autoCfg.nightOff);
     String autoTip;
     if (!adopted) {
-      if (autoState == AUTO_SUNRISE || autoState == AUTO_RING) autoTip = "РАССВЕТ!";
-      else if (autoState == AUTO_NIGHT) autoTip = "НОЧЬ · ВЫКЛ";
-      else if (armed) autoTip = "АВТО-БУД";
+      bool ru = (g_uiLang == "ru");
+      if (autoState == AUTO_SUNRISE || autoState == AUTO_RING) autoTip = ru ? "РАССВЕТ!" : "SUNRISE!";
+      else if (autoState == AUTO_NIGHT) autoTip = ru ? "НОЧЬ · ВЫКЛ" : "NIGHT · OFF";
+      else if (armed) autoTip = ru ? "АВТО-БУД" : "AUTO-ALARM";
     }
     String ip = wifi ? WiFi.localIP().toString() : String("");
     if (wifi && (!rssiInit || (uint32_t)(now - lastRssiSample) >= 10000)) {
@@ -3284,7 +3388,7 @@ void loop() {
     String pn = bleReady ? (panelName.length() ? panelName : String("панель")) : String("");
     String ba = bleReady ? bleAddr : String("");
     String baseSig = String(adopted ? "a1" : "a0") + "|" + (wifi ? "w1" : "w0") + "|" +
-                     (g_apActive ? "p1" : "p0") + "|" + ip + "|" + g_apSsid + "|" +
+                     (g_apActive ? "p1" : "p0") + "|" + ip + "|" + g_apSsid + "|" + g_uiLang + "|" +
                      (bleReady ? "b1" : "b0") + "|" + pn + "|" + ba + "|" + (armed ? "m1" : "m0") + "|" + autoTip;
     bool stateChanged = (baseSig != lastBaseSig);
     bool wifiRssiDue = wifi && rssiInit && rssiChanges >= 5;

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>kLed 64×16</title>
-<meta name="description" content="kLed — управление LED-панелью PixelJoy 64×16">
+<meta name="description" content="kLed — self-hosted controller for PixelJoy 64×16 BLE LED matrix panels">
 <meta name="theme-color" content="#09090b">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -40,6 +40,10 @@
       </div>
     </div>
     <div class="top-actions">
+      <select class="lang-select" id="langSelect" aria-label="Language / Язык" title="Language / Язык">
+        <option value="en">EN</option>
+        <option value="ru">RU</option>
+      </select>
       <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">…</span></span>
       <button class="btn" id="disconnectBtn">Отключить</button>
     </div>
@@ -586,7 +590,7 @@
                 <option value="heart">Сердце</option>
                 <option value="none">Без иконки</option>
               </select>
-              <input id="haNotifyText" type="text" class="grow" placeholder="Текст уведомления (например: Печать завершена!)" value="ГОТОВО!">
+              <input id="haNotifyText" type="text" class="grow" placeholder="Текст уведомления (например: Печать завершена!)" value="DONE!">
               <input id="haNotifyColor" type="color" value="#30d158" title="Цвет иконки и текста">
               <input id="haNotifyDur" type="number" min="3" max="120" value="8" style="width:74px" title="Длительность, сек">
               <button class="btn primary" id="haNotifySend" type="button">Показать</button>
@@ -699,7 +703,7 @@
           <div class="settings-card gw-card webflash-card">
             <div class="gw-head">
               <div class="lbl micro">Прошивка ESP32 по USB из браузера (1 клик · Web Serial)</div>
-              <span class="hint" id="wfVerBadge">v2.8.0 · Improv Wi‑Fi</span>
+              <span class="hint" id="wfVerBadge">v2.8.1 · Improv Wi‑Fi</span>
             </div>
             <div class="hint" style="margin:0 0 12px 0">Подключите любую плату ESP32 USB‑кабелем к этому компьютеру, выберите профиль и нажмите «Прошить по USB» (Chrome / Edge / Brave). Установка Python и PlatformIO не требуется.</div>
             <div class="wf-row">
@@ -797,6 +801,7 @@
   </footer>
 </div>
 <div id="toast" class="toast"></div>
+<script src="/static/i18n.js?version=__ASSET_VERSION__"></script>
 <script src="/static/app.js?version=__ASSET_VERSION__"></script>
 <script>
   if ('serviceWorker' in navigator) {

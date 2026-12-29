@@ -45,9 +45,9 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.13.1"
+APP_VERSION = "0.14.0"
 _ASSET_FILES = (
-    "index.html", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
+    "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
     "icons/apple-touch-icon.png", "icons/favicon-32.png", "icons/favicon.ico",
 )
@@ -107,6 +107,7 @@ def _load_settings() -> dict:
         st = {}
     if not st.get("tz") or st["tz"] not in _ALL_TIMEZONES:
         st["tz"] = DEFAULT_TZ if DEFAULT_TZ in _ALL_TIMEZONES else "UTC"
+    st["lang"] = "ru" if str(st.get("lang") or "en").strip().lower() == "ru" else "en"
     try:
         st["brightness"] = max(1, min(100, int(st.get("brightness", 80))))
     except Exception:  # noqa: BLE001
@@ -130,6 +131,12 @@ def _save_settings(st: dict) -> None:
     except OSError:
         mtime = -1.0
     _settings_cache = (mtime, dict(st))
+
+
+def _ui_lang(explicit: Optional[str] = None) -> str:
+    """Saved UI/panel language: English primary (default), Russian only after user selection."""
+    raw = explicit if explicit is not None else _load_settings().get("lang")
+    return "ru" if str(raw or "").strip().lower() == "ru" else "en"
 
 
 def _panel_power_on() -> bool:
@@ -276,7 +283,7 @@ def _load_webflash_catalog() -> dict:
             return raw
     except Exception:  # noqa: BLE001
         pass
-    return {"fw_version": "2.8.0", "improv": True, "boards": []}
+    return {"fw_version": "2.8.1", "improv": True, "boards": []}
 
 
 @app.get("/api/gateway/webflash/catalog")
@@ -1081,7 +1088,7 @@ async def _push_clock(force: bool = False) -> bool:
         m = bst["model"]
         w, h = int(m["width"]), int(m["height"])
         try:
-            png = clocks.frame_png(style, now, w, h, color, h24)
+            png = clocks.frame_png(style, now, w, h, color, h24, _ui_lang())
         except Exception:  # noqa: BLE001
             return False
         try:
@@ -1185,6 +1192,7 @@ async def _startup() -> None:
     ha_mqtt.mqtt_bridge.get_initial_state = _collect_mqtt_state
     asyncio.create_task(ha_mqtt.mqtt_bridge.restart())
     asyncio.create_task(_mqtt_telemetry_ticker())
+    asyncio.create_task(_sync_lang_to_gateway(str(_load_settings().get("lang") or "en")))
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
     asyncio.create_task(_clock_ticker())
     asyncio.create_task(_preset_ticker())
@@ -1634,11 +1642,11 @@ async def clock_styles():
 
 
 @app.get("/api/clocks/{style_id}/preview")
-async def clock_preview(style_id: str, color: str = "00ff88", h24: bool = True):
+async def clock_preview(style_id: str, color: str = "00ff88", h24: bool = True, lang: Optional[str] = None):
     if style_id not in clocks.CLOCK_IDS:
         raise HTTPException(404, "unknown clock style")
     w, h = await bridge.panel_size()
-    return Response(clocks.frame_png(style_id, _now_local(), w, h, color, h24), media_type="image/png")
+    return Response(clocks.frame_png(style_id, _now_local(), w, h, color, h24, _ui_lang(lang)), media_type="image/png")
 
 
 @app.get("/api/clock/status")
@@ -1903,7 +1911,31 @@ async def get_settings():
     return {"tz": st["tz"], "zones": zones, "now": _now_local().strftime("%H:%M:%S"),
             "date": _now_local().strftime("%d.%m.%Y"),
             "brightness": int(st.get("brightness", 80)), "power": bool(st.get("power", True)),
-            "speed": int(st.get("speed", 25)), "flip": bool(st.get("flip", False))}
+            "speed": int(st.get("speed", 25)), "flip": bool(st.get("flip", False)),
+            "lang": str(st.get("lang") or "en")}
+
+
+async def _sync_lang_to_gateway(lang: str) -> bool:
+    val = "ru" if str(lang).strip().lower() == "ru" else "en"
+    try:
+        res = await bridge.call("POST", "/gateway/lang", json={"lang": val})
+        return bool(isinstance(res, dict) and res.get("ok"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class LangReq(BaseModel):
+    lang: str
+
+
+@app.post("/api/lang")
+async def set_lang(req: LangReq):
+    val = "ru" if str(req.lang or "").strip().lower() == "ru" else "en"
+    st = _load_settings()
+    st["lang"] = val
+    _save_settings(st)
+    synced = await _sync_lang_to_gateway(val)
+    return {"ok": True, "lang": val, "gateway_synced": synced}
 
 
 @app.put("/api/settings")
@@ -2054,8 +2086,8 @@ def _preset_color(pid: str) -> str:
     return spresets.DEF_BY_ID[pid]["color"]
 
 
-def _preset_text(pid: str) -> str:
-    return spresets.DEF_BY_ID[pid]["text"]
+def _preset_text(pid: str, lang: Optional[str] = None) -> str:
+    return spresets.preset_text(pid, lang or _ui_lang())
 
 
 async def _preset_push_persistent(st: dict) -> bool:
@@ -2103,7 +2135,7 @@ async def _preset_push_timed_block(st: dict, target_start: float) -> float:
     data, _n, _iv = spresets.build_timed_block(
         remaining, int(st["total"]), _preset_color("busy_timer"),
         st.get("animation", "static"), int(st.get("speed", 0)), elapsed,
-        text=st.get("text") or spresets.POMODORO_TEXT_DEFAULT,
+        text=st.get("text") or spresets.preset_text("busy_timer", _ui_lang()),
         font=pfont,
     )
     t0 = time.time()
@@ -2473,7 +2505,7 @@ async def presets_start(req: PresetStartReq):
             "animation": cfg.get("animation", "slide"),
             "speed": int(cfg.get("speed", 0)),
             "font": kfonts.normalize_font(cfg.get("font")),
-            "text": cfg.get("text", spresets.POMODORO_TEXT_DEFAULT),
+            "text": (cfg.get("text") if str(cfg.get("text") or "").strip() not in ("", "ЗАНЯТ", "BUSY") else spresets.preset_text("busy_timer", _ui_lang())),
             "started_at": now, "duration": duration, "total": duration,
             "ends_at": now + duration, "on_finish": cfg.get("on_finish", "free"),
             "resume": resume, "fired": False, "fired_at": 0,
@@ -2574,17 +2606,20 @@ def _preset_preview_bytes(preset_id: str, animation: str, speed: int, duration_m
     d = spresets.DEF_BY_ID[preset_id]
     cfg_all = _load_preset_config()
     pfont = kfonts.normalize_font(font or cfg_all.get(preset_id, {}).get("font"))
+    lang = _ui_lang()
     if preset_id == "busy_timer":
         mins = max(1, min(1440, int(duration_min)))
         if text is None:
-            txt = cfg_all["busy_timer"].get("text", spresets.POMODORO_TEXT_DEFAULT)
+            txt = str(cfg_all["busy_timer"].get("text") or "").strip()
+            if txt in ("", "ЗАНЯТ", "BUSY"):
+                txt = spresets.preset_text("busy_timer", lang)
         else:
             txt = str(text).strip()
             if not spresets.text_fits(txt, font=pfont):
                 raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters and fit 64 px")
         return spresets.build_timed_preview(d["color"], animation, speed,
                                             remaining=mins * 60, total=mins * 60, text=txt, font=pfont)
-    return spresets.build_status_gif(d["text"], d["color"], animation, speed, font=pfont)
+    return spresets.build_status_gif(spresets.preset_text(preset_id, lang), d["color"], animation, speed, font=pfont)
 
 
 @app.get("/api/presets/{preset_id}/sprite")
@@ -2701,7 +2736,8 @@ async def weather_cities():
 
 @app.get("/api/weather/search")
 async def weather_search(q: str = ""):
-    return {"results": await weather.search_cities(q)}
+    lang = str(_load_settings().get("lang") or "en")
+    return {"results": await weather.search_cities(q, lang=lang)}
 
 
 @app.get("/api/weather")
@@ -2830,7 +2866,7 @@ async def _push_astro(force: bool = False) -> bool:
     # Refresh key every 30 minutes (or whenever city / timezone / date changes)
     now = time.time()
     slot = int(now // 1800)
-    key = f"{city.get('lat')},{city.get('lon')}|{tz_name}|{now_dt.strftime('%Y-%m-%d')}|{slot}"
+    key = f"{city.get('lat')},{city.get('lon')}|{tz_name}|{now_dt.strftime('%Y-%m-%d')}|{slot}|{_ui_lang()}"
     if not force and key == st.get("last_key"):
         return False
     if not force and (now - float(st.get("last_attempt") or 0)) < 1.0:
@@ -2839,7 +2875,7 @@ async def _push_astro(force: bool = False) -> bool:
     astro.save_state(st)
     async with _astro_lock:
         try:
-            media = await asyncio.to_thread(astro.build_media, city, tz_name, now_dt)
+            media = await asyncio.to_thread(astro.build_media, city, tz_name, now_dt, _ui_lang())
             await bridge.call("POST", "/gif",
                               files={"file": ("astro.gif", media["gif"], "image/gif")},
                               data={"speed": "600", "raw": "true"})
@@ -2858,7 +2894,7 @@ async def _push_astro(force: bool = False) -> bool:
 async def astro_get():
     city, tz_name = _astro_city_and_tz()
     st = astro.load_state()
-    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local())
+    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local(), _ui_lang())
     return {"active": bool(st.get("active")), "tz": tz_name, "summary": summary}
 
 
@@ -2884,7 +2920,7 @@ async def astro_stop():
 @app.get("/api/astro/moon.png")
 async def astro_moon_png():
     city, tz_name = _astro_city_and_tz()
-    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local())
+    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local(), _ui_lang())
     png = await asyncio.to_thread(astro.moon_icon_png, summary["moon"]["phase"], 6)
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
@@ -2892,14 +2928,14 @@ async def astro_moon_png():
 @app.get("/api/astro/preview")
 async def astro_preview():
     city, tz_name = _astro_city_and_tz()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang())
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/astro/sprite")
 async def astro_sprite():
     city, tz_name = _astro_city_and_tz()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang())
     return Response(
         content=media["sprite"],
         media_type="image/png",
@@ -2930,7 +2966,7 @@ async def _push_eco(force: bool = False) -> bool:
     if not st.get("active"):
         return False
     city, _ = _astro_city_and_tz()
-    summary = await eco.get_summary(city, force=force)
+    summary = await eco.get_summary(city, force=force, lang=_ui_lang())
     key = eco.summary_key(summary)
     now = time.time()
     if not force and key == st.get("last_key"):
@@ -2966,7 +3002,7 @@ async def _push_eco(force: bool = False) -> bool:
 async def eco_get(refresh: bool = False):
     city, _ = _astro_city_and_tz()
     st = eco.load_state()
-    summary = await eco.get_summary(city, force=bool(refresh))
+    summary = await eco.get_summary(city, force=bool(refresh), lang=_ui_lang())
     return {"active": bool(st.get("active")), "summary": summary}
 
 
@@ -2993,7 +3029,7 @@ async def eco_stop():
 @app.get("/api/eco/preview")
 async def eco_preview():
     city, _ = _astro_city_and_tz()
-    summary = await eco.get_summary(city)
+    summary = await eco.get_summary(city, lang=_ui_lang())
     media = await asyncio.to_thread(eco.build_media_from_summary, summary)
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
@@ -3001,7 +3037,7 @@ async def eco_preview():
 @app.get("/api/eco/sprite")
 async def eco_sprite():
     city, _ = _astro_city_and_tz()
-    summary = await eco.get_summary(city)
+    summary = await eco.get_summary(city, lang=_ui_lang())
     media = await asyncio.to_thread(eco.build_media_from_summary, summary)
     return Response(
         content=media["sprite"],
@@ -3209,8 +3245,18 @@ async def mqtt_put(payload: dict):
 
 @app.get("/api/sensors")
 async def sensors_get():
+    st = ha_mqtt.load_sensors()
+    if _ui_lang() != "ru":
+        for c in st.get("cards") or []:
+            nm = str(c.get("name") or "").strip()
+            if nm == "Комната":
+                c["name"] = "Room"
+            elif nm == "Улица":
+                c["name"] = "Outdoor"
+            elif nm.startswith("Датчик "):
+                c["name"] = "Sensor " + nm[7:]
     return {
-        "state": ha_mqtt.load_sensors(),
+        "state": st,
         "icons": ha_mqtt.SENSOR_ICONS,
         "mqtt": ha_mqtt.mqtt_bridge.status(),
     }
@@ -3646,7 +3692,7 @@ async def _push_events(force: bool = False) -> bool:
                     return False
                 try:
                     if title_scrolls:
-                        media = await asyncio.to_thread(extras.build_event_title_only_media, ev, st)
+                        media = await asyncio.to_thread(extras.build_event_title_only_media, ev, st, True, _ui_lang())
                         await bridge.call("POST", "/gif",
                                           files={"file": ("event_title.gif", media["gif"], "image/gif")},
                                           data={"speed": "600", "raw": "true"})
@@ -3702,7 +3748,7 @@ async def _push_events(force: bool = False) -> bool:
             if not st.get("active"):
                 return False
             try:
-                media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, st)
+                media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, st, _ui_lang())
                 await bridge.call("POST", "/gif",
                                   files={"file": ("event_cel.gif", media["gif"], "image/gif")},
                                   data={"speed": "600", "raw": "true"})
@@ -3736,7 +3782,7 @@ async def _push_events(force: bool = False) -> bool:
         st["last_key"] = ""
         st["last_attempt"] = 0
     key = "|".join(str(x) for x in (idx, len(items) > 1, val, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
-                                    ev.get("color"), st.get("font"), st.get("color"), st.get("duration")))
+                                    ev.get("color"), st.get("font"), st.get("color"), st.get("duration"), _ui_lang()))
     if not force and shown > 0 and key == st.get("last_key"):
         return False
     if not force and now - float(st.get("last_attempt", 0)) < 0.6:
@@ -3754,9 +3800,9 @@ async def _push_events(force: bool = False) -> bool:
         _ph2, val2 = extras.event_phase(ev, now_dt2)
         multi = len(items) > 1
         key = "|".join(str(x) for x in (idx, multi, val2, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
-                                        ev.get("color"), st.get("font"), st.get("color"), st.get("duration")))
+                                        ev.get("color"), st.get("font"), st.get("color"), st.get("duration"), _ui_lang()))
         try:
-            media = await asyncio.to_thread(extras.build_event_media, ev, st, now_dt2, multi)
+            media = await asyncio.to_thread(extras.build_event_media, ev, st, now_dt2, multi, _ui_lang())
             await bridge.call("POST", "/gif",
                               files={"file": ("event.gif", media["gif"], "image/gif")},
                               data={"speed": "600", "raw": "true"})
@@ -4393,7 +4439,7 @@ async def events_preview(index: int = 0):
         raise HTTPException(404, "no events")
     items = extras.sorted_events(items, _now_local())
     ev = items[index % len(items)]
-    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local())
+    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local(), False, _ui_lang())
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
@@ -5012,7 +5058,7 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
     if clk.get("enabled"):
         style = clk.get("style", "minimal")
         color = str(clk.get("color") or "00ff88").lstrip("#")[:6]
-        png = clocks.frame_png(style, _now_local(), w, h, color, bool(clk.get("h24", True)))
+        png = clocks.frame_png(style, _now_local(), w, h, color, bool(clk.get("h24", True)), _ui_lang())
         img = Image.open(io.BytesIO(png)).convert("RGB")
         nm = next((c["name"] for c in clocks.CLOCKS if c["id"] == style), style)
         return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"часы · {nm}"
@@ -5060,15 +5106,15 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
                 if extras.event_title_mask(est, ev.get("name") or "").width <= extras.W:
                     img = await asyncio.to_thread(extras.render_event_title_frame, ev, est)
                     return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev.get('name') or ''}»"
-                media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est)
+                media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est, True, _ui_lang())
                 return media["sprite"], media["frames"], media["interval_ms"], media["label"]
             img = await asyncio.to_thread(extras.render_event_countdown_frame, ev, est, val)
             hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
             return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev['name']}» · {hh:02d}:{mm:02d}:{ss:02d}"
         if phase == "celebrate":
-            media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, est)
+            media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, est, _ui_lang())
             return media["sprite"], media["frames"], media["interval_ms"], media["label"]
-        media = await asyncio.to_thread(extras.build_event_media, ev, est, now_dt)
+        media = await asyncio.to_thread(extras.build_event_media, ev, est, now_dt, False, _ui_lang())
         return media["sprite"], media["frames"], media["interval_ms"], media["label"]
     fst = extras.load_finance()
     if fst.get("active"):
@@ -5165,7 +5211,7 @@ async def backup_export():
         "version": APP_VERSION,
         "exported_at": now_dt.isoformat(),
         "data": {
-            "settings": {k: sst.get(k) for k in ("tz", "brightness", "power", "speed", "flip")},
+            "settings": {k: sst.get(k) for k in ("tz", "brightness", "power", "speed", "flip", "lang")},
             "clock": {k: clk.get(k) for k in ("enabled", "style", "color", "h24")},
             "weather": {"city": wst.get("city"), "active": bool(wst.get("active"))},
             "astro": {"active": bool(ast_m.get("active"))},
@@ -5236,6 +5282,8 @@ async def backup_import(file: UploadFile = File(...)):
             sst["power"] = bool(s_in["power"])
         if s_in.get("flip") is not None:
             sst["flip"] = bool(s_in["flip"])
+        if isinstance(s_in.get("lang"), str):
+            sst["lang"] = "ru" if s_in["lang"].strip().lower() == "ru" else "en"
         _save_settings(sst)
 
     if isinstance(data.get("pixel_gallery"), dict):

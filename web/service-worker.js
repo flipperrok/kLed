@@ -7,6 +7,7 @@ const CACHE = CACHE_PREFIX + VERSION;
 const SHELL = [
   '/',
   '/static/style.css?version=' + VERSION,
+  '/static/i18n.js?version=' + VERSION,
   '/static/app.js?version=' + VERSION,
   '/manifest.webmanifest?version=' + VERSION,
   '/static/icons/icon-192.png?version=' + VERSION,

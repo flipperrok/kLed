@@ -1,138 +1,208 @@
 # kLed
 
-> Self-hosted Docker web controller, Home Assistant / MQTT integration & universal **ESP32 Wi‑Fi ↔ BLE gateway** (with 1‑click browser Web Serial flasher) for **PixelJoy `64×16` BLE LED matrix panels** (`AC6951C`, tested on `P0AE_E721`).
+[![Release](https://img.shields.io/github/v/release/flipperrok/kLed?color=0071e3)](https://github.com/flipperrok/kLed/releases)
+[![License](https://img.shields.io/badge/license-MIT-30d158.svg)](LICENSE)
+[![Gateway firmware](https://img.shields.io/badge/gateway%20firmware-v2.8.1-ff9f0a.svg)](firmware/kled_gateway)
+[![Docker](https://img.shields.io/badge/docker-compose-0a84ff.svg)](docker-compose.yml)
 
-Самодостаточная веб‑панель управления и прошивка **ESP32 BLE‑шлюза** для гибких светодиодных матриц **PixelJoy** (`64×16`, чип `AC6951C`, проверено на `P0AE_E721`, прошивка `1.8.9`).
+**Self-hosted web controller + ESP32 Wi‑Fi ↔ BLE gateway** for **PixelJoy LED matrix panels** (`64×16`, `AC6951C`, tested on `P0AE_E721`, firmware `1.8.9`).
 
-Проект не требует перепрошивки самой LED‑матрицы: вся графика, шрифты, анимации, часы, погода, астрономия, экология и расписания рендерятся по штатному BLE‑протоколу панели.
+No custom firmware is flashed onto the LED panel: every frame, font, animation, clock, forecast, astronomy screen and schedule is rendered on the server and sent to the panel over its stock BLE protocol.
 
-- **Онлайн‑прошивка ESP32 в 1 клик из браузера (Web Serial + Improv Wi‑Fi):** **<https://flipperrok.github.io/kLed/>**
-- **Готовые бинарники прошивок ESP32 (`v2.8.0`):** **[Releases](https://github.com/flipperrok/kLed/releases/latest)**
+![kLed panel modes](docs/images/panel-modes.png)
 
 ```
-Браузер / PWA  ──►  Docker-контейнер kLed (:8088, встроенный мост)  ──►  HTTP LAN  ──►  ESP32 BLE-шлюз (:80)  ──►  BLE  ──►  Панель 64×16
-                                                                     └─►  (или локальный BLE на хосте Mac / Linux без ESP32)
+Browser / PWA  ──►  kLed Docker container (:8088, embedded BLE bridge)  ──►  LAN HTTP  ──►  ESP32 BLE gateway (:80)  ──►  BLE  ──►  64×16 panel
+                                                                          └─►  (or local BLE on a macOS / Linux host, no ESP32 needed)
 ```
+
+> **Language:** the interface is **English by default**; Russian appears only after you pick **RU** in the top-right selector (`EN / RU`). The choice is remembered in the browser (`localStorage`), saved on the server, and synced to the ESP32 gateway (e‑paper / OLED / captive portal and panel labels). Русская версия README: [README.ru.md](README.ru.md).
 
 ---
 
-## Быстрый старт (Docker)
+## Quick start (Docker)
 
-Мост для работы с ESP32‑шлюзом **уже встроен внутрь контейнера** (`BLE_BRIDGE_URL=embedded`) — запускать отдельные скрипты на хосте не нужно.
+The BLE bridge that talks to the ESP32 gateway is **built into the container** (`BLE_BRIDGE_URL=embedded`) — there is nothing else to run on the host.
 
 ```bash
-git clone https://github.com/flipperrok/kLed.git kLed
+git clone https://github.com/flipperrok/kLed.git
 cd kLed
 docker compose up -d --build
 ```
 
-Откройте **<http://localhost:8088>** (внешний порт задаётся переменной `KLED_PORT`, по умолчанию `8088`).
-Все пользовательские настройки, коллекция пиксель‑арта, события, будильники, плейлист и адрес шлюза сохраняются в `./data` (`/data` внутри контейнера).
+Open **<http://localhost:8088>** (the external port is set by `KLED_PORT`, default `8088`).
 
-> Перед подключением закройте мобильное приложение PixelJoy на телефоне: матрица держит только одно активное BLE‑соединение одновременно. Кнопка **«Отключить»** в шапке веб‑интерфейса корректно освобождает панель обратно для телефона.
+All user data — settings, pixel-art gallery, events, alarms, playlist, MQTT config and the gateway address — is stored in `./data` (`/data` inside the container).
+
+> Close the PixelJoy mobile app before connecting: the panel accepts only one active BLE connection at a time. The **Disconnect** button in the web header releases the panel back to the phone.
 
 ---
 
-## ESP32 BLE‑шлюз (`firmware/kled_gateway`)
+## Screenshots
 
-Плата ESP32 ставится рядом с панелью (дома, в другой комнате или в машине), подключается к домашнему **Wi‑Fi 2.4 ГГц** и держит быстрое постоянное BLE‑соединение с матрицей.
+| Scenes (18 seamless animations) | Clock (6 pixel styles, English weekdays by default) |
+|---|---|
+| ![Scenes](docs/images/web-ui-scenes.png) | ![Clock](docs/images/web-ui-clock.png) |
 
-### Поддерживаемые платы (с дисплеем и без)
+| Weather (Open‑Meteo) | Astronomy & daylight (offline NOAA, 12×12 Moon) |
+|---|---|
+| ![Weather](docs/images/web-ui-weather.png) | ![Astronomy](docs/images/web-ui-astro.png) |
 
-В `firmware/kled_gateway/platformio.ini` настроены готовые профили под популярные платы. На платах без экрана код дисплея полностью отключается на этапе компиляции и не трогает GPIO/SPI/I2C‑пины:
+| Ecology, UV & geomagnetic Kp | Presets & Pomodoro |
+|---|---|
+| ![Ecology](docs/images/web-ui-eco.png) | ![Presets](docs/images/web-ui-presets.png) |
 
-| Профиль PlatformIO (`-e`) | Плата | Дисплей | Особенности |
+| Smart Home, MQTT & Home Sensors | Settings, gateway & 1‑click USB flashing |
+|---|---|
+| ![Smart Home](docs/images/web-ui-smart-home.png) | ![Settings](docs/images/web-ui-settings.png) |
+
+| Events & countdowns | Text effects |
+|---|---|
+| ![Events](docs/images/web-ui-events.png) | ![Text](docs/images/web-ui-text.png) |
+
+<img src="docs/images/web-ui-mobile.png" alt="kLed on a phone" width="300">
+
+### Live panel examples
+
+| Weather | Astronomy | Ecology | Alarm sunrise |
 |---|---|---|---|
-| `lilygo-t3s3-epaper` *(алиас `tlora-t3s3`)* | **LilyGo T3S3 V1 E‑Paper** (`ESP32-S3`, 4 МБ Flash, PSRAM) | Встроенный **E‑Paper 2.13"** (`DEPG0213BN`) | Двухкарточный дашборд: IP, статус `kLed`, имя панели, уровни сигнала Wi‑Fi и BLE в дБм, статус авто‑будильника |
-| `esp32-headless` | **Любая классическая ESP32** (`ESP32-WROOM-32`, `DevKitC`, `NodeMCU-32S`) | Без дисплея | Универсальная сборка без PSRAM |
-| `esp32s3-headless` | **Любая ESP32‑S3** (`ESP32-S3 DevKitC-1`, `ESP32-S3 SuperMini`) | Без дисплея | USB‑CDC, без требования к PSRAM |
-| `esp32c3-headless` | **Любая ESP32‑C3** (`ESP32-C3 SuperMini`, `DevKitM-1`) | Без дисплея | Компактные одноядерные платы RISC‑V |
-| `esp32-oled` | **Классическая ESP32 + I2C OLED 0.96" / 1.3"** (`SSD1306` `128×64`, `0x3C`) | I2C OLED `128×64` | Автопроверка шины I2C при старте: если экран не подключён, прошивка не зависает и работает в headless‑режиме |
+| ![Weather animation](docs/images/panel-weather.gif) | ![Astronomy animation](docs/images/panel-astro.gif) | ![Ecology animation](docs/images/panel-eco.gif) | ![Alarm animation](docs/images/panel-alarm.gif) |
 
-> Все профили используют разметку `min_spiffs.csv` с двумя OTA‑слотами и поддерживают беспроводное обновление прошивки по Wi‑Fi. Для `esp32-oled` нестандартные пины I2C можно передать через `build_flags` (`-DOLED_SDA_PIN=21 -DOLED_SCL_PIN=22`), а опциональный светодиод статуса на любой плате — через `-DKLED_STATUS_LED_PIN=2`.
+### Optional Russian interface (only after selecting RU)
 
-### Первая прошивка по USB (2 способа)
+<img src="docs/images/web-ui-russian.png" alt="Russian interface after selecting RU" width="640">
 
-1. **В 1 клик прямо из браузера (`Web Serial` — без установки Python и PlatformIO):**
-   - Откройте онлайн‑прошивальщик **<https://flipperrok.github.io/kLed/>** (либо вкладку **Настройки → Прошивка ESP32 по USB из браузера** внутри запущенного kLed) в Google Chrome / Microsoft Edge / Brave.
-   - Подключите плату USB‑кабелем, выберите модель из выпадающего списка и нажмите **«Прошить по USB»** — браузер зальёт чистый заводской образ `v2.8.0` с адреса `0x0`.
-   - Сразу после прошивки в этом же окне по протоколу **Improv Wi‑Fi Serial** откроется список сетей 2.4 ГГц: введите пароль, и плата автоматически передаст свой новый IP‑адрес прямо в настройки kLed.
+---
 
-2. **Сборка из исходников через PlatformIO (альтернативно):**
+## ESP32 BLE gateway (`firmware/kled_gateway`)
+
+An ESP32 board sits next to the panel, joins your **2.4 GHz Wi‑Fi** and keeps a fast, always-on BLE link to the matrix. All gateway screens default to **English** and switch to Russian only when the kLed UI language is set to RU.
+
+### Supported boards (with and without a display)
+
+Ready profiles are defined in `firmware/kled_gateway/platformio.ini`. On headless boards the display code is completely compiled out and does not touch GPIO/SPI/I2C pins:
+
+| PlatformIO profile (`-e`) | Board | Display | Notes |
+|---|---|---|---|
+| `lilygo-t3s3-epaper` *(alias `tlora-t3s3`)* | **LilyGo T3S3 V1 E‑Paper** (`ESP32-S3`, 4 MB flash, PSRAM) | Built-in **2.13" E‑Paper** (`DEPG0213BN`) | Two-card dashboard: IP, kLed status, panel name, Wi‑Fi and BLE RSSI in dBm, auto-alarm status |
+| `esp32-headless` | **Classic ESP32** (`ESP32-WROOM-32`, `DevKitC`, `NodeMCU-32S`) | None | Universal build, no PSRAM required |
+| `esp32s3-headless` | **ESP32‑S3** (`DevKitC-1`, `SuperMini`) | None | USB‑CDC, no PSRAM requirement |
+| `esp32c3-headless` | **ESP32‑C3** (`SuperMini`, `DevKitM-1`) | None | Compact single-core RISC‑V boards |
+| `esp32-oled` | **Classic ESP32 + I2C OLED 0.96" / 1.3"** (`SSD1306`, `128×64`, `0x3C`) | I2C OLED `128×64` | I2C bus probe at boot: stays in headless mode if no display is attached |
+
+> All profiles use `min_spiffs.csv` with two OTA slots and support wireless firmware updates. For `esp32-oled`, custom I2C pins can be passed via `build_flags` (`-DOLED_SDA_PIN=21 -DOLED_SCL_PIN=22`); an optional status LED on any board via `-DKLED_STATUS_LED_PIN=2`.
+
+### First flash over USB (two options)
+
+1. **One click in the browser (`Web Serial`, no Python or PlatformIO):**
+   - Open the standalone flasher **<https://flipperrok.github.io/kLed/>** or **Settings → Flash ESP32 over USB from browser** inside kLed (Chrome / Edge / Brave / Opera).
+   - Plug the board in via USB, pick the board profile and press **Flash over USB** — the browser writes the clean factory image `v2.8.1` at address `0x0`.
+   - Right after flashing, **Improv Wi‑Fi Serial** scans 2.4 GHz networks: enter the password and the board sends its new IP straight to the kLed settings.
+
+   ![Web Serial flasher](docs/images/web-flasher.png)
+
+2. **Build from source with PlatformIO:**
    ```bash
    cd firmware
    python3 -m venv .venv
    ./.venv/bin/pip install platformio
 
    cd kled_gateway
-   # Выберите нужный профиль (-e):
-   ../.venv/bin/pio run -e esp32-headless
-   ../.venv/bin/pio run -e esp32-headless -t upload
+   ../.venv/bin/pio run -e esp32-headless            # build
+   ../.venv/bin/pio run -e esp32-headless -t upload  # flash over USB
    ```
-   Для пересборки всех 5 чистых заводских образов веб‑прошивальщика (`web/firmware/*.factory.bin.gz`, гарантированно без `secrets.h`) запустите `./firmware/build_web_firmware.sh`.
+   To rebuild all five clean public factory images (`web/firmware/*.factory.bin.gz`, guaranteed without `secrets.h` and with host paths scrubbed) run `./firmware/build_web_firmware.sh`.
 
-### Настройка Wi‑Fi (3 способа)
+### Wi‑Fi setup (three ways)
 
-> Все чипы ESP32 / ESP32‑S3 / ESP32‑C3 поддерживают Wi‑Fi **только 2.4 ГГц**.
+> ESP32 / ESP32‑S3 / ESP32‑C3 support **2.4 GHz Wi‑Fi only**.
 
-0. **По USB‑кабелю из браузера (`Improv Wi‑Fi Serial`):** кнопка **«Настроить Wi‑Fi по USB»** во вкладке «Настройки» позволяет отсканировать сети 2.4 ГГц, передать пароль и сразу привязать IP шлюза к kLed.
-
-1. **Через встроенную точку доступа (Captive Portal — без редактирования кода):**
-   - При первом включении (или если сохранённый роутер недоступен дольше 20 секунд) шлюз поднимает открытую Wi‑Fi точку **`kLed-Gateway-XXXX`**.
-   - Подключитесь к ней с телефона или ноутбука — автоматически откроется страница настройки **`http://192.168.4.1`** (список найденных сетей 2.4 ГГц с уровнем сигнала в дБм и поле пароля).
-   - Нажмите **«Сохранить и подключить»**: шлюз сохранит настройки в энергонезависимую память NVS, подключится к роутеру и **сразу покажет на экране телефона полученный IP‑адрес** в локальной сети (также шлюз откликается по mDNS‑имени `http://kled-gateway.local`).
-   - Сменить Wi‑Fi позже можно в любой момент, открыв в браузере `http://<IP-шлюза>/wifi`.
-   - Если дома мигнул свет и роутер загружался дольше ESP32, шлюз автоматически переподключится к сохранённой сети в фоне и выключит точку доступа.
-
-2. **Опционально на этапе сборки (`secrets.h`):**
+0. **USB cable from the browser (`Improv Wi‑Fi Serial`):** the **Configure Wi‑Fi over USB** button in Settings scans 2.4 GHz networks, sends the password and links the gateway IP to kLed automatically.
+1. **Built-in access point (Captive Portal, no code editing):**
+   - On first boot (or if the saved router is unreachable for 20 seconds) the gateway starts an open Wi‑Fi AP **`kLed-Gateway-XXXX`**.
+   - Connect to it from a phone or laptop — the setup page opens at **`http://192.168.4.1`** (list of discovered 2.4 GHz networks with RSSI in dBm and a password field; English by default, RU after selecting Russian).
+   - Press **Save & connect**: settings are stored in NVS, the gateway joins the router and shows the obtained LAN IP on screen right away (it also answers at `http://kled-gateway.local`).
+   - Change Wi‑Fi later at `http://<gateway-ip>/wifi`.
+2. **Optional at build time (`secrets.h`):**
    ```bash
    cp include/secrets.example.h include/secrets.h
    ```
-   Если вписать `WIFI_SSID` и `WIFI_PASS` в `include/secrets.h` (файл добавлен в `.gitignore`), шлюз подключится к указанной сети сразу после прошивки; настройки, сохранённые позже через веб‑портал в NVS, имеют приоритет.
+   Fill in `WIFI_SSID` and `WIFI_PASS` in `include/secrets.h` (git-ignored) to connect right after flashing; settings saved later to NVS take priority.
 
-### Подключение в веб‑интерфейсе и беспроводные обновления (OTA)
+### Connecting in the web UI and wireless updates (OTA)
 
-1. Откройте в kLed вкладку **Настройки → Шлюз BLE (ESP32)**, введите IP‑адрес шлюза (или `kled-gateway.local`) и нажмите **«Сохранить»**.
-2. Нажмите **«Найти панель»**, выберите найденную матрицу PixelJoy и нажмите **«Подключить»** — шлюз запомнит панель в NVS и будет переподключаться к ней автоматически.
-3. Дальнейшие обновления прошивки заливаются по воздуху без USB‑кабеля: нажмите кнопку **`OTA .bin`** в карточке шлюза и выберите файл `.pio/build/<профиль>/firmware.bin` (либо через `curl -F "firmware=@firmware.bin" http://<IP-шлюза>/ota`).
+1. Open **Settings → BLE gateway (ESP32)**, enter the gateway IP (or `kled-gateway.local`) and press **Save**.
+2. Press **Find panel**, choose the discovered PixelJoy matrix and press **Connect** — the gateway stores the panel in NVS and reconnects automatically.
+3. Future firmware updates go over the air: press the **OTA .bin** button in the gateway card and choose `.pio/build/<profile>/firmware.bin` (or `curl -F "firmware=@firmware.bin" http://<gateway-ip>/ota`).
 
-### Автономные будильники и ночной режим на шлюзе
+### Autonomous alarms and night mode on the gateway
 
-Сервер `kLed` автоматически синхронизирует расписание будильников, окно ночного отключения и часовой пояс в NVS‑память ESP32 (`op=sync_alarms`), а время плата сверяет по NTP. Если сервер `kLed` выключен или перезагружается, шлюз **автономно** гасит панель на ночь, плавно зажигает выбранную анимацию рассвета к будильнику и после сигнала выводит чёткие пиксельные часы `ЧЧ:ММ`.
+kLed syncs alarm schedules, the night-off window and the time zone into the ESP32 NVS (`op=sync_alarms`), and the board keeps time via NTP. If the kLed server is off or restarting, the gateway **autonomously** turns the panel off at night, fades in the selected sunrise animation before an alarm and shows crisp pixel time `HH:MM` after the ring.
 
 ---
 
-## Прямое подключение по Bluetooth без ESP32 (опционально)
+## Direct Bluetooth connection without ESP32 (optional)
 
-Если матрица находится рядом с Mac или Linux‑хостом и ESP32 не используется:
+If the matrix is next to a macOS or Linux host and you do not use an ESP32:
 
 ```bash
 cd bridge
-./run.sh   # поднимает локальный BLE-мост на 127.0.0.1:8765 (на Linux для Docker: BRIDGE_HOST=0.0.0.0 ./run.sh)
+./run.sh   # starts a local BLE bridge on 127.0.0.1:8765 (Linux + Docker: BRIDGE_HOST=0.0.0.0 ./run.sh)
 ```
 
-В `docker-compose.yml` укажите `BLE_BRIDGE_URL: http://host.docker.internal:8765` и в **Настройках** веб‑интерфейса выберите транспорт **«Локальный BLE»**.
+Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` and choose the **Local BLE** transport in **Settings**.
 
 ---
 
-## Возможности kLed (`v0.13.1` · шлюз `v2.8.0`)
+## Features (`kLed v0.14.0` · gateway firmware `v2.8.1`)
 
-- **Единый 1‑битный рендер шрифтов (`app/fonts.py`)** — 5 встроенных кириллических шрифтов без серого мыла на всех текстовых режимах: *Пиксельный* (`Terminus Pixel Bold`), *Пиксельный тонкий* (`Terminus Pixel Medium`), *Аркадный* (`Press Start 2P`), *Жирный* (`DejaVu Sans Bold`), *Обычный* (`DejaVu Sans`).
-- **Текст** — до 600 символов, авто‑режим (короткий текст стоит по центру, длинный плавно идёт бегущей строкой), радуга, режим «По кругу / 1 раз» и 10 серверных спецэффектов (мигание, печатная машинка, пролистывание, декодирование, сканирование, волна, дыхание, глитч, перелив цвета, проявление).
-- **Часы** — 6 пиксельных стилей с моноширинными цифрами `Terminus Pixel Bold`: *Минимал*, *С секундами*, *День недели*, *Секунды + день*, *Стрелки*, *Прогресс дня*.
-- **Погода** — прогноз Open‑Meteo (90+ городов + поиск любого города мира), чередование экранов текущей температуры и дневного макс/мин с единой анимированной иконкой текущей погоды.
-- **Астрономия и световой день** — полностью автономный астрономический расчёт (формулы NOAA, без внешних API) по координатам города из «Погоды»: восход и закат (`↑ ЧЧ:ММ / ↓ ЧЧ:ММ`), длина светового дня с суточной прибавкой (`+3 мин` / `-2 мин`) и сферическая пиксельная фаза Луны `12×12` с процентом освещённости.
-- **Экология, УФ и магнитный фон (`app/eco.py`)** — 3 сменяющихся экрана без API‑ключей (Open‑Meteo Air Quality + NOAA SWPC): индекс чистоты воздуха `EAQI` и частицы `PM2.5`, УФ‑индекс (`0..11+`) и планетарный геомагнитный индекс `Kp` с 9‑сегментной шкалой магнитных бурь (`G1–G5`).
-- **Home Assistant / MQTT Auto‑Discovery, Вебхуки и Датчики дома (`app/ha_mqtt.py`)** — встроенный асинхронный клиент MQTT 3.1.1 (без внешних библиотек) автоматически регистрирует устройство `kLed Panel` в Home Assistant (питание, яркость, выбор активного режима, уровень Wi‑Fi и BLE сигнала), принимает всплывающие уведомления поверх любого экрана (`POST /api/notify` и MQTT‑топик `<prefix>/notify`) и выводит до 4 настраиваемых карточек комнатных/уличных датчиков (также доступны шагом в «Плейлисте»).
-- **Прошивка ESP32 в 1 клик из браузера (`Web Serial` + `Improv Wi‑Fi Serial`)** — встроенные в контейнер чистые образы прошивки `v2.8.0` под все 5 профилей плат прошиваются прямо из вкладки «Настройки» с мгновенной настройкой Wi‑Fi по USB.
-- **События** — обратные отсчёты с едиными иконками `14×14` (подарок, ёлка, торт, чемодан, сердце, звезда, шар) и поддержкой ежегодного повтора (`☑ Ежегодно`):
-  - за сутки и более — чередование иконки с числом дней и названия события;
-  - менее чем за 24 часа — живой посекундный таймер `Иконка + ЧЧ:ММ:СС` с точностью до границы секунды;
-  - в момент наступления (`00:00:00`) — 24 часа праздничного салюта с мерцающим названием события.
-- **Пиксели и коллекция рисунков** — редактор `64×16` с калиброванной 16‑цветной LED‑палитрой, сохранением рисунков в серверную коллекцию (`pixel_gallery.json`), мгновенным выводом на панель и добавлением своих рисунков в Плейлист.
-- **Плейлист** — автоматическая карусель режимов с настраиваемой длительностью каждого шага: часы, погода, астрономия, экология, датчики дома, события, финансы, сцены, статусы и сохранённые рисунки из «Пикселей».
-- **Сцены** — 18 бесшовных процедурных анимаций `64×16` (сияние, плазма, спираль, туманность, лава‑лампа, полосы, эквалайзер, радар, ДНК, сердце, мяч, матрица, звёзды, огонь, гроза, снегопад, метеоры, светлячки).
-- **Пресеты и Помодоро** — рабочие статусы (*Занят*, *Звонок*, *Свободен*) и таймер фокусировки *Помодоро* с настраиваемым текстом и автопереходом по завершении.
-- **Таймер**, **Напоминания по расписанию** (всплывают поверх активного режима с колокольчиком), **Финансы** (курсы валют ЦБ РФ и криптовалют CoinGecko) и **Будильник / Рассвет** (4 живые GIF‑анимации рассвета с текущим временем `ЧЧ:ММ` + ночное отключение).
-- **Резервная копия в 1 клик** (`Настройки → Резервная копия`) — полный экспорт и импорт всех рисунков, событий, будильников, напоминаний, плейлиста, карточек датчиков, MQTT и настроек одним `.json`‑файлом.
-- **PWA для смартфона** — установка на домашний экран iOS / Android при работе через HTTPS (Nginx Proxy Manager / Cloudflare Tunnel / Tailscale).
+- **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
+- **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).
+- **Text** — up to 600 characters, auto mode (short text is centered, long text scrolls smoothly), rainbow, loop / once, and 10 server-side effects (blink, typewriter, slide, decode, scanline, wave, pulse, glitch, hue, reveal).
+- **Clocks** — 6 pixel styles with tabular `Terminus Pixel Bold` digits: *Minimal*, *With seconds*, *Day of week*, *Seconds + day*, *Analog*, *Day progress*.
+- **Weather** — Open‑Meteo forecast (90+ built-in cities plus search for any city worldwide, localized results), alternating current temperature and daily max/min screens with the same animated current-weather icon.
+- **Astronomy & daylight** — fully offline NOAA solar math for the city coordinates from Weather: sunrise/sunset (`↑ HH:MM / ↓ HH:MM`), daylight duration with daily gain/loss and a spherical `12×12` pixel Moon phase with illumination percentage.
+- **Ecology, UV & magnetic field (`app/eco.py`)** — 3 rotating screens with no API keys (Open‑Meteo Air Quality + NOAA SWPC): `EAQI` air quality and `PM2.5`, UV index (`0..11+`) and planetary `Kp` index with a 9-segment geomagnetic storm bar (`G1–G5`).
+- **Home Assistant / MQTT Auto‑Discovery, webhooks & Home Sensors (`app/ha_mqtt.py`)** — a built-in async MQTT 3.1.1 client (no external libraries) registers the `kLed Panel` device in Home Assistant (power, brightness, active mode select, Wi‑Fi and BLE RSSI), accepts pop-up notifications over any active screen (`POST /api/notify` and MQTT topic `<prefix>/notify`) and shows up to 4 configurable room/outdoor sensor cards (also available as a Playlist step).
+- **One-click ESP32 flashing from the browser (`Web Serial` + `Improv Wi‑Fi Serial`)** — clean firmware `v2.8.1` images for all 5 board profiles are bundled into the container and flashed from the Settings tab with instant USB Wi‑Fi provisioning.
+- **Events** — countdowns with unified `14×14` icons (gift, tree, cake, case, heart, star, balloon) and yearly repeat (`Yearly` checkbox):
+  - a day or more ahead — rotating icon, day count and event title;
+  - within 24 hours — live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
+  - at `00:00:00` — 24 hours of festive fireworks with a shimmering event title.
+- **Pixels & drawing gallery** — a `64×16` editor with a calibrated 16-color LED palette, server-side gallery (`pixel_gallery.json`), instant display on the panel and adding your drawings to the Playlist.
+- **Playlist** — automatic carousel of modes with configurable step duration: clock, weather, astronomy, ecology, home sensors, events, finance, scenes, statuses and saved Pixel drawings.
+- **Scenes** — 18 seamless procedural `64×16` animations (Aurora, Plasma, Spiral, Nebula, Lava Lamp, Stripes, Equalizer, Radar, DNA, Heart, Bounce, Matrix, Stars, Fire, Thunderstorm, Snowfall, Meteors, Fireflies).
+- **Presets & Pomodoro** — quick statuses (*BUSY*, *MEETING*, *FREE*) and a *POMODORO* focus timer with editable status text and an automatic finish action.
+- **Timer**, **scheduled Reminders** (pop over the active mode with a bell), **Finance** (currency and crypto rates) and **Alarm / Sunrise** (4 animated sunrise GIFs with live `HH:MM` + night screen-off).
+- **One-click backup** (`Settings → Backup`) — full export/import of all drawings, events, alarms, reminders, playlist, sensor cards, MQTT and settings in a single `.json` file.
+- **PWA for phones** — install to the iOS / Android home screen when served over HTTPS (Nginx Proxy Manager / Cloudflare Tunnel / Tailscale).
+
+### Webhook example
+
+```bash
+curl -X POST http://localhost:8088/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Print finished!","icon":"print","color":"00d4ff","duration":12}'
+```
+
+---
+
+## Repository layout
+
+```
+app/            FastAPI server (rendering, modes, storage, Home Assistant / MQTT)
+web/            Web UI (HTML/CSS/JS, PWA, i18n EN/RU, Web Serial flasher, bundled firmware)
+flasher/        Standalone Web Serial flasher page (GitHub Pages: flipperrok.github.io/kLed)
+bridge/         BLE bridge and embedded gateway proxy (bridge.py)
+firmware/       ESP32 gateway sources (PlatformIO) + clean public build script
+docs/images/    Screenshots and animated panel previews used in this README
+data/           Runtime data volume (settings, gallery, events, etc. — ignored by git)
+```
+
+## Privacy
+
+The public repository contains **no Wi‑Fi credentials, tokens or personal domains**. `secrets.h` is git-ignored; the public firmware build (`firmware/build_web_firmware.sh`) excludes `secrets.h`, scrubs host paths from binaries with `-ffile-prefix-map` and ships only generic factory images.
+
+## License
+
+[MIT](LICENSE)

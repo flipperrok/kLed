@@ -77,6 +77,40 @@ TINY_5X6: dict[str, list[str]] = {
     "Ы": ["10001", "10001", "11101", "10011", "10011", "11101"],
     "Ь": ["10000", "10000", "11110", "10001", "10001", "11110"],
     "Я": ["01111", "10001", "01111", "00101", "01001", "10001"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001"],
+    "B": ["11110", "10001", "11110", "10001", "10001", "11110"],
+    "C": ["01110", "10001", "10000", "10000", "10001", "01110"],
+    "D": ["11110", "10001", "10001", "10001", "10001", "11110"],
+    "E": ["11111", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01110", "10000", "10111", "10001", "10001", "01110"],
+    "H": ["10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "01110"],
+    "J": ["00111", "00010", "00010", "00010", "10010", "01100"],
+    "K": ["10001", "10010", "11100", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "11110", "10000", "10000", "10000"],
+    "Q": ["01110", "10001", "10001", "10101", "10010", "01101"],
+    "R": ["11110", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "01110"],
+    "V": ["10001", "10001", "10001", "10001", "01010", "00100"],
+    "W": ["10001", "10001", "10001", "10101", "11011", "10001"],
+    "X": ["10001", "01010", "00100", "01010", "10001", "10001"],
+    "Y": ["10001", "01010", "00100", "00100", "00100", "00100"],
+    "Z": ["11111", "00001", "00010", "00100", "01000", "11111"],
+    "h": ["10000", "10000", "11110", "10001", "10001", "10001"],
+    "m": ["00000", "11010", "10101", "10101", "10101", "10101"],
+    "i": ["010", "010", "000", "010", "010", "010"],
+    "n": ["0000", "1110", "1001", "1001", "1001", "1001"],
+    "s": ["0000", "0111", "1000", "0110", "0001", "1110"],
+    "d": ["00001", "00001", "01111", "10001", "10001", "01111"],
+    "e": ["0000", "0110", "1001", "1111", "1000", "0111"],
+    "c": ["0000", "0111", "1000", "1000", "1000", "0111"],
 }
 
 
@@ -168,8 +202,9 @@ def compute_sun_day(lat: float, lon: float, d: date, tz_name: str) -> dict:
     return {"sunrise": fmt_hm(sr_min), "sunset": fmt_hm(ss_min), "day_s": day_s, "polar": None}
 
 
-def compute_moon(dt: Optional[datetime] = None) -> dict:
-    """Synodic lunar phase fraction [0..1), illumination %, age and Russian phase names."""
+def compute_moon(dt: Optional[datetime] = None, lang: str = "en") -> dict:
+    """Synodic lunar phase fraction [0..1), illumination %, age and localized phase names."""
+    ru = str(lang or "en").strip().lower() == "ru"
     if dt is None:
         dt_utc = datetime.now(timezone.utc)
     elif dt.tzinfo is None:
@@ -186,21 +221,21 @@ def compute_moon(dt: Optional[datetime] = None) -> dict:
     illum = int(round((1.0 - math.cos(2.0 * math.pi * phase)) * 50.0))
 
     if phase < 0.035 or phase >= 0.965:
-        name, short = "Новолуние", "НОВАЯ"
+        name, short = ("Новолуние", "НОВАЯ") if ru else ("New Moon", "NEW")
     elif phase < 0.215:
-        name, short = "Молодая Луна", "РАСТ."
+        name, short = ("Молодая Луна", "РАСТ.") if ru else ("Waxing Crescent", "WAXING")
     elif phase < 0.285:
-        name, short = "Первая четверть", "1 ЧЕТВ"
+        name, short = ("Первая четверть", "1 ЧЕТВ") if ru else ("First Quarter", "1ST QTR")
     elif phase < 0.465:
-        name, short = "Растущая Луна", "РАСТ."
+        name, short = ("Растущая Луна", "РАСТ.") if ru else ("Waxing Gibbous", "WAXING")
     elif phase < 0.535:
-        name, short = "Полнолуние", "ПОЛН."
+        name, short = ("Полнолуние", "ПОЛН.") if ru else ("Full Moon", "FULL")
     elif phase < 0.715:
-        name, short = "Убывающая Луна", "УБЫВ."
+        name, short = ("Убывающая Луна", "УБЫВ.") if ru else ("Waning Gibbous", "WANING")
     elif phase < 0.785:
-        name, short = "Последняя четверть", "3 ЧЕТВ"
+        name, short = ("Последняя четверть", "3 ЧЕТВ") if ru else ("Last Quarter", "3RD QTR")
     else:
-        name, short = "Старая Луна", "УБЫВ."
+        name, short = ("Старая Луна", "УБЫВ.") if ru else ("Waning Crescent", "WANING")
 
     return {
         "phase": round(phase, 4),
@@ -254,7 +289,8 @@ def moon_icon_png(phase: float, scale: int = 6) -> bytes:
     return buf.getvalue()
 
 
-def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None) -> dict:
+def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None, lang: str = "en") -> dict:
+    ru = str(lang or "en").strip().lower() == "ru"
     try:
         tz = ZoneInfo(tz_name)
     except Exception:  # noqa: BLE001
@@ -274,28 +310,31 @@ def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[dateti
     dm = (day_s % 3600) // 60
 
     if sun_today["polar"] == "polar_day":
-        day_str, panel_day = "Полярный день", "24ч00м"
+        day_str, panel_day = ("Полярный день", "24ч00м") if ru else ("Polar day", "24h00m")
     elif sun_today["polar"] == "polar_night":
-        day_str, panel_day = "Полярная ночь", "00ч00м"
+        day_str, panel_day = ("Полярная ночь", "00ч00м") if ru else ("Polar night", "00h00m")
     else:
-        day_str = f"{dh} ч {dm:02d} мин"
-        panel_day = f"{dh:02d}ч{dm:02d}м"
+        if ru:
+            day_str, panel_day = f"{dh} ч {dm:02d} мин", f"{dh:02d}ч{dm:02d}м"
+        else:
+            day_str, panel_day = f"{dh} h {dm:02d} min", f"{dh:02d}h{dm:02d}m"
 
     sign = "+" if delta_s >= 0 else "-"
     ad = abs(delta_s)
     if ad == 0:
-        delta_str, panel_delta = "0 сек", "0 сек"
+        delta_str, panel_delta = ("0 сек", "0 сек") if ru else ("0 sec", "0 sec")
     elif ad < 60:
-        delta_str = f"{sign}{ad} сек"
-        panel_delta = f"{sign}{ad} сек"
+        delta_str = f"{sign}{ad} сек" if ru else f"{sign}{ad} sec"
+        panel_delta = delta_str
     else:
         dmin = int(round(ad / 60.0))
-        delta_str = f"{sign}{dmin} мин"
-        panel_delta = f"{sign}{dmin} мин"
+        delta_str = f"{sign}{dmin} мин" if ru else f"{sign}{dmin} min"
+        panel_delta = delta_str
 
-    moon = compute_moon(now_local)
+    moon = compute_moon(now_local, lang)
     return {
-        "city": {"name": city.get("name", "Москва"), "country": city.get("country", ""), "lat": lat, "lon": lon},
+        "lang": "ru" if ru else "en",
+        "city": {"name": city.get("name", "Москва" if ru else "Moscow"), "country": city.get("country", ""), "lat": lat, "lon": lon},
         "date": d_today.isoformat(),
         "sunrise": sun_today["sunrise"],
         "sunset": sun_today["sunset"],
@@ -329,12 +368,13 @@ def _screen_sun_times(summary: dict, step: int) -> Image.Image:
 
     sr = summary["sunrise"]
     ss = summary["sunset"]
+    ru = summary.get("lang") == "ru"
     if summary["polar"] == "polar_day":
-        _draw_tiny(im, 19, 1, "ПОЛЯР.", (255, 210, 80))
-        _draw_tiny(im, 19, 9, "ДЕНЬ", (255, 170, 60))
+        _draw_tiny(im, 19, 1, "ПОЛЯР." if ru else "POLAR", (255, 210, 80))
+        _draw_tiny(im, 19, 9, "ДЕНЬ" if ru else "DAY", (255, 170, 60))
     elif summary["polar"] == "polar_night":
-        _draw_tiny(im, 19, 1, "ПОЛЯР.", (110, 155, 255))
-        _draw_tiny(im, 19, 9, "НОЧЬ", (85, 125, 220))
+        _draw_tiny(im, 19, 1, "ПОЛЯР." if ru else "POLAR", (110, 155, 255))
+        _draw_tiny(im, 19, 9, "НОЧЬ" if ru else "NIGHT", (85, 125, 220))
     else:
         _draw_tiny(im, 19, 1, f"↑ {sr}", (255, 206, 80))
         _draw_tiny(im, 19, 9, f"↓ {ss}", (255, 124, 72))
@@ -385,8 +425,8 @@ def _screen_moon(summary: dict, step: int) -> Image.Image:
     return im
 
 
-def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None) -> dict:
-    summary = get_summary(city, tz_name, now)
+def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None, lang: str = "en") -> dict:
+    summary = get_summary(city, tz_name, now, lang)
     frames: list[Image.Image] = []
     for k in range(SCREEN_FRAMES):
         frames.append(_screen_sun_times(summary, k))
@@ -405,7 +445,10 @@ def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[dateti
     buf = io.BytesIO()
     sp.save(buf, "PNG")
     moon = summary["moon"]
-    label = f"астрономия · {summary['city']['name']} · {moon['name']} ({moon['illum']}%) · день {summary['panel_day']} ({summary['delta']})"
+    if summary.get("lang") == "ru":
+        label = f"астрономия · {summary['city']['name']} · {moon['name']} ({moon['illum']}%) · день {summary['panel_day']} ({summary['delta']})"
+    else:
+        label = f"astronomy · {summary['city']['name']} · {moon['name']} ({moon['illum']}%) · day {summary['panel_day']} ({summary['delta']})"
     return {
         "gif": gif,
         "sprite": buf.getvalue(),

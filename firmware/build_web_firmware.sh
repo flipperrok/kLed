@@ -18,9 +18,9 @@ ENVS=(
   "esp32-oled"
 )
 
-echo "Building clean public firmware v2.8.0 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h excluded)..."
+echo "Building clean public firmware v2.8.1 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h & host paths excluded)..."
 cd "${GW_DIR}"
-PLATFORMIO_BUILD_FLAGS="-DKLED_CLEAN_PUBLIC_BUILD=1" "${PIO}" run \
+PLATFORMIO_BUILD_FLAGS="-DKLED_CLEAN_PUBLIC_BUILD=1 -ffile-prefix-map=${HOME}=/home/builder -ffile-prefix-map=/${HOME}=/home/builder" "${PIO}" run \
   -e lilygo-t3s3-epaper \
   -e esp32-headless \
   -e esp32s3-headless \
@@ -38,40 +38,45 @@ done
 
 cat > "${OUT_DIR}/catalog.json" <<'JSON'
 {
-  "fw_version": "2.8.0",
+  "fw_version": "2.8.1",
   "improv": true,
   "boards": [
     {
       "id": "lilygo-t3s3-epaper",
       "name": "LilyGo T3S3 V1 · E-Paper 2.13\"",
+      "name_ru": "LilyGo T3S3 V1 · E-Paper 2.13\"",
       "chip": "ESP32-S3",
       "display": "E-Paper 2.13\" (DEPG0213BN)",
       "file": "lilygo-t3s3-epaper.factory.bin.gz"
     },
     {
       "id": "esp32-headless",
-      "name": "ESP32 классическая (WROOM / DevKit) · без экрана",
+      "name": "Classic ESP32 (WROOM / DevKit) · no display",
+      "name_ru": "ESP32 классическая (WROOM / DevKit) · без экрана",
       "chip": "ESP32",
-      "display": "Без дисплея",
+      "display": "No display",
       "file": "esp32-headless.factory.bin.gz"
     },
     {
       "id": "esp32s3-headless",
-      "name": "ESP32-S3 (DevKit / SuperMini) · без экрана",
+      "name": "ESP32-S3 (DevKit / SuperMini) · no display",
+      "name_ru": "ESP32-S3 (DevKit / SuperMini) · без экрана",
       "chip": "ESP32-S3",
-      "display": "Без дисплея",
+      "display": "No display",
       "file": "esp32s3-headless.factory.bin.gz"
     },
     {
       "id": "esp32c3-headless",
-      "name": "ESP32-C3 (SuperMini / DevKitM) · без экрана",
+      "name": "ESP32-C3 (SuperMini / DevKitM) · no display",
+      "name_ru": "ESP32-C3 (SuperMini / DevKitM) · без экрана",
       "chip": "ESP32-C3",
-      "display": "Без дисплея",
+      "display": "No display",
       "file": "esp32c3-headless.factory.bin.gz"
     },
     {
       "id": "esp32-oled",
       "name": "ESP32 + I2C OLED 0.96\" / 1.3\" (128×64, 0x3C)",
+      "name_ru": "ESP32 + I2C OLED 0.96\" / 1.3\" (128×64, 0x3C)",
       "chip": "ESP32",
       "display": "I2C OLED 128×64",
       "file": "esp32-oled.factory.bin.gz"

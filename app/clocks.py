@@ -25,6 +25,7 @@ CLOCKS = [
 ]
 CLOCK_IDS = [c["id"] for c in CLOCKS]
 WEEKDAYS = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
+WEEKDAYS_EN = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 
 _font_cache: dict[int, ImageFont.FreeTypeFont] = {}
 _glyph_cache: dict[tuple[int, str], tuple[Image.Image, int, int]] = {}
@@ -62,7 +63,7 @@ def _strike_metrics(strike: int) -> tuple[int, int, int]:
     if hit is not None:
         return hit
     tops, bots, dws = [], [], []
-    for ch in "0123456789ПНВТСРЧБ":
+    for ch in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZПНВТСРЧБ":
         m, t, b = _glyph_mask(strike, ch)
         tops.append(t)
         bots.append(b)
@@ -151,7 +152,7 @@ def _draw_tabular(
 
 
 def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
-                 color: str = "00ff88", h24: bool = True) -> Image.Image:
+                 color: str = "00ff88", h24: bool = True, lang: str = "en") -> Image.Image:
     col = _rgb(color)
     img = Image.new("RGB", (w, h), (0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -163,8 +164,9 @@ def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
         _draw_tabular(img, _time(now, h24, True), 14, (h - 10) // 2, col, colon_pad=2)
 
     elif style == "weekday":
-        s = f"{WEEKDAYS[now.weekday()]} {_time(now, h24)}"
-        _draw_tabular(img, s, 14, (h - 10) // 2, col, colon_pad=2)
+        days = WEEKDAYS if str(lang).lower() == "ru" else WEEKDAYS_EN
+        s = f"{days[now.weekday()]} {_time(now, h24)}"
+        _draw_tabular(img, s, 14 if str(lang).lower() == "ru" else 12, (h - 10) // 2, col, colon_pad=2)
 
     elif style == "secondsbar":
         _draw_tabular(img, _time(now, h24, True), 14, 1, col, colon_pad=2)
@@ -198,16 +200,16 @@ def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
 
 
 def frame_png(style: str, now: datetime, w: int = 64, h: int = 16,
-              color: str = "00ff88", h24: bool = True) -> bytes:
+              color: str = "00ff88", h24: bool = True, lang: str = "en") -> bytes:
     buf = io.BytesIO()
-    render_frame(style, now, w, h, color, h24).save(buf, "PNG", optimize=True)
+    render_frame(style, now, w, h, color, h24, lang).save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
 def clock_gif(style: str, start: datetime, w: int = 64, h: int = 16,
-              color: str = "00ff88", h24: bool = True, seconds: int = 60) -> bytes:
+              color: str = "00ff88", h24: bool = True, seconds: int = 60, lang: str = "en") -> bytes:
     """60 frames, one per second starting at `start`, played at 1000 ms per frame."""
-    frames = [render_frame(style, start + timedelta(seconds=i), w, h, color, h24)
+    frames = [render_frame(style, start + timedelta(seconds=i), w, h, color, h24, lang)
               for i in range(seconds)]
     buf = io.BytesIO()
     frames[0].save(

@@ -423,19 +423,20 @@ def forecast_key(fc: dict) -> str:
     ))
 
 
-async def search_cities(q: str) -> list[dict]:
+async def search_cities(q: str, lang: str = "en") -> list[dict]:
     """Search any city by name via Open-Meteo geocoding; falls back to the built-in list."""
     q = (q or "").strip()
     if len(q) < 2:
         return []
     qk = q.lower()
+    lang = "ru" if str(lang or "en").strip().lower() == "ru" else "en"
     with _cache_lock:
-        hit = _search_cache.get(qk)
+        hit = _search_cache.get(qk + "|" + lang)
         if hit and time.time() - hit[0] < 600:
             return [dict(c) for c in hit[1]]
     results: list[dict] = []
     try:
-        qs = urllib.parse.urlencode({"name": q, "count": 8, "language": "ru", "format": "json"})
+        qs = urllib.parse.urlencode({"name": q, "count": 8, "language": lang, "format": "json"})
         raw = await asyncio.to_thread(_get_json, "https://geocoding-api.open-meteo.com/v1/search?" + qs, 8.0)
         for r in raw.get("results") or []:
             try:
@@ -458,7 +459,7 @@ async def search_cities(q: str) -> list[dict]:
         for c in results:
             c["group"] = "Найдено"
     with _cache_lock:
-        _search_cache[qk] = (time.time(), results)
+        _search_cache[qk + "|" + lang] = (time.time(), results)
     return [dict(c) for c in results]
 
 

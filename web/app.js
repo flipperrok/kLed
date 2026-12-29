@@ -797,7 +797,8 @@
   const clockState = { style: 'minimal', previewImg: null, styles: [], timer: null };
   function clockPreviewUrl(id) {
     const color = $('clockColor').value.slice(1);
-    return '/api/clocks/' + id + '/preview?color=' + color + '&h24=' + ($('clockH24').checked ? 'true' : 'false') + '&t=' + Date.now();
+    const lang = (window.kledGetLang && window.kledGetLang()) || 'en';
+    return '/api/clocks/' + id + '/preview?color=' + color + '&h24=' + ($('clockH24').checked ? 'true' : 'false') + '&lang=' + lang + '&t=' + Date.now();
   }
   function refreshClockPreviews() {
     document.querySelectorAll('#clockStyles .clock-item').forEach((b) => {
@@ -1096,6 +1097,9 @@
   function presetMeta(id) {
     return PRESET_UI.meta ? PRESET_UI.meta.presets.find((p) => p.id === id) : null;
   }
+  function presetDefaultText() {
+    return (window.tr ? window.tr('ЗАНЯТ') : 'ЗАНЯТ');
+  }
   function presetPreviewUrl(id, cfg) {
     const q = new URLSearchParams({
       animation: cfg.animation || 'static',
@@ -1103,7 +1107,7 @@
       font: PRESET_UI.font || cfg.font || 'pixel',
       t: String(Date.now()),
     });
-    if (id === 'busy_timer') { q.set('duration_min', String(cfg.duration_min || 25)); q.set('text', cfg.text || 'ЗАНЯТ'); }
+    if (id === 'busy_timer') { q.set('duration_min', String(cfg.duration_min || 25)); q.set('text', cfg.text || presetDefaultText()); }
     return '/api/presets/' + encodeURIComponent(id) + '/preview?' + q.toString();
   }
   function presetOnTab() {
@@ -1119,7 +1123,7 @@
     });
     if (id === 'busy_timer') {
       q.set('duration_min', String(cfg.duration_min || 25));
-      q.set('text', cfg.text || 'ЗАНЯТ');
+      q.set('text', cfg.text || presetDefaultText());
     }
     return '/api/presets/' + encodeURIComponent(id) + '/sprite?' + q.toString();
   }
@@ -1171,7 +1175,7 @@
     const run = async () => {
       const cfg = presetCfg(id);
       const body = { id, animation: cfg.animation, font: PRESET_UI.font || 'pixel' };
-      if (id === 'busy_timer') { body.duration_min = cfg.duration_min; body.on_finish = cfg.on_finish; body.text = cfg.text || 'ЗАНЯТ'; }
+      if (id === 'busy_timer') { body.duration_min = cfg.duration_min; body.on_finish = cfg.on_finish; body.text = cfg.text || presetDefaultText(); }
       try { await api('/api/presets/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
       catch (e) { /* keep UI responsive; error will surface on start */ }
     };
@@ -1221,8 +1225,8 @@
             '<div class="pr-timed-right">' +
               '<div><div class="pr-sub">На сколько занят</div><div class="pr-presets pr-durations">' + durationChips +
                 '<label class="pr-custom">своё <input class="pr-custom-min" type="number" min="1" max="600" value="' + (+cfg.duration_min) + '" aria-label="Свои минуты"> мин</label></div></div>' +
-              '<div><div class="pr-sub pr-text-head"><span>Текст статуса</span><span class="pr-counter"><span class="pr-text-count">' + String(cfg.text || 'ЗАНЯТ').length + '</span> / ' + maxChars + '</span></div>' +
-                '<input class="pr-text" type="text" maxlength="' + maxChars + '" value="' + escAttr(cfg.text || 'ЗАНЯТ') + '" placeholder="ЗАНЯТ" autocomplete="off" aria-label="Текст статуса ПОМОДОРО"></div>' +
+              '<div><div class="pr-sub pr-text-head"><span>Текст статуса</span><span class="pr-counter"><span class="pr-text-count">' + String(cfg.text || presetDefaultText()).length + '</span> / ' + maxChars + '</span></div>' +
+                '<input class="pr-text" type="text" maxlength="' + maxChars + '" value="' + escAttr(cfg.text || presetDefaultText()) + '" placeholder="ЗАНЯТ" autocomplete="off" aria-label="Текст статуса ПОМОДОРО"></div>' +
               '<div><div class="pr-sub">По окончании</div><select class="pr-select pr-finish">' + finishOpts + '</select></div>' +
               '<div class="pr-timed-actions">' +
                 '<button type="button" class="pr-btn primary pr-start-timed">Занят на ' + (+cfg.duration_min) + ' мин</button>' +
@@ -1268,13 +1272,13 @@
           textInput.addEventListener('input', () => {
             if (textInput.value.length > maxChars) textInput.value = textInput.value.slice(0, maxChars);
             if (textCount) textCount.textContent = textInput.value.length;
-            cfg.text = textInput.value.trim() || 'ЗАНЯТ';
+            cfg.text = textInput.value.trim() || presetDefaultText();
             syncPresetPreview(d.id, false);
             savePresetConfig(d.id, true);
           });
           textInput.addEventListener('blur', () => {
             const t = textInput.value.trim();
-            if (!t) { textInput.value = 'ЗАНЯТ'; cfg.text = 'ЗАНЯТ'; if (textCount) textCount.textContent = '5'; syncPresetPreview(d.id, false); savePresetConfig(d.id, false); }
+            if (!t) { const dft = presetDefaultText(); textInput.value = dft; cfg.text = dft; if (textCount) textCount.textContent = '5'; syncPresetPreview(d.id, false); savePresetConfig(d.id, false); }
             else if (t !== textInput.value) { textInput.value = t; }
           });
         }
@@ -1296,6 +1300,10 @@
       PRESET_UI.font = meta.font || 'pixel';
       fillFontSelect($('prFont'), UNIFIED_FONTS, PRESET_UI.font);
       meta.presets.forEach((p) => { const c = Object.assign({ animation: 'static', font: PRESET_UI.font, duration_min: 25, on_finish: 'free', text: 'ЗАНЯТ' }, p.config || {}); delete c.speed; PRESET_UI.config[p.id] = c; });
+      Object.keys(PRESET_UI.config).forEach((pid) => {
+        const c = PRESET_UI.config[pid];
+        if (pid === 'busy_timer' && (!c.text || c.text === 'ЗАНЯТ' || c.text === 'BUSY')) c.text = presetDefaultText();
+      });
       PRESET_UI.loaded = true;
       buildPresetCards();
       presetPoll();
@@ -2094,7 +2102,7 @@
     const addGroup = (label, items) => {
       if (!items || !items.length) return;
       const g = document.createElement('optgroup');
-      g.label = label;
+      g.setAttribute('label', label);
       items.forEach((c) => {
         const o = document.createElement('option');
         o.value = c.id;
@@ -2622,7 +2630,7 @@
     $('sensAdd').addEventListener('click', () => {
       if (SENS_UI.cards.length >= 4) { toast('Максимум 4 карточки датчиков', true); return; }
       SENS_UI.cards.push({
-        id: 's' + Date.now(), enabled: true, name: 'Датчик ' + (SENS_UI.cards.length + 1), icon: 'temp',
+        id: 's' + Date.now(), enabled: true, name: (window.tr ? window.tr('Датчик ') : 'Датчик ') + (SENS_UI.cards.length + 1), icon: 'temp',
         line1_topic: '', line1_json_key: '', line1_suffix: '°C', line1_color: 'ffd666', line1_value: '+22.0°C',
         line2_topic: '', line2_json_key: '', line2_suffix: '%', line2_color: '37eb91', line2_value: '45%',
       });
@@ -2707,7 +2715,7 @@
   }
 
   // ---------------------------------------------------------------- 1-click Browser Web Serial ESP32 Flasher + Improv Wi-Fi
-  const WF_UI = { boards: [], port: null, reader: null, busy: false };
+  const WF_UI = { boards: [], fwVersion: '2.8.1', port: null, reader: null, busy: false };
   function wfUpdateSupportNote() {
     const el = $('wfSupportNote');
     if (!el) return;
@@ -2726,11 +2734,13 @@
     try {
       const cat = await api('/api/gateway/webflash/catalog');
       WF_UI.boards = (cat && cat.boards) || [];
+      WF_UI.fwVersion = (cat && cat.fw_version) || '2.8.1';
       if ($('wfVerBadge') && cat && cat.fw_version) $('wfVerBadge').textContent = 'v' + cat.fw_version + ' · Improv Wi‑Fi';
       const cur = sel.value || 'esp32-headless';
+      const isRu = window.kledGetLang && window.kledGetLang() === 'ru';
       sel.innerHTML = WF_UI.boards.map((b) =>
         '<option value="' + plEsc(b.id) + '"' + (b.id === cur ? ' selected' : '') + '>' +
-        plEsc(b.name) + (b.available ? '' : ' (не собран)') + '</option>'
+        plEsc((isRu && b.name_ru) ? b.name_ru : b.name) + (b.available ? '' : (isRu ? ' (не собран)' : ' (not built)')) + '</option>'
       ).join('');
       const syncDl = () => {
         if ($('wfDownloadLink') && sel.value) {
@@ -2961,7 +2971,7 @@
             wfSetProgress(true, 'Запись прошивки (' + chipName + ')…', pct);
           },
         });
-        wfSetProgress(true, 'Перезагружаю плату в новую прошивку v2.8.0…', 99);
+        wfSetProgress(true, 'Перезагружаю плату в новую прошивку v' + WF_UI.fwVersion + '…', 99);
         try { await loader.hardReset(); } catch (e) { /* ignore */ }
         try { await transport.disconnect(); } catch (e) { /* ignore */ }
         transport = null;
@@ -3140,9 +3150,11 @@
       const prev = el.textContent;
       const b = evBadgeInfo(ev, elapsed);
       const cls = 'ev-days' + b.cls;
-      if (prev !== b.text) el.textContent = b.text;
+      const disp = window.tr ? window.tr(b.text) : b.text;
+      if (prev !== disp) el.textContent = b.text;
       if (el.className !== cls) el.className = cls;
-      if (i === 0 && prev !== 'салют!' && b.text === 'салют!') {
+      const celTxt = window.tr ? window.tr('салют!') : 'салют!';
+      if (i === 0 && prev !== celTxt && b.text === 'салют!') {
         const im = $('evPreviewImg');
         if (im) im.src = '/api/events/preview?index=0&t=' + Date.now();
       }
@@ -3191,7 +3203,7 @@
   $('evDuration').addEventListener('change', async () => { EV_UI.duration = Math.max(5, Math.min(60, +$('evDuration').value || 5)); await evSave(true); });
   $('evAdd').addEventListener('click', async () => {
     const d = new Date(); d.setDate(d.getDate() + 7);
-    EV_UI.items.push({ id: 'ev' + Date.now(), name: 'Новое событие', date: d.toISOString().slice(0, 10), time: '00:00', icon: 'gift', color: '', days: 7, today: false });
+    EV_UI.items.push({ id: 'ev' + Date.now(), name: (window.tr ? window.tr('Новое событие') : 'Новое событие'), date: d.toISOString().slice(0, 10), time: '00:00', icon: 'gift', color: '', days: 7, today: false });
     evRender();
     await evSave(true);
   });
@@ -3601,7 +3613,36 @@
   setInterval(checkForUpdate, 30000);
   loadGateway(true);
 
+  window.kledOnLangChange = function () {
+    try { loadWebFlashCatalog(); } catch (e) { /* ignore */ }
+    try { refreshClockPreviews(); fetchClockMain(); } catch (e) { /* ignore */ }
+    const active = document.querySelector('#tabs .tab.active');
+    const tab = active ? active.dataset.t : '';
+    try {
+      if (tab === 'astro') loadAstro();
+      else if (tab === 'eco') loadEco(false);
+      else if (tab === 'events') evLoad();
+      else if (tab === 'presets') {
+        PRESET_UI.loaded = false;
+        loadPresets();
+        const act = PRESET_UI.active;
+        loadPresetMainPreview(act && act.active ? act.id : (PRESET_UI.mainId || 'busy'));
+      }
+      else if (tab === 'weather') loadWeather();
+      else if (tab === 'settings') { loadSettings(); loadGateway(); }
+    } catch (e) { /* ignore */ }
+    try {
+      const nt = $('haNotifyText');
+      if (nt && (nt.value === 'DONE!' || nt.value === 'ГОТОВО!')) nt.value = (window.kledGetLang && window.kledGetLang() === 'ru') ? 'ГОТОВО!' : 'DONE!';
+    } catch (e) { /* ignore */ }
+  };
   // ---------------------------------------------------------------- boot
+  if (window.kledInitLangSelect) window.kledInitLangSelect();
+  if (window.kledGetLang) {
+    try {
+      fetch('/api/lang', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: window.kledGetLang() }) }).catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
   const savedUI = restoreUI();
   loadUnifiedFonts();
   document.querySelectorAll('input[type="range"]').forEach(updateRangeFill);
