@@ -370,6 +370,7 @@ def _save_bridge_state(st: dict) -> None:
 gateway_client = GatewayHttpClient()
 _gateway_upload_backoff_until = 0.0
 _cached_alarm_sync: Optional[dict] = None
+_cached_sleep_sync: Optional[dict] = None
 
 
 def panel_transport() -> str:
@@ -650,6 +651,12 @@ async def _gateway_heartbeat_loop() -> None:
             if isinstance(aa, dict) and not aa.get("synced") and _cached_alarm_sync:
                 try:
                     await gateway_client.call("sync_alarms", timeout=6.0, **_cached_alarm_sync)
+                except Exception:  # noqa: BLE001
+                    pass
+            aslp = res.get("auto_sleep") if isinstance(res, dict) else None
+            if isinstance(aslp, dict) and not aslp.get("synced") and _cached_sleep_sync:
+                try:
+                    await gateway_client.call("sync_sleep", timeout=6.0, **_cached_sleep_sync)
                 except Exception:  # noqa: BLE001
                     pass
             pinfo = res.get("panel") if isinstance(res, dict) else None
@@ -1338,6 +1345,23 @@ async def gateway_sync_alarms(payload: dict):
         return {"ok": True, "synced": True, "active_count": res.get("active_count", 0)}
     except Exception as e:  # noqa: BLE001
         log.debug("gateway sync_alarms deferred: %s", e)
+        return {"ok": True, "synced": False}
+
+
+@app.post("/gateway/sleep")
+async def gateway_sync_sleep(payload: dict):
+    global _cached_sleep_sync
+    _cached_sleep_sync = dict(payload or {})
+    url = gateway_url()
+    if not url:
+        return {"ok": True, "synced": False}
+    if gateway_client.base_url != url:
+        gateway_client.set_url(url)
+    try:
+        res = await gateway_client.call("sync_sleep", timeout=6.0, **_cached_sleep_sync)
+        return {"ok": True, "synced": True, "enabled": bool(res.get("enabled")) if isinstance(res, dict) else False}
+    except Exception as e:  # noqa: BLE001
+        log.debug("gateway sync_sleep deferred: %s", e)
         return {"ok": True, "synced": False}
 
 

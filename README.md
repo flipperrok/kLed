@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/flipperrok/kLed?color=0071e3)](https://github.com/flipperrok/kLed/releases)
 [![License](https://img.shields.io/badge/license-MIT-30d158.svg)](LICENSE)
-[![Gateway firmware](https://img.shields.io/badge/gateway%20firmware-v2.8.1-ff9f0a.svg)](firmware/kled_gateway)
+[![Gateway firmware](https://img.shields.io/badge/gateway%20firmware-v2.8.2-ff9f0a.svg)](firmware/kled_gateway)
 [![Docker](https://img.shields.io/badge/docker-compose-0a84ff.svg)](docker-compose.yml)
 [![Docker Hub](https://img.shields.io/docker/v/flipperrok/kled?label=docker%20hub&color=0a84ff)](https://hub.docker.com/r/flipperrok/kled)
 
@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.14.0
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.15.0
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -110,7 +110,7 @@ Ready profiles are defined in `firmware/kled_gateway/platformio.ini`. On headles
 
 1. **One click in the browser (`Web Serial`, no Python or PlatformIO):**
    - Open the standalone flasher **<https://flipperrok.github.io/kLed/>** or **Settings → Flash ESP32 over USB from browser** inside kLed (Chrome / Edge / Brave / Opera).
-   - Plug the board in via USB, pick the board profile and press **Flash over USB** — the browser writes the clean factory image `v2.8.1` at address `0x0`.
+   - Plug the board in via USB, pick the board profile and press **Flash over USB** — the browser writes the clean factory image `v2.8.2` at address `0x0`.
    - Right after flashing, **Improv Wi‑Fi Serial** scans 2.4 GHz networks: enter the password and the board sends its new IP straight to the kLed settings.
 
    ![Web Serial flasher](docs/images/web-flasher.png)
@@ -149,9 +149,9 @@ Ready profiles are defined in `firmware/kled_gateway/platformio.ini`. On headles
 2. Press **Find panel**, choose the discovered PixelJoy matrix and press **Connect** — the gateway stores the panel in NVS and reconnects automatically.
 3. Future firmware updates go over the air: press the **OTA .bin** button in the gateway card and choose `.pio/build/<profile>/firmware.bin` (or `curl -F "firmware=@firmware.bin" http://<gateway-ip>/ota`).
 
-### Autonomous alarms and night mode on the gateway
+### Autonomous Sleep mode and alarms on the gateway
 
-kLed syncs alarm schedules, the night-off window and the time zone into the ESP32 NVS (`op=sync_alarms`), and the board keeps time via NTP. If the kLed server is off or restarting, the gateway **autonomously** turns the panel off at night, fades in the selected sunrise animation before an alarm and shows crisp pixel time `HH:MM` after the ring.
+kLed syncs alarms (`op=sync_alarms`) and the **Sleep mode** schedule (`op=sync_sleep`) separately into the ESP32 NVS, and the board keeps time via NTP. If the kLed server is off or restarting, the gateway **autonomously** handles both: Sleep mode dims and turns the panel off at bedtime and wakes it at wake-up time; alarms fade in the selected sunrise animation before the alarm time and show crisp pixel time `HH:MM` after the ring. An alarm always overrides Sleep mode and can wake the panel inside the sleep window.
 
 ---
 
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.14.0` · gateway firmware `v2.8.1`)
+## Features (`kLed v0.15.0` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).
@@ -178,7 +178,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 - **Astronomy & daylight** — fully offline NOAA solar math for the city coordinates from Weather: sunrise/sunset (`↑ HH:MM / ↓ HH:MM`), daylight duration with daily gain/loss and a spherical `12×12` pixel Moon phase with illumination percentage.
 - **Ecology, UV & magnetic field (`app/eco.py`)** — 3 rotating screens with no API keys (Open‑Meteo Air Quality + NOAA SWPC): `EAQI` air quality and `PM2.5`, UV index (`0..11+`) and planetary `Kp` index with a 9-segment geomagnetic storm bar (`G1–G5`).
 - **Home Assistant / MQTT Auto‑Discovery, webhooks & Home Sensors (`app/ha_mqtt.py`)** — a built-in async MQTT 3.1.1 client (no external libraries) registers the `kLed Panel` device in Home Assistant (power, brightness, active mode select, Wi‑Fi and BLE RSSI), accepts pop-up notifications over any active screen (`POST /api/notify` and MQTT topic `<prefix>/notify`) and shows up to 4 configurable room/outdoor sensor cards (also available as a Playlist step).
-- **One-click ESP32 flashing from the browser (`Web Serial` + `Improv Wi‑Fi Serial`)** — clean firmware `v2.8.1` images for all 5 board profiles are bundled into the container and flashed from the Settings tab with instant USB Wi‑Fi provisioning.
+- **One-click ESP32 flashing from the browser (`Web Serial` + `Improv Wi‑Fi Serial`)** — clean firmware `v2.8.2` images for all 5 board profiles are bundled into the container and flashed from the Settings tab with instant USB Wi‑Fi provisioning.
 - **Events** — countdowns with unified `14×14` icons (gift, tree, cake, case, heart, star, balloon) and yearly repeat (`Yearly` checkbox):
   - a day or more ahead — rotating icon, day count and event title;
   - within 24 hours — live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
@@ -187,7 +187,9 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 - **Playlist** — automatic carousel of modes with configurable step duration: clock, weather, astronomy, ecology, home sensors, events, finance, scenes, statuses and saved Pixel drawings.
 - **Scenes** — 18 seamless procedural `64×16` animations (Aurora, Plasma, Spiral, Nebula, Lava Lamp, Stripes, Equalizer, Radar, DNA, Heart, Bounce, Matrix, Stars, Fire, Thunderstorm, Snowfall, Meteors, Fireflies).
 - **Presets & Pomodoro** — quick statuses (*BUSY*, *MEETING*, *FREE*) and a *POMODORO* focus timer with editable status text and an automatic finish action.
-- **Timer**, **scheduled Reminders** (pop over the active mode with a bell), **Finance** (currency and crypto rates) and **Alarm / Sunrise** (4 animated sunrise GIFs with live `HH:MM` + night screen-off).
+- **Sleep mode (`Режим сна`)** — a separate iPhone-like sleep schedule that only controls automatic panel screen off/on: bedtime and wake-up times, days of the week (wake-up days), optional wind-down dimming (5–60 min before bedtime) and “restore previous screen” after wake-up. Sleep mode is stored in its own `sleep.json`, configured in its own tab, and synced to the ESP32 gateway separately from alarms; legacy night-mode settings migrate automatically.
+- **Alarms / Sunrise** — independent from Sleep mode: 4 animated sunrise GIFs with live `HH:MM`, configurable lead time and target brightness. An alarm always overrides Sleep mode and wakes the panel even inside the sleep window; after dismissal the panel returns to Sleep mode if the window is still active.
+- **Timer**, **scheduled Reminders** (pop over the active mode with a bell) and **Finance** (currency and crypto rates).
 - **One-click backup** (`Settings → Backup`) — full export/import of all drawings, events, alarms, reminders, playlist, sensor cards, MQTT and settings in a single `.json` file.
 - **PWA for phones** — install to the iOS / Android home screen when served over HTTPS (Nginx Proxy Manager / Cloudflare Tunnel / Tailscale).
 

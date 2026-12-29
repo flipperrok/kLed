@@ -1137,26 +1137,168 @@ ALARM_ANIMATIONS = [
 ]
 ALARM_ANIM_IDS = [a["id"] for a in ALARM_ANIMATIONS]
 ALARMS_DEFAULT = {
-    "enabled": True, "night_off": True, "night_start": "00:30", "night_end": "07:00",
+    "enabled": True,
     "alarms": [{"id": "a1", "time": "07:00", "days": [1, 2, 3, 4, 5], "enabled": False,
                 "sunrise_min": 20, "animation": "sun_digits", "brightness": 70}],
     "runtime": {"active_id": None, "phase": None, "started_at": 0, "last_step": -1,
-                "night_applied": False, "ring_until": 0, "alarm_fired_key": ""},
+                "ring_until": 0, "fired_key": ""},
 }
 
 
 def load_alarms() -> dict:
-    st = _state_load(ALARMS_FILE, ALARMS_DEFAULT)
+    raw = _state_load(ALARMS_FILE, ALARMS_DEFAULT)
+    st = {k: v for k, v in raw.items() if k not in ("night_off", "night_start", "night_end")}
     st["alarms"] = [a for a in (st.get("alarms") or []) if isinstance(a, dict)]
-    st["night_off"] = bool(st.get("night_off", True))
     st["enabled"] = bool(st.get("enabled", True))
     if not isinstance(st.get("runtime"), dict):
         st["runtime"] = dict(ALARMS_DEFAULT["runtime"])
+    else:
+        st["runtime"].pop("night_applied", None)
     return st
 
 
 def save_alarms(st: dict) -> None:
-    _state_save(ALARMS_FILE, st)
+    clean = {k: v for k, v in st.items() if k not in ("night_off", "night_start", "night_end")}
+    _state_save(ALARMS_FILE, clean)
+
+
+# ---- Sleep mode: automatic panel screen off/on schedule (independent from alarms)
+SLEEP_FILE = DATA_DIR / "sleep.json"
+SLEEP_DEFAULT = {
+    "enabled": True,
+    "sleep_at": "00:30",
+    "wake_at": "07:00",
+    "days": [0, 1, 2, 3, 4, 5, 6],
+    "dim_min": 0,
+    "restore_last": True,
+    "runtime": {"mode": "awake", "sleep_applied": False, "dim_level": -1, "last_key": ""},
+}
+
+
+def load_sleep() -> dict:
+    """Load Sleep schedule. On first run migrates legacy night_* fields from alarms.json."""
+    if not SLEEP_FILE.exists():
+        legacy = {}
+        try:
+            if ALARMS_FILE.exists():
+                raw = json.loads(ALARMS_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    legacy = raw
+        except Exception:  # noqa: BLE001
+            legacy = {}
+        st = {"enabled": bool(legacy.get("night_off", True)),
+              "sleep_at": str(legacy.get("night_start") or "00:30")[:5],
+              "wake_at": str(legacy.get("night_end") or "07:00")[:5],
+              "days": [0, 1, 2, 3, 4, 5, 6],
+              "dim_min": 0,
+              "restore_last": True,
+              "runtime": dict(SLEEP_DEFAULT["runtime"])}
+        save_sleep(st)
+        return st
+    st = _state_load(SLEEP_FILE, SLEEP_DEFAULT)
+    st["enabled"] = bool(st.get("enabled", True))
+    for k, fb in (("sleep_at", "00:30"), ("wake_at", "07:00")):
+        v = str(st.get(k) or fb)
+        hh, mm = _hm(v, _hm(fb, (0, 30)))
+        st[k] = f"{hh:02d}:{mm:02d}"
+    days = []
+    for d in (st.get("days") if isinstance(st.get("days"), list) else []):
+        try:
+            di = int(d)
+            if 0 <= di <= 6 and di not in days:
+                days.append(di)
+        except (TypeError, ValueError):
+            pass
+    st["days"] = sorted(days) if (st.get("days") is not None and len(days) > 0) else ([0, 1, 2, 3, 4, 5, 6] if st.get("days") is None else days)
+    try:
+        st["dim_min"] = max(0, min(60, int(st.get("dim_min", 0) or 0)))
+    except (TypeError, ValueError):
+        st["dim_min"] = 0
+    st["restore_last"] = bool(st.get("restore_last", True))
+    rt = st.get("runtime") if isinstance(st.get("runtime"), dict) else {}
+    base_rt = dict(SLEEP_DEFAULT["runtime"])
+    base_rt.update(rt)
+    if base_rt.get("mode") not in ("awake", "dim", "off"):
+        base_rt["mode"] = "awake"
+    st["runtime"] = base_rt
+    return st
+
+
+def save_sleep(st: dict) -> None:
+    _state_save(SLEEP_FILE, st)
+
+
+def sleep_window_state(now: datetime, st: dict) -> tuple[str, float]:
+    """Return ('awake'|'dim'|'off', dim_progress) for the Sleep schedule at local `now`.
+
+    Day-of-week mask follows the wake-up day (Mon=0..Sun=6, same as alarms):
+    e.g. days=[0..4] means bedtime Sun–Thu -> wake Mon–Fri.
+    """
+    if not st.get("enabled", True):
+        return "awake", 0.0
+    days = []
+    for d in (st.get("days") if isinstance(st.get("days"), list) else []):
+        try:
+            di = int(d)
+            if 0 <= di <= 6 and di not in days:
+                days.append(di)
+        except (TypeError, ValueError):
+            pass
+    if not days:
+        return "awake", 0.0
+    sh, sm = _hm(str(st.get("sleep_at") or "00:30"), (0, 30))
+    wh, wm = _hm(str(st.get("wake_at") or "07:00"), (7, 0))
+    sleep_min, wake_min = sh * 60 + sm, wh * 60 + wm
+    dur_min = (wake_min - sleep_min) % 1440
+    if dur_min == 0:
+        return "awake", 0.0
+    dim_min = max(0, min(60, int(st.get("dim_min", 0) or 0)))
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for k in range(-1, 3):
+        wake_day = day0 + timedelta(days=k)
+        if wake_day.weekday() not in days:
+            continue
+        wake_dt = wake_day + timedelta(minutes=wake_min)
+        start_dt = wake_dt - timedelta(minutes=dur_min)
+        if start_dt <= now < wake_dt:
+            return "off", 0.0
+        if dim_min > 0:
+            dim_start = start_dt - timedelta(minutes=dim_min)
+            if dim_start <= now < start_dt:
+                prog = (now - dim_start).total_seconds() / float(dim_min * 60)
+                return "dim", max(0.0, min(1.0, prog))
+    return "awake", 0.0
+
+
+def next_sleep_event(now: datetime, st: dict) -> Optional[tuple[datetime, str]]:
+    """Return the next (datetime, 'sleep'|'wake') event for the Sleep schedule."""
+    if not st.get("enabled", True):
+        return None
+    days = [int(d) for d in (st.get("days") if isinstance(st.get("days"), list) else []) if str(d).isdigit()]
+    if not days:
+        return None
+    sh, sm = _hm(str(st.get("sleep_at") or "00:30"), (0, 30))
+    wh, wm = _hm(str(st.get("wake_at") or "07:00"), (7, 0))
+    sleep_min, wake_min = sh * 60 + sm, wh * 60 + wm
+    dur_min = (wake_min - sleep_min) % 1440
+    if dur_min == 0:
+        return None
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    events = []
+    for k in range(0, 10):
+        wake_day = day0 + timedelta(days=k)
+        if wake_day.weekday() not in days:
+            continue
+        wake_dt = wake_day + timedelta(minutes=wake_min)
+        start_dt = wake_dt - timedelta(minutes=dur_min)
+        if start_dt > now:
+            events.append((start_dt, "sleep"))
+        if wake_dt > now:
+            events.append((wake_dt, "wake"))
+    if not events:
+        return None
+    events.sort(key=lambda x: x[0])
+    return events[0]
 
 
 ALARM_FRAME_MS = 140

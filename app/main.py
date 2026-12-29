@@ -45,7 +45,7 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 _ASSET_FILES = (
     "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
@@ -230,6 +230,7 @@ async def gateway_config(req: GatewayConfigReq):
     try:
         res = await bridge.call("POST", "/gateway/config", json={"ip": req.ip})
         asyncio.create_task(_sync_alarms_to_gateway(force=True))
+        asyncio.create_task(_sync_sleep_to_gateway(force=True))
         return res
     except bridge.BridgeError as e:
         raise _http(e)
@@ -249,6 +250,7 @@ async def gateway_connect(req: GatewayConnectReq):
         res = await bridge.call("POST", "/gateway/connect",
                                  json={"address": req.address, "name": req.name})
         asyncio.create_task(_sync_alarms_to_gateway(force=True))
+        asyncio.create_task(_sync_sleep_to_gateway(force=True))
         return res
     except bridge.BridgeError as e:
         raise _http(e)
@@ -283,7 +285,7 @@ def _load_webflash_catalog() -> dict:
             return raw
     except Exception:  # noqa: BLE001
         pass
-    return {"fw_version": "2.8.1", "improv": True, "boards": []}
+    return {"fw_version": "2.8.2", "improv": True, "boards": []}
 
 
 @app.get("/api/gateway/webflash/catalog")
@@ -613,6 +615,7 @@ async def brightness(req: BrightnessReq):
     st["brightness"] = int(req.level)
     _save_settings(st)
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_sync_sleep_to_gateway(force=True))
     asyncio.create_task(ha_mqtt.mqtt_bridge.publish_panel_state(power=bool(st.get("power", True)), brightness=int(req.level)))
     try:
         return await bpost("/brightness", req.model_dump())
@@ -629,6 +632,7 @@ async def set_flip(req: FlipReq):
     st["flip"] = bool(req.flip)
     _save_settings(st)
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_sync_sleep_to_gateway(force=True))
     pushed = False
     try:
         await bpost("/flip", {"flip": bool(req.flip)})
@@ -1172,6 +1176,10 @@ async def _clock_ticker() -> None:
                 await _alarm_tick()
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                await _sleep_tick()
+            except Exception:  # noqa: BLE001
+                pass
         # Snap wake-up to both raw wall-clock second boundaries (.002s) and BLE-lead-compensated
         # countdown boundaries so 1 Hz frames never suffer phase-slip beat jitter.
         after_ts = time.time()
@@ -1184,7 +1192,15 @@ async def _clock_ticker() -> None:
 @app.on_event("startup")
 async def _startup() -> None:
     try:
+        extras.load_sleep()  # one-time migration of legacy night_* fields from alarms.json
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         await _alarm_tick()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await _sleep_tick()
     except Exception:  # noqa: BLE001
         pass
     ha_mqtt.mqtt_bridge.app_version = APP_VERSION
@@ -1194,6 +1210,7 @@ async def _startup() -> None:
     asyncio.create_task(_mqtt_telemetry_ticker())
     asyncio.create_task(_sync_lang_to_gateway(str(_load_settings().get("lang") or "en")))
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_sync_sleep_to_gateway(force=True))
     asyncio.create_task(_clock_ticker())
     asyncio.create_task(_preset_ticker())
     asyncio.create_task(_reconnect_ticker())
@@ -1946,6 +1963,7 @@ async def put_settings(req: SettingsReq):
     st["tz"] = req.tz
     _save_settings(st)
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_sync_sleep_to_gateway(force=True))
     # sync the panel RTC as well (best effort: panel may be disconnected)
     synced = False
     try:
@@ -3485,6 +3503,7 @@ _events_lock = asyncio.Lock()
 _finance_lock = asyncio.Lock()
 _playlist_lock = asyncio.Lock()
 _alarm_holding = False
+_sleep_holding = False
 _reminder_task: asyncio.Task | None = None
 _reminder_active: dict | None = None
 
@@ -4122,9 +4141,6 @@ def _build_gateway_alarms_payload(ast: Optional[dict] = None) -> dict:
         })
     return {
         "enabled": bool(ast.get("enabled", True)),
-        "night_off": bool(ast.get("night_off", True)),
-        "night_start": str(ast.get("night_start") or "00:30")[:5],
-        "night_end": str(ast.get("night_end") or "07:00")[:5],
         "tz_offset_s": tz_off,
         "restore_brightness": max(1, min(100, int(sst.get("brightness", 35) or 35))),
         "flip": bool(sst.get("flip", False)),
@@ -4149,6 +4165,55 @@ async def _sync_alarms_to_gateway(force: bool = False, ast: Optional[dict] = Non
         pass
 
 
+_last_gw_sleep_sig = ""
+_last_gw_sleep_sync_at = 0.0
+
+
+def _build_gateway_sleep_payload(slp: Optional[dict] = None) -> dict:
+    slp = slp if isinstance(slp, dict) else extras.load_sleep()
+    sst = _load_settings()
+    try:
+        tz_off = int(datetime.now(ZoneInfo(sst.get("tz", "Europe/Moscow"))).utcoffset().total_seconds())
+    except Exception:  # noqa: BLE001
+        tz_off = 10800
+    days = []
+    for d in (slp.get("days") if isinstance(slp.get("days"), list) else []):
+        try:
+            di = int(d)
+            if 0 <= di <= 6 and di not in days:
+                days.append(di)
+        except (TypeError, ValueError):
+            pass
+    return {
+        "enabled": bool(slp.get("enabled", True)),
+        "sleep_at": str(slp.get("sleep_at") or "00:30")[:5],
+        "wake_at": str(slp.get("wake_at") or "07:00")[:5],
+        "days": sorted(days),
+        "dim_min": max(0, min(60, int(slp.get("dim_min", 0) or 0))),
+        "restore_last": bool(slp.get("restore_last", True)),
+        "tz_offset_s": tz_off,
+        "restore_brightness": max(1, min(100, int(sst.get("brightness", 35) or 35))),
+        "flip": bool(sst.get("flip", False)),
+        "lang": _ui_lang(),
+    }
+
+
+async def _sync_sleep_to_gateway(force: bool = False, slp: Optional[dict] = None) -> None:
+    global _last_gw_sleep_sig, _last_gw_sleep_sync_at
+    payload = _build_gateway_sleep_payload(slp)
+    sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    now = time.time()
+    if not force and sig == _last_gw_sleep_sig and (now - _last_gw_sleep_sync_at) < 120.0:
+        return
+    _last_gw_sleep_sync_at = now
+    try:
+        res = await bridge.post_json("/gateway/sleep", payload)
+        if isinstance(res, dict) and res.get("synced"):
+            _last_gw_sleep_sig = sig
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _alarm_next_sunrise(alarm: dict, now: datetime) -> datetime:
     h, m = extras._hm(alarm.get("time", "07:00"), (7, 0))
     adt = now.replace(hour=h, minute=m, second=0, microsecond=0)
@@ -4161,11 +4226,18 @@ async def _alarm_end_active(restore: bool = True) -> None:
     st = extras.load_alarms()
     rt = st.get("runtime") or {}
     rt.update({"active_id": None, "phase": None, "started_at": 0.0, "last_step": -1,
-               "last_key": "", "ring_until": 0.0, "night_applied": False})
+               "last_key": "", "ring_until": 0.0})
     st["runtime"] = rt
     extras.save_alarms(st)
     _alarm_holding = False
     if restore:
+        try:
+            mode, _ = extras.sleep_window_state(_now_local(), extras.load_sleep())
+            if mode in ("off", "dim"):
+                await _sleep_tick(force=True)
+                return
+        except Exception:  # noqa: BLE001
+            pass
         try:
             await _apply_saved_hardware()
             await _restore_last_content(immediate=True)
@@ -4180,7 +4252,7 @@ async def _alarm_tick() -> None:
     rt = st.get("runtime") or {}
     alarms = [a for a in st.get("alarms") or [] if a.get("enabled", True)]
     if not st.get("enabled"):
-        if _alarm_holding or rt.get("active_id") or rt.get("night_applied"):
+        if _alarm_holding or rt.get("active_id"):
             await _alarm_end_active()
         return
     now = _now_local()
@@ -4277,7 +4349,7 @@ async def _alarm_tick() -> None:
             return
         await _alarm_end_active()
         return
-    # night off and wake-up window
+    # Alarm-only schedule: Sleep mode (auto panel off/on) is handled separately by _sleep_tick().
     today_candidates = []
     for a in alarms:
         days = a.get("days")
@@ -4290,41 +4362,6 @@ async def _alarm_tick() -> None:
         wdt = _alarm_next_sunrise(a, now)
         if wdt.date() == now.date():
             today_candidates.append((wdt, a))
-    wake_dt = min([w[0] for w in today_candidates], default=None)
-    if wake_dt is None:
-        eh, em = extras._hm(st.get("night_end", "07:00"), (7, 0))
-        wake_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
-    sh, sm = extras._hm(st.get("night_start", "00:30"), (0, 30))
-    now_min = now.hour * 60 + now.minute
-    start_min = sh * 60 + sm
-    wake_min = wake_dt.hour * 60 + wake_dt.minute
-    in_night = bool(st.get("night_off", True)) and (start_min <= now_min < wake_min)
-    if in_night:
-        if not rt.get("night_applied"):
-            rt["night_applied"] = True
-            st["runtime"] = rt
-            extras.save_alarms(st)
-            _alarm_holding = True
-            try:
-                bst = await bridge.status()
-                if bst.get("connected"):
-                    await bridge.call("POST", "/power", json={"on": False})
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            _alarm_holding = True
-        return
-    if rt.get("night_applied"):
-        rt["night_applied"] = False
-        st["runtime"] = rt
-        extras.save_alarms(st)
-        _alarm_holding = False
-        try:
-            await _apply_saved_hardware()
-            await _restore_last_content(immediate=True)
-        except Exception:  # noqa: BLE001
-            pass
-        return
     for wdt, a in sorted(today_candidates, key=lambda x: x[0]):
         h, m = extras._hm(a.get("time", "07:00"), (7, 0))
         adt = now.replace(hour=h, minute=m, second=0, microsecond=0)
@@ -4333,9 +4370,10 @@ async def _alarm_tick() -> None:
             # Never call naive wdt.timestamp() (Docker OS timezone is UTC while `now`/`wdt` are local!).
             already_s = max(0.0, (now - wdt).total_seconds())
             rt.update({"active_id": str(a.get("id")), "phase": "sunrise", "started_at": now_ts - already_s,
-                       "last_step": -1, "last_key": "", "ring_until": 0.0, "night_applied": False, "fired_key": fired_key})
+                       "last_step": -1, "last_key": "", "ring_until": 0.0, "fired_key": fired_key})
             st["runtime"] = rt
             extras.save_alarms(st)
+            _sleep_yield_to_alarm()
             _alarm_holding = True
             try:
                 bst = await bridge.status()
@@ -4345,6 +4383,84 @@ async def _alarm_tick() -> None:
             except Exception:  # noqa: BLE001
                 pass
             return
+
+
+def _sleep_yield_to_alarm() -> None:
+    """Alarm sunrise/ring has priority over Sleep mode: drop sleep holding without restoring."""
+    global _sleep_holding
+    _sleep_holding = False
+    try:
+        slp = extras.load_sleep()
+        rt = slp.get("runtime") or {}
+        if rt.get("mode") not in (None, "awake") or rt.get("sleep_applied") or int(rt.get("dim_level", -1)) >= 0:
+            rt.update({"mode": "awake", "sleep_applied": False, "dim_level": -1, "last_key": ""})
+            slp["runtime"] = rt
+            extras.save_sleep(slp)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _sleep_tick(force: bool = False) -> None:
+    """Independent Sleep mode tick: dim -> panel off at bedtime -> panel on at wake time.
+
+    Alarm sunrise/ring always overrides Sleep mode; when the alarm ends and the Sleep
+    window is still active, _alarm_end_active() hands control back to this tick.
+    """
+    global _sleep_holding
+    slp = extras.load_sleep()
+    await _sync_sleep_to_gateway(force=False, slp=slp)
+    rt = slp.get("runtime") or {}
+    ast = extras.load_alarms()
+    art = ast.get("runtime") or {}
+    if bool(art.get("active_id")) or _alarm_holding:
+        if rt.get("mode") not in (None, "awake") or rt.get("sleep_applied") or int(rt.get("dim_level", -1)) >= 0:
+            _sleep_yield_to_alarm()
+        return
+    now = _now_local()
+    mode, prog = extras.sleep_window_state(now, slp)
+    saved_b = max(1, min(100, int(_load_settings().get("brightness", 80) or 80)))
+
+    if mode == "awake":
+        if rt.get("mode") not in (None, "awake") or rt.get("sleep_applied") or int(rt.get("dim_level", -1)) >= 0 or _sleep_holding:
+            was_off = rt.get("mode") == "off" or bool(rt.get("sleep_applied"))
+            rt.update({"mode": "awake", "sleep_applied": False, "dim_level": -1, "last_key": ""})
+            slp["runtime"] = rt
+            extras.save_sleep(slp)
+            _sleep_holding = False
+            try:
+                await _apply_saved_hardware()
+                if was_off and slp.get("restore_last", True):
+                    await _restore_last_content(immediate=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
+    if mode == "dim":
+        level = max(1, min(100, int(round(saved_b * (1.0 - prog)))))
+        if _sleep_holding:
+            _sleep_holding = False
+        if rt.get("mode") != "dim" or int(rt.get("dim_level", -1)) != level or not rt.get("sleep_applied"):
+            rt.update({"mode": "dim", "sleep_applied": True, "dim_level": level, "last_key": ""})
+            slp["runtime"] = rt
+            extras.save_sleep(slp)
+            try:
+                await bridge.call("POST", "/brightness", json={"level": level})
+            except bridge.BridgeError:
+                pass
+        return
+
+    # mode == "off"
+    if rt.get("mode") != "off" or not rt.get("sleep_applied") or int(rt.get("dim_level", -1)) != -1 or not _sleep_holding:
+        rt.update({"mode": "off", "sleep_applied": True, "dim_level": -1, "last_key": ""})
+        slp["runtime"] = rt
+        extras.save_sleep(slp)
+        _sleep_holding = True
+        try:
+            await bridge.call("POST", "/power", json={"on": False})
+        except bridge.BridgeError:
+            pass
+    else:
+        _sleep_holding = True
 
 
 # ---- extra API endpoints
@@ -4585,18 +4701,12 @@ async def alarms_get():
 
 @app.put("/api/alarms")
 async def alarms_put(payload: dict):
+    extras.load_sleep()  # ensure legacy night_* values are migrated before alarms.json is rewritten
     st = extras.load_alarms()
-    for key in ("enabled", "night_off"):
-        if key in payload:
-            st[key] = bool(payload[key])
-    for key in ("night_start", "night_end"):
-        if key in payload and isinstance(payload[key], str):
-            st[key] = payload[key][:5]
+    if "enabled" in payload:
+        st["enabled"] = bool(payload["enabled"])
     if isinstance(payload.get("alarms"), list):
         st["alarms"] = payload["alarms"]
-    extras._state_save(extras.ALARMS_FILE, st)
-    st = extras.load_alarms()
-    # normalize saved alarms minimally
     clean = []
     for i, a in enumerate(st.get("alarms") or []):
         if not isinstance(a, dict):
@@ -4623,6 +4733,7 @@ async def alarms_put(payload: dict):
             "brightness": max(1, min(100, int(a.get("brightness", 70) or 70))),
         })
     st["alarms"] = clean
+    st["runtime"] = {k: v for k, v in (st.get("runtime") or {}).items() if k != "night_applied"}
     extras.save_alarms(st)
     asyncio.create_task(_sync_alarms_to_gateway(force=True, ast=st))
     return {"ok": True, "state": st, "animations": extras.ALARM_ANIMATIONS}
@@ -4635,6 +4746,65 @@ async def alarms_dismiss():
     if rt.get("active_id"):
         await _alarm_end_active()
     return {"ok": True}
+
+
+def _normalize_sleep_state(payload: dict, base: dict) -> dict:
+    st = dict(extras.SLEEP_DEFAULT)
+    for k in ("enabled", "sleep_at", "wake_at", "days", "dim_min", "restore_last"):
+        if k in base:
+            st[k] = base.get(k)
+    if "enabled" in payload:
+        st["enabled"] = bool(payload["enabled"])
+    for k, fb in (("sleep_at", "00:30"), ("wake_at", "07:00")):
+        if isinstance(payload.get(k), str):
+            hh, mm = extras._hm(payload[k], extras._hm(str(st.get(k) or fb), extras._hm(fb, (0, 30))))
+            st[k] = f"{hh:02d}:{mm:02d}"
+    if isinstance(payload.get("days"), list):
+        days = []
+        for d in payload["days"]:
+            try:
+                di = int(d)
+                if 0 <= di <= 6 and di not in days:
+                    days.append(di)
+            except (TypeError, ValueError):
+                pass
+        st["days"] = sorted(days)
+    if "dim_min" in payload:
+        try:
+            st["dim_min"] = max(0, min(60, int(payload.get("dim_min") or 0)))
+        except (TypeError, ValueError):
+            st["dim_min"] = 0
+    if "restore_last" in payload:
+        st["restore_last"] = bool(payload["restore_last"])
+    rt = base.get("runtime") if isinstance(base.get("runtime"), dict) else {}
+    out_rt = dict(extras.SLEEP_DEFAULT["runtime"])
+    out_rt.update(rt)
+    st["runtime"] = out_rt
+    return st
+
+
+@app.get("/api/sleep")
+async def sleep_get():
+    slp = extras.load_sleep()
+    return {"state": slp}
+
+
+@app.put("/api/sleep")
+async def sleep_put(payload: dict):
+    base = extras.load_sleep()
+    old_sched = (base.get("enabled"), base.get("sleep_at"), base.get("wake_at"), base.get("days"), base.get("dim_min"), base.get("restore_last"))
+    st = _normalize_sleep_state(payload, base)
+    new_sched = (st.get("enabled"), st.get("sleep_at"), st.get("wake_at"), st.get("days"), st.get("dim_min"), st.get("restore_last"))
+    if old_sched != new_sched:
+        st["runtime"] = dict(extras.SLEEP_DEFAULT["runtime"])
+    extras.save_sleep(st)
+    asyncio.create_task(_sync_sleep_to_gateway(force=True, slp=st))
+    try:
+        await _sleep_tick(force=True)
+    except Exception:  # noqa: BLE001
+        pass
+    st = extras.load_sleep()
+    return {"ok": True, "state": st}
 
 
 @app.get("/api/alarms/preview")
@@ -4802,6 +4972,10 @@ async def _live_panel_meta_raw() -> dict:
         rid = _reminder_active.get("id")
         return {"key": f"reminder:{rid}:{int(float(_reminder_active.get('until') or 0))}",
                 "label": "напоминание · " + str(_reminder_active.get("text") or "")[:24], "kind": "reminder"}
+    if _sleep_holding and not _alarm_holding:
+        slp = extras.load_sleep()
+        return {"key": "sleep:off:" + str(slp.get("wake_at") or "07:00"),
+                "label": "режим сна · экран выключен до " + str(slp.get("wake_at") or "07:00"), "kind": "sleep"}
     ast = extras.load_alarms()
     art = ast.get("runtime") or {}
     if _alarm_holding and art.get("active_id"):
@@ -4961,6 +5135,8 @@ async def _live_panel_meta() -> dict:
         label = "Напоминание"
     elif _alarm_holding:
         label = "Будильник"
+    elif _sleep_holding:
+        label = "Режим сна"
     elif extras.load_playlist().get("active"):
         label = "Плейлист"
     else:
@@ -5195,6 +5371,7 @@ async def backup_export():
     rst = extras.load_reminders()
     fst = extras.load_finance()
     alst = extras.load_alarms()
+    slp = extras.load_sleep()
     plst = extras.load_playlist()
     pgal = extras.load_pixel_gallery()
 
@@ -5235,10 +5412,15 @@ async def backup_export():
             },
             "alarms": {
                 "enabled": bool(alst.get("enabled", True)),
-                "night_off": bool(alst.get("night_off", True)),
-                "night_start": alst.get("night_start", "00:30"),
-                "night_end": alst.get("night_end", "07:00"),
                 "alarms": alst.get("alarms") or [],
+            },
+            "sleep": {
+                "enabled": bool(slp.get("enabled", True)),
+                "sleep_at": slp.get("sleep_at", "00:30"),
+                "wake_at": slp.get("wake_at", "07:00"),
+                "days": slp.get("days") if isinstance(slp.get("days"), list) else [0, 1, 2, 3, 4, 5, 6],
+                "dim_min": int(slp.get("dim_min", 0) or 0),
+                "restore_last": bool(slp.get("restore_last", True)),
             },
             "playlist": {"active": bool(plst.get("active")), "steps": plst.get("steps") or []},
             "pixel_gallery": {"items": pgal.get("items") or []},
@@ -5387,6 +5569,29 @@ async def backup_import(file: UploadFile = File(...)):
         fst["last_key"] = ""
         extras.save_finance(fst)
 
+    legacy_night = {}
+    if isinstance(data.get("alarms"), dict):
+        a_in = data["alarms"]
+        for k in ("night_off", "night_start", "night_end"):
+            if k in a_in:
+                legacy_night[k] = a_in[k]
+    if isinstance(data.get("sleep"), dict):
+        sl_base = extras.load_sleep()
+        sl_new = _normalize_sleep_state(data["sleep"], sl_base)
+        sl_new["runtime"] = dict(extras.SLEEP_DEFAULT["runtime"])
+        extras.save_sleep(sl_new)
+    elif legacy_night:
+        sl_base = extras.load_sleep()
+        legacy_payload = {"days": [0, 1, 2, 3, 4, 5, 6], "dim_min": 0, "restore_last": True}
+        if "night_off" in legacy_night:
+            legacy_payload["enabled"] = bool(legacy_night["night_off"])
+        if isinstance(legacy_night.get("night_start"), str):
+            legacy_payload["sleep_at"] = legacy_night["night_start"]
+        if isinstance(legacy_night.get("night_end"), str):
+            legacy_payload["wake_at"] = legacy_night["night_end"]
+        sl_new = _normalize_sleep_state(legacy_payload, sl_base)
+        sl_new["runtime"] = dict(extras.SLEEP_DEFAULT["runtime"])
+        extras.save_sleep(sl_new)
     if isinstance(data.get("alarms"), dict):
         await alarms_put(data["alarms"])
     alst = extras.load_alarms()
@@ -5405,6 +5610,11 @@ async def backup_import(file: UploadFile = File(...)):
         plst = extras.load_playlist()
 
     asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_sync_sleep_to_gateway(force=True))
+    try:
+        await _sleep_tick(force=True)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         await _apply_saved_hardware()
         await _restore_last_content(immediate=True)
@@ -5472,7 +5682,7 @@ _after_connect_task: asyncio.Task | None = None
 
 
 def _splash_active() -> bool:
-    return _alarm_holding or time.time() < _splash_until
+    return _alarm_holding or _sleep_holding or time.time() < _splash_until
 
 
 def _cancel_connect_splash() -> None:
@@ -5520,8 +5730,10 @@ async def _after_connect_flow() -> None:
     """Right after connecting: play the splash animation, then restore saved hardware and content."""
     global _splash_until, _splash_gen
     try:
-        ast = extras.load_alarms()
-        if _alarm_holding or bool((ast.get("runtime") or {}).get("night_applied")):
+        if _alarm_holding or _sleep_holding:
+            return
+        mode, _ = extras.sleep_window_state(_now_local(), extras.load_sleep())
+        if mode in ("off", "dim"):
             return
     except Exception:  # noqa: BLE001
         pass

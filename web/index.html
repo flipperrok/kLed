@@ -81,6 +81,10 @@
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.8 14.2A5.8 5.8 0 0 1 8.3 4.1a6 6 0 1 0 7.6 9.3 5.7 5.7 0 0 1-2.1.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="14.6" cy="5.4" r="1" fill="currentColor"/></svg>
               <span>Астрономия</span>
             </button>
+            <button class="tab" data-t="sleep">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.8 12.6A5.2 5.2 0 0 1 7.4 5.2a5.8 5.8 0 1 0 7.4 7.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+              <span>Режим сна</span>
+            </button>
             <button class="tab" data-t="eco">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.8 4.2C9.5 4.2 5 7.4 5 12.6c0 1.4.5 2.5 1.4 3.4 5.2 0 9.4-4.2 9.4-11.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4.2 15.8c2.2-2.4 5.1-4.6 8.3-6.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
               <span>Экология</span>
@@ -502,19 +506,71 @@
           <div class="hint callout">Валюта — ЦБ РФ, крипта — CoinGecko. Если источник недоступен, показывается последний известный курс. Проценты и стрелки — компактным пиксельным шрифтом, всё помещается в 64×16.</div>
         </div>
 
+        <!-- SLEEP -->
+        <div class="pane" id="pane-sleep">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Режим сна</div>
+              <div class="pane-sub">Автовыключение и включение панели по расписанию · независимо от будильников</div>
+            </div>
+          </div>
+          <div class="row ex-settings">
+            <label class="sw"><input type="checkbox" id="sleepEnabled" checked>Режим сна включён</label>
+            <span class="hint" id="sleepStateBadge"></span>
+          </div>
+          <div class="sleep-sched">
+            <div class="sleep-time-box">
+              <span class="lbl micro">Ко сну · экран выкл</span>
+              <input type="time" id="sleepAt" value="00:30">
+            </div>
+            <div class="sleep-arrow">→</div>
+            <div class="sleep-time-box wake">
+              <span class="lbl micro">Подъём · экран вкл</span>
+              <input type="time" id="wakeAt" value="07:00">
+            </div>
+          </div>
+          <div class="sleep-opts">
+            <div class="field">
+              <span class="lbl micro">Дни недели (дни подъёма)</span>
+              <div class="al-days" id="sleepDays"></div>
+            </div>
+            <div class="field">
+              <label class="lbl micro" for="sleepDim">Плавное затухание перед сном</label>
+              <select id="sleepDim">
+                <option value="0">Выкл</option>
+                <option value="5">5 мин</option>
+                <option value="15">15 мин</option>
+                <option value="30">30 мин</option>
+                <option value="60">60 мин</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl micro" for="sleepRestore">После подъёма</label>
+              <select id="sleepRestore">
+                <option value="1">Вернуть прежний экран</option>
+                <option value="0">Просто включить экран</option>
+              </select>
+            </div>
+          </div>
+          <div class="hint callout sleep-status" id="sleepStatus"></div>
+          <div class="row ex-actions">
+            <span class="spacer"></span>
+            <button class="btn primary" id="sleepSave" type="button">Сохранить</button>
+          </div>
+          <div class="hint callout">Будильники и режим сна независимы: «Режим сна» только гасит экран по расписанию и включает его утром. Если будильник сработает внутри окна сна — рассвет включит панель поверх сна, а после «Проснулся» экран снова погаснет, если окно сна ещё идёт. При работе через ESP32‑шлюз (v2.8.2+) расписание сна и будильники синхронизируются раздельно и срабатывают автономно по NTP.</div>
+        </div>
+
         <!-- ALARM -->
         <div class="pane" id="pane-alarm">
           <div class="pane-head">
             <div>
               <div class="pane-title">Будильник / рассвет</div>
-              <div class="pane-sub">Плавный рассвет с анимацией · ночью экран гаснет</div>
+              <div class="pane-sub">Только будильники: плавный рассвет, анимация и звонок · экран — в «Режиме сна»</div>
             </div>
           </div>
           <div class="row ex-settings">
             <label class="sw"><input type="checkbox" id="alarmEnabled" checked>Будильники включены</label>
-            <label class="sw"><input type="checkbox" id="alarmNight" checked>Ночной режим</label>
-            <div class="field"><label class="lbl micro" for="alarmNightStart">Гасить с</label><input type="time" id="alarmNightStart" value="00:30"></div>
-            <div class="field"><label class="lbl micro" for="alarmNightEnd">до (если нет будильника)</label><input type="time" id="alarmNightEnd" value="07:00"></div>
+            <span class="hint">Выключение и включение экрана по расписанию — во вкладке «Режим сна».</span>
           </div>
           <div id="alarmList" class="ex-list"></div>
           <div class="row ex-actions">
@@ -525,7 +581,7 @@
             <button class="btn primary" id="alarmSave" type="button">Сохранить</button>
           </div>
           <div class="ex-alarm-preview" id="alarmPreview"></div>
-          <div class="hint callout">За выбранное время до будильника панель начинает разгораться (яркость 1 % → целевая) и показывает один из вариантов рассвета. В 00:30 экран гаснет; просыпается к началу рассвета или по напоминанию. При работе через ESP32‑шлюз (v2.6+) расписание будильников и ночного режима автоматически сохраняется в память шлюза и срабатывает автономно по NTP, даже если веб‑сервер или компьютер спит.</div>
+          <div class="hint callout">За выбранное время до будильника панель начинает разгораться (яркость 1 % → целевая) и показывает один из вариантов рассвета. Будильник срабатывает даже в режиме сна и перекрывает его на время рассвета и звонка. Автовыключение экрана по расписанию настраивается отдельно во вкладке «Режим сна»; при работе через ESP32‑шлюз (v2.8.2+) будильники и режим сна синхронизируются раздельно и срабатывают автономно по NTP.</div>
         </div>
 
         <!-- PIXELS -->
@@ -686,6 +742,7 @@
               <div class="gw-item"><span class="gw-k">BLE сигнал</span><span class="gw-v" id="gwBleRssi">—</span></div>
               <div class="gw-item"><span class="gw-k">BLE панели</span><span class="gw-v" id="gwBle">—</span></div>
               <div class="gw-item"><span class="gw-k">Авто‑будильник</span><span class="gw-v" id="gwAutoAlarm">—</span></div>
+              <div class="gw-item"><span class="gw-k">Режим сна (шлюз)</span><span class="gw-v" id="gwAutoSleep">—</span></div>
               <div class="gw-item"><span class="gw-k">Прошивка</span><span class="gw-v" id="gwFw">—</span></div>
               <div class="gw-item"><span class="gw-k">MAC шлюза</span><span class="gw-v" id="gwMac">—</span></div>
             </div>
@@ -703,7 +760,7 @@
           <div class="settings-card gw-card webflash-card">
             <div class="gw-head">
               <div class="lbl micro">Прошивка ESP32 по USB из браузера (1 клик · Web Serial)</div>
-              <span class="hint" id="wfVerBadge">v2.8.1 · Improv Wi‑Fi</span>
+              <span class="hint" id="wfVerBadge">v2.8.2 · Improv Wi‑Fi</span>
             </div>
             <div class="hint" style="margin:0 0 12px 0">Подключите любую плату ESP32 USB‑кабелем к этому компьютеру, выберите профиль и нажмите «Прошить по USB» (Chrome / Edge / Brave). Установка Python и PlatformIO не требуется.</div>
             <div class="wf-row">

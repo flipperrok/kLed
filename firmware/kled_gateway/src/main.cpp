@@ -100,7 +100,7 @@
 #define KLED_BG_TASK_CORE 1
 #endif
 
-#define FW_VERSION "2.8.1"
+#define FW_VERSION "2.8.2"
 #define BLE_CMD_SHAKE_FIRST 0x00
 #define BLE_CMD_SHAKE_SECOND 0x01
 #define BLE_CMD_SEND_TIME 0x01
@@ -227,9 +227,6 @@ struct AutoAlarmItem {
 struct AutoAlarmConfig {
   bool synced = false;
   bool enabled = false;
-  bool nightOff = true;
-  uint16_t nightStartMin = 30;   // 00:30
-  uint16_t nightEndMin = 420;    // 07:00
   int32_t tzOffsetSec = 10800;   // Europe/Moscow (+03:00)
   uint8_t restoreBright = 35;
   bool flip = false;
@@ -239,15 +236,28 @@ struct AutoAlarmConfig {
 };
 static AutoAlarmConfig autoCfg;
 
+// Separate Sleep mode config: controls automatic screen off/on only (independent from alarms).
+struct AutoSleepConfig {
+  bool synced = false;
+  bool enabled = false;
+  uint16_t sleepMin = 30;        // 00:30
+  uint16_t wakeMin = 420;        // 07:00
+  uint8_t daysMask = 0x7F;       // bit 0 = Mon .. bit 6 = Sun (wake-up days)
+  uint8_t dimMin = 0;            // gradual dim before bedtime
+};
+static AutoSleepConfig sleepCfg;
+
 enum AutoModeState : uint8_t {
   AUTO_IDLE = 0,
-  AUTO_NIGHT = 1,
+  AUTO_SLEEP = 1,
   AUTO_SUNRISE = 2,
   AUTO_RING = 3,
   AUTO_CLOCK = 4,
+  AUTO_SLEEP_DIM = 5,
 };
 static AutoModeState autoState = AUTO_IDLE;
-static bool autoNightApplied = false;
+static bool autoSleepApplied = false;
+static int autoSleepDimLevel = -1;
 static int autoActiveIdx = -1;
 static uint32_t autoCompletedKey = 0;  // YYYYMMDD * 16 + idx + 1
 static int autoLastBright = -1;
@@ -294,7 +304,8 @@ static bool getLocalTimeNow(struct tm &outTm, int64_t &outLocalSec) {
 
 static const char *autoStateName() {
   switch (autoState) {
-    case AUTO_NIGHT: return "night";
+    case AUTO_SLEEP: return "sleep";
+    case AUTO_SLEEP_DIM: return "sleep_dim";
     case AUTO_SUNRISE: return "sunrise";
     case AUTO_RING: return "ring";
     case AUTO_CLOCK: return "clock";
@@ -423,10 +434,16 @@ static void buildStatus(JsonDocument &d) {
   JsonObject aa = d["auto_alarm"].to<JsonObject>();
   aa["synced"] = autoCfg.synced;
   aa["enabled"] = autoCfg.enabled;
-  aa["night_off"] = autoCfg.nightOff;
   aa["active_count"] = countActiveAlarms();
   aa["state"] = autoStateName();
   aa["time_ok"] = (utcNowSec() > 1700000000ULL);
+  JsonObject asl = d["auto_sleep"].to<JsonObject>();
+  asl["synced"] = sleepCfg.synced;
+  asl["enabled"] = sleepCfg.enabled;
+  asl["sleep_min"] = sleepCfg.sleepMin;
+  asl["wake_min"] = sleepCfg.wakeMin;
+  asl["days_mask"] = sleepCfg.daysMask;
+  asl["dim_min"] = sleepCfg.dimMin;
   d["heap"] = ESP.getFreeHeap();
   d["uptime"] = (uint32_t)(millis() / 1000);
 }
@@ -459,9 +476,6 @@ static bool applyAlarmsJson(const String &raw, bool saveToNvs) {
   if (deserializeJson(doc, raw)) return false;
   autoCfg.synced = true;
   autoCfg.enabled = doc["enabled"] | false;
-  autoCfg.nightOff = doc["night_off"] | true;
-  autoCfg.nightStartMin = parseHmMin(doc["night_start"] | "00:30", 30);
-  autoCfg.nightEndMin = parseHmMin(doc["night_end"] | "07:00", 420);
   if (!doc["tz_offset_s"].isNull()) autoCfg.tzOffsetSec = doc["tz_offset_s"].as<int32_t>();
   int rb = doc["restore_brightness"] | (int)autoCfg.restoreBright;
   autoCfg.restoreBright = (uint8_t)max(1, min(100, rb));
@@ -502,6 +516,35 @@ static bool applyAlarmsJson(const String &raw, bool saveToNvs) {
   if (saveToNvs) {
     prefs.begin("kled", false);
     prefs.putString("alarms", raw);
+    prefs.end();
+  }
+  return true;
+}
+
+static bool applySleepJson(const String &raw, bool saveToNvs) {
+  JsonDocument doc;
+  if (deserializeJson(doc, raw)) return false;
+  sleepCfg.synced = true;
+  sleepCfg.enabled = doc["enabled"] | false;
+  sleepCfg.sleepMin = parseHmMin(doc["sleep_at"] | "00:30", 30);
+  sleepCfg.wakeMin = parseHmMin(doc["wake_at"] | "07:00", 420);
+  uint8_t mask = 0;
+  if (doc["days"].is<JsonArray>()) {
+    for (JsonVariant dv : doc["days"].as<JsonArray>()) {
+      int di = dv | -1;
+      if (di >= 0 && di <= 6) mask |= (uint8_t)(1U << di);
+    }
+  }
+  sleepCfg.daysMask = mask;
+  int dm = doc["dim_min"] | 0;
+  sleepCfg.dimMin = (uint8_t)max(0, min(60, dm));
+  if (!doc["tz_offset_s"].isNull()) autoCfg.tzOffsetSec = doc["tz_offset_s"].as<int32_t>();
+  int rb = doc["restore_brightness"] | (int)autoCfg.restoreBright;
+  autoCfg.restoreBright = (uint8_t)max(1, min(100, rb));
+  if (!doc["flip"].isNull()) autoCfg.flip = doc["flip"].as<bool>();
+  if (saveToNvs) {
+    prefs.begin("kled", false);
+    prefs.putString("sleep", raw);
     prefs.end();
   }
   return true;
@@ -558,6 +601,7 @@ static void loadNvsState() {
   savedPanel.writeUuid = prefs.getString("p_wr", "");
   savedPanel.notifyUuid = prefs.getString("p_nt", "");
   String al = prefs.getString("alarms", "");
+  String sl = prefs.getString("sleep", "");
   String nvsSsid = prefs.getString("w_ssid", "");
   String nvsPass = prefs.getString("w_pass", "");
   String nvsLang = prefs.getString("lang", "en");
@@ -578,6 +622,9 @@ static void loadNvsState() {
   }
   if (al.length() > 2) {
     applyAlarmsJson(al, false);
+  }
+  if (sl.length() > 2) {
+    applySleepJson(sl, false);
   }
 }
 
@@ -1907,9 +1954,8 @@ static void autoAlarmTick() {
   int wday = (tmNow.tm_wday + 6) % 7;  // Mon=0 .. Sun=6
   uint32_t ymd = (uint32_t)((tmNow.tm_year + 1900) * 10000 + (tmNow.tm_mon + 1) * 100 + tmNow.tm_mday);
   int secOfDay = tmNow.tm_hour * 3600 + tmNow.tm_min * 60 + tmNow.tm_sec;
-  int minOfDay = tmNow.tm_hour * 60 + tmNow.tm_min;
 
-  // 1) Check if an enabled alarm for today is currently in sunrise or 3-minute ring phase.
+  // Alarm-only logic. Alarm sunrise/ring always has priority over Sleep mode.
   if (autoCfg.enabled) {
     for (uint8_t i = 0; i < autoCfg.count; i++) {
       const AutoAlarmItem &a = autoCfg.items[i];
@@ -1925,7 +1971,6 @@ static void autoAlarmTick() {
       if (secOfDay >= startSec && secOfDay < ringEndSec) {
         bool firstEnter = (autoState != AUTO_SUNRISE && autoState != AUTO_RING) || (autoActiveIdx != (int)i);
         autoActiveIdx = (int)i;
-        autoNightApplied = false;
         autoState = (secOfDay >= alarmSec) ? AUTO_RING : AUTO_SUNRISE;
         float prog = (secOfDay >= alarmSec) ? 1.0f : ((float)(secOfDay - startSec) / (float)sunriseSec);
         if (prog < 0.0f) prog = 0.0f;
@@ -1933,6 +1978,9 @@ static void autoAlarmTick() {
         int targetBr = max(1, min(100, (int)roundf(1.0f + prog * (float)(a.brightness - 1))));
 
         if (firstEnter) {
+          // Alarm overrides Sleep mode: panel is woken and sunrise owns brightness.
+          autoSleepApplied = false;
+          autoSleepDimLevel = -1;
           if (!autoSendPower(true)) return;
           autoLastBright = -1;
           autoLastFrameMs = 0;
@@ -1962,53 +2010,120 @@ static void autoAlarmTick() {
       }
     }
   }
+}
 
-  // 2) Compute today's wake minute (earliest sunrise start today, else night_end)
-  int wakeMin = (int)autoCfg.nightEndMin;
-  if (autoCfg.enabled) {
-    int earliest = 24 * 60 + 1;
-    for (uint8_t i = 0; i < autoCfg.count; i++) {
-      const AutoAlarmItem &a = autoCfg.items[i];
-      if (!a.enabled || ((a.daysMask & (1U << wday)) == 0)) continue;
-      int stMin = (int)a.hour * 60 + (int)a.minute - (int)a.sunriseMin;
-      if (stMin >= 0 && stMin < earliest) earliest = stMin;
+static void autoSleepTick() {
+  static uint32_t lastTickMs = 0;
+  uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - lastTickMs) < 1500) return;
+  lastTickMs = nowMs;
+
+  if (g_scanning || up.active) return;
+
+  if (adoptedNow()) {
+    if (autoState == AUTO_SLEEP || autoState == AUTO_SLEEP_DIM) {
+      autoState = AUTO_IDLE;
+      autoLastClockMin = -1;
     }
-    if (earliest <= 24 * 60) wakeMin = earliest;
+    autoSleepApplied = false;
+    autoSleepDimLevel = -1;
+    return;
   }
 
-  bool inNight = false;
-  if (autoCfg.enabled && autoCfg.nightOff) {
-    int ns = (int)autoCfg.nightStartMin;
-    if (ns < wakeMin) {
-      inNight = (minOfDay >= ns && minOfDay < wakeMin);
-    } else if (ns > wakeMin) {
-      inNight = (minOfDay >= ns || minOfDay < wakeMin);
+  if (!sleepCfg.synced && !autoCfg.synced) return;
+  struct tm tmNow;
+  int64_t localSec = 0;
+  if (!getLocalTimeNow(tmNow, localSec)) return;
+  int secOfDay = tmNow.tm_hour * 3600 + tmNow.tm_min * 60 + tmNow.tm_sec;
+  int wday = (tmNow.tm_wday + 6) % 7;  // Mon=0 .. Sun=6
+  int64_t dayStart = localSec - secOfDay;
+
+  const char *mode = "awake";
+  float dimProg = 0.0f;
+  if (sleepCfg.synced && sleepCfg.enabled && sleepCfg.daysMask && sleepCfg.sleepMin != sleepCfg.wakeMin) {
+    int sleepMin = (int)sleepCfg.sleepMin;
+    int wakeMin = (int)sleepCfg.wakeMin;
+    int durMin = ((wakeMin - sleepMin) % 1440 + 1440) % 1440;
+    if (durMin > 0) {
+      for (int k = -1; k <= 2; k++) {
+        int64_t wakeDayStart = dayStart + (int64_t)k * 86400LL;
+        int wakeWday = ((wday + k) % 7 + 7) % 7;
+        if ((sleepCfg.daysMask & (1U << wakeWday)) == 0) continue;
+        int64_t wakeAbs = wakeDayStart + (int64_t)wakeMin * 60LL;
+        int64_t startAbs = wakeAbs - (int64_t)durMin * 60LL;
+        if (localSec >= startAbs && localSec < wakeAbs) {
+          mode = "off";
+          break;
+        }
+        if (sleepCfg.dimMin > 0) {
+          int64_t dimStart = startAbs - (int64_t)sleepCfg.dimMin * 60LL;
+          if (localSec >= dimStart && localSec < startAbs) {
+            mode = "dim";
+            dimProg = (float)(localSec - dimStart) / (float)((int)sleepCfg.dimMin * 60);
+            if (dimProg < 0.0f) dimProg = 0.0f;
+            if (dimProg > 1.0f) dimProg = 1.0f;
+            break;
+          }
+        }
+      }
     }
   }
 
-  if (inNight) {
-    if (!autoNightApplied || autoState != AUTO_NIGHT) {
+  // Alarm sunrise/ring always overrides Sleep mode.
+  if (autoState == AUTO_SUNRISE || autoState == AUTO_RING) {
+    if (autoSleepApplied || autoSleepDimLevel >= 0) {
+      autoSleepApplied = false;
+      autoSleepDimLevel = -1;
+    }
+    return;
+  }
+
+  int minOfDay = tmNow.tm_hour * 60 + tmNow.tm_min;
+  if (strcmp(mode, "off") == 0) {
+    if (!autoSleepApplied || autoState != AUTO_SLEEP) {
       if (autoSendPower(false)) {
-        autoNightApplied = true;
-        autoState = AUTO_NIGHT;
+        autoSleepApplied = true;
+        autoSleepDimLevel = -1;
+        autoState = AUTO_SLEEP;
         autoLastClockMin = -1;
       }
     }
     return;
   }
 
-  // Morning exit from autonomous night-off (no sunrise running, e.g. weekend night_end)
-  if (autoNightApplied) {
-    if (autoSendPower(true)) {
-      autoSendBrightness(autoCfg.restoreBright);
-      autoNightApplied = false;
+  if (strcmp(mode, "dim") == 0) {
+    if (autoSleepApplied) {
+      if (!autoSendPower(true)) return;
+      autoSleepApplied = false;
+    }
+    int baseBr = max(1, min(100, (int)autoCfg.restoreBright));
+    int target = max(1, min(100, (int)roundf((float)baseBr * (1.0f - dimProg))));
+    if (autoSleepDimLevel != target || autoState != AUTO_SLEEP_DIM) {
+      if (autoSendBrightness((uint8_t)target)) {
+        autoSleepDimLevel = target;
+        autoState = AUTO_SLEEP_DIM;
+        autoLastClockMin = -1;
+      }
+    }
+    return;
+  }
+
+  // Awake: wake panel after sleep and restore saved brightness; keep offline clock up to date.
+  if (autoSleepApplied) {
+    if (!autoSendPower(true)) return;
+    autoSleepApplied = false;
+    autoSleepDimLevel = -1;
+    autoSendBrightness(autoCfg.restoreBright);
+    autoState = AUTO_CLOCK;
+    autoLastClockMin = -1;
+  } else if (autoSleepDimLevel >= 0) {
+    autoSendBrightness(autoCfg.restoreBright);
+    autoSleepDimLevel = -1;
+    if (autoState == AUTO_SLEEP_DIM) {
       autoState = AUTO_CLOCK;
       autoLastClockMin = -1;
     }
   }
-
-  // 3) If we woke the panel autonomously (after sunrise or night_end) and web is still asleep,
-  //    keep a clean once-per-minute HH:MM clock updated on the panel until kLed reconnects.
   if (autoState == AUTO_CLOCK && autoLastClockMin != minOfDay) {
     static uint8_t clkBuf[16][64][3];
     renderClockFrame(clkBuf, tmNow.tm_hour, tmNow.tm_min);
@@ -2057,6 +2172,27 @@ static void handleCommand(String text) {
     res["id"] = id;
     res["ok"] = true;
     res["active_count"] = countActiveAlarms();
+    sendJson(res);
+    return;
+  }
+
+  if (text.indexOf("\"op\":\"sync_sleep\"") >= 0 || text.indexOf("\"op\": \"sync_sleep\"") >= 0) {
+    JsonDocument doc;
+    if (deserializeJson(doc, text)) {
+      replyError(-1, "bad json", "device");
+      return;
+    }
+    int id = doc["id"] | -1;
+    if (!adoptedNow()) adoptedCount++;
+    adoptedAtMs = millis();
+    if (!applySleepJson(text, true)) {
+      replyError(id, "bad sleep payload", "device");
+      return;
+    }
+    JsonDocument res;
+    res["id"] = id;
+    res["ok"] = true;
+    res["enabled"] = sleepCfg.enabled;
     sendJson(res);
     return;
   }
@@ -3290,6 +3426,7 @@ void loop() {
     serviceBle();
   }
   autoAlarmTick();
+  autoSleepTick();
 
 #if KLED_STATUS_LED_PIN >= 0
   {
@@ -3327,12 +3464,12 @@ void loop() {
     lastCheck = now;
     bool adopted = adoptedNow();
     bool wifi = WiFi.status() == WL_CONNECTED;
-    bool armed = autoCfg.synced && autoCfg.enabled && (countActiveAlarms() > 0 || autoCfg.nightOff);
+    bool armed = (autoCfg.synced && autoCfg.enabled && countActiveAlarms() > 0) || (sleepCfg.synced && sleepCfg.enabled);
     String autoTip;
     if (!adopted) {
       bool ru = (g_uiLang == "ru");
       if (autoState == AUTO_SUNRISE || autoState == AUTO_RING) autoTip = ru ? "РАССВЕТ!" : "SUNRISE!";
-      else if (autoState == AUTO_NIGHT) autoTip = ru ? "НОЧЬ · ВЫКЛ" : "NIGHT · OFF";
+      else if (autoState == AUTO_SLEEP || autoState == AUTO_SLEEP_DIM) autoTip = ru ? "РЕЖИМ СНА" : "SLEEP MODE";
       else if (armed) autoTip = ru ? "АВТО-БУД" : "AUTO-ALARM";
     }
     String ip = wifi ? WiFi.localIP().toString() : String("");

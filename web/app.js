@@ -621,6 +621,7 @@
       else if (b.dataset.t === 'events') { setPreview('pixels'); evLoad(); }
       else if (b.dataset.t === 'reminders') { setPreview('pixels'); remLoad(); }
       else if (b.dataset.t === 'finance') { setPreview('pixels'); finLoad(); }
+      else if (b.dataset.t === 'sleep') { setPreview('pixels'); slLoad(); }
       else if (b.dataset.t === 'alarm') { setPreview('pixels'); alLoad(); }
       else if (b.dataset.t === 'pixels') { setPreview('pixels'); pixGalleryLoad(); }
       else if (b.dataset.t === 'timer') { setPreview('timer'); timerPoll(); }
@@ -1860,11 +1861,18 @@
       const aa = gw.auto_alarm;
       if (!online || !aa) $('gwAutoAlarm').textContent = '—';
       else if (!aa.synced) $('gwAutoAlarm').textContent = 'синхронизация…';
-      else if (aa.enabled) {
-        $('gwAutoAlarm').textContent = aa.active_count > 0
-          ? ('вкл (' + aa.active_count + ')')
-          : (aa.night_off ? 'ночной режим' : 'вкл');
-      } else $('gwAutoAlarm').textContent = 'выкл';
+      else if (aa.active_count > 0) {
+        $('gwAutoAlarm').textContent = 'вкл (' + aa.active_count + ')';
+      } else $('gwAutoAlarm').textContent = aa.enabled ? 'вкл' : 'выкл';
+    }
+    if ($('gwAutoSleep')) {
+      const asl = gw.auto_sleep;
+      if (!online || !asl) $('gwAutoSleep').textContent = '—';
+      else if (!asl.synced) $('gwAutoSleep').textContent = 'синхронизация…';
+      else if (!asl.enabled) $('gwAutoSleep').textContent = 'выкл';
+      else if (asl.state === 'sleep') $('gwAutoSleep').textContent = 'экран выключен';
+      else if (asl.state === 'sleep_dim') $('gwAutoSleep').textContent = 'затухание';
+      else $('gwAutoSleep').textContent = 'вкл';
     }
     let bleText = '—';
     if (online) {
@@ -2715,7 +2723,7 @@
   }
 
   // ---------------------------------------------------------------- 1-click Browser Web Serial ESP32 Flasher + Improv Wi-Fi
-  const WF_UI = { boards: [], fwVersion: '2.8.1', port: null, reader: null, busy: false };
+  const WF_UI = { boards: [], fwVersion: '2.8.2', port: null, reader: null, busy: false };
   function wfUpdateSupportNote() {
     const el = $('wfSupportNote');
     if (!el) return;
@@ -2734,7 +2742,7 @@
     try {
       const cat = await api('/api/gateway/webflash/catalog');
       WF_UI.boards = (cat && cat.boards) || [];
-      WF_UI.fwVersion = (cat && cat.fw_version) || '2.8.1';
+      WF_UI.fwVersion = (cat && cat.fw_version) || '2.8.2';
       if ($('wfVerBadge') && cat && cat.fw_version) $('wfVerBadge').textContent = 'v' + cat.fw_version + ' · Improv Wi‑Fi';
       const cur = sel.value || 'esp32-headless';
       const isRu = window.kledGetLang && window.kledGetLang() === 'ru';
@@ -3372,15 +3380,107 @@
   });
   $('finStop').addEventListener('click', async () => { try { await api('/api/finance/stop', { method: 'POST' }); pollLive(); refreshModeStatus(); } catch (e) { toast(e.message, true); } });
 
+  // ---------------------------------------------------------------- sleep mode
+  const SL_UI = { state: null };
+  const SL_DAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  function slStatusText(st) {
+    st = st || {};
+    if (st.enabled === false) return 'Режим сна выключен — экран работает в обычном режиме.';
+    const sl = st.sleep_at || '00:30';
+    const wk = st.wake_at || '07:00';
+    const mode = (st.runtime && st.runtime.mode) || 'awake';
+    if (mode === 'off') return 'Сейчас режим сна: экран выключен до ' + wk + '.';
+    if (mode === 'dim') return 'Плавное затухание перед сном · экран выключится в ' + sl + '.';
+    return 'Сегодня экран погаснет в ' + sl + ' и включится в ' + wk + ' по расписанию сна.';
+  }
+  function slRenderStatus() {
+    const st = SL_UI.state || {};
+    const statusEl = $('sleepStatus');
+    const rtMode = (st.runtime && st.runtime.mode) || 'awake';
+    if (statusEl) {
+      statusEl.textContent = slStatusText(st);
+      statusEl.classList.toggle('is-sleep', st.enabled !== false && rtMode === 'off');
+    }
+    const badge = $('sleepStateBadge');
+    if (badge) badge.textContent = st.enabled === false ? 'выключен' : (rtMode === 'off' ? 'экран выключен' : (rtMode === 'dim' ? 'затухание' : 'активен'));
+  }
+  function slRender() {
+    const st = SL_UI.state || {};
+    $('sleepEnabled').checked = st.enabled !== false;
+    $('sleepAt').value = st.sleep_at || '00:30';
+    $('wakeAt').value = st.wake_at || '07:00';
+    const dimVal = String(st.dim_min || 0);
+    $('sleepDim').value = Array.from($('sleepDim').options).some((o) => o.value === dimVal) ? dimVal : '0';
+    $('sleepRestore').value = st.restore_last === false ? '0' : '1';
+    const days = Array.isArray(st.days) ? st.days : [0, 1, 2, 3, 4, 5, 6];
+    $('sleepDays').innerHTML = SL_DAYS.map((n, d) => '<button type="button" class="al-day' + (days.includes(d) ? ' on' : '') + '" data-sleep-day="' + d + '">' + n + '</button>').join('');
+    slRenderStatus();
+  }
+  async function slSave(silent) {
+    const st = SL_UI.state || {};
+    const days = Array.isArray(st.days) ? st.days : [];
+    const body = {
+      enabled: $('sleepEnabled').checked,
+      sleep_at: $('sleepAt').value || '00:30',
+      wake_at: $('wakeAt').value || '07:00',
+      days: days,
+      dim_min: parseInt($('sleepDim').value, 10) || 0,
+      restore_last: $('sleepRestore').value !== '0',
+    };
+    try {
+      const r = await api('/api/sleep', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r && r.state) SL_UI.state = r.state;
+      slRenderStatus();
+      if (!silent) { toast('Режим сна сохранён'); slRender(); }
+      return true;
+    } catch (e) { toast(e.message, true); return false; }
+  }
+  async function slLoad() {
+    try {
+      const r = await api('/api/sleep');
+      SL_UI.state = (r && r.state) || {};
+      slRender();
+    } catch (e) { if ($('sleepStatus')) $('sleepStatus').textContent = e.message; }
+  }
+  async function slPoll() {
+    const active = document.querySelector('#tabs .tab.active');
+    if (!active || active.dataset.t !== 'sleep') return;
+    try {
+      const r = await api('/api/sleep');
+      if (r && r.state) { SL_UI.state = Object.assign({}, SL_UI.state || { runtime: {} }, { runtime: r.state.runtime || {} }); slRenderStatus(); }
+    } catch (e) { /* ignore */ }
+  }
+  if ($('sleepDays')) $('sleepDays').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-sleep-day]');
+    if (!btn) return;
+    const d = +btn.dataset.sleepDay;
+    if (!SL_UI.state) SL_UI.state = {};
+    const set = new Set(Array.isArray(SL_UI.state.days) ? SL_UI.state.days : []);
+    if (set.has(d)) set.delete(d); else set.add(d);
+    SL_UI.state.days = Array.from(set).sort();
+    btn.classList.toggle('on', set.has(d));
+    await slSave(true);
+  });
+  ['sleepEnabled', 'sleepAt', 'wakeAt', 'sleepDim', 'sleepRestore'].forEach((id) => {
+    if (!$(id)) return;
+    $(id).addEventListener('change', async () => {
+      if (!SL_UI.state) SL_UI.state = {};
+      SL_UI.state.enabled = $('sleepEnabled').checked;
+      SL_UI.state.sleep_at = $('sleepAt').value || '00:30';
+      SL_UI.state.wake_at = $('wakeAt').value || '07:00';
+      SL_UI.state.dim_min = parseInt($('sleepDim').value, 10) || 0;
+      SL_UI.state.restore_last = $('sleepRestore').value !== '0';
+      await slSave(true);
+    });
+  });
+  if ($('sleepSave')) $('sleepSave').addEventListener('click', () => slSave(false));
+
   // ---------------------------------------------------------------- alarm
   const AL_UI = { state: null, animations: [], active: null };
   const AL_DAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
   function alRender() {
     const st = AL_UI.state || {};
     $('alarmEnabled').checked = st.enabled !== false;
-    $('alarmNight').checked = st.night_off !== false;
-    $('alarmNightStart').value = st.night_start || '00:30';
-    $('alarmNightEnd').value = st.night_end || '07:00';
     const alarms = st.alarms || [];
     const box = $('alarmList');
     if (!alarms.length) box.innerHTML = '<div class="ex-empty">Будильников нет — нажмите «+ Добавить будильник»</div>';
@@ -3451,7 +3551,7 @@
   async function alSave(silent) {
     const st = AL_UI.state || {};
     try {
-      const r = await api('/api/alarms', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: $('alarmEnabled').checked, night_off: $('alarmNight').checked, night_start: $('alarmNightStart').value || '00:30', night_end: $('alarmNightEnd').value || '07:00', alarms: st.alarms || [] }) });
+      const r = await api('/api/alarms', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: $('alarmEnabled').checked, alarms: st.alarms || [] }) });
       if (r && r.state) AL_UI.state = r.state;
       if (!silent) { toast('Будильники сохранены'); alRender(); }
       return true;
@@ -3505,7 +3605,7 @@
     AL_UI.state.alarms.push({ id: 'a' + Date.now(), time: '07:00', days: [0, 1, 2, 3, 4], enabled: true, sunrise_min: 20, animation: 'sun_digits', brightness: 70 });
     await alSave(true); alRender();
   });
-  ['alarmEnabled', 'alarmNight', 'alarmNightStart', 'alarmNightEnd'].forEach((id) => $(id).addEventListener('change', () => alSave(true)));
+  ['alarmEnabled'].forEach((id) => { if ($(id)) $(id).addEventListener('change', () => alSave(true)); });
   $('alarmSave').addEventListener('click', () => alSave(false));
   $('alarmDismiss').addEventListener('click', async () => { try { await api('/api/alarms/dismiss', { method: 'POST' }); alarmPoll(); pollLive(); } catch (e) { toast(e.message, true); } });
 
@@ -3621,6 +3721,8 @@
     try {
       if (tab === 'astro') loadAstro();
       else if (tab === 'eco') loadEco(false);
+      else if (tab === 'sleep') slLoad();
+      else if (tab === 'alarm') alLoad();
       else if (tab === 'events') evLoad();
       else if (tab === 'presets') {
         PRESET_UI.loaded = false;
@@ -3670,5 +3772,6 @@
   setInterval(refreshModeStatus, 1500);
   setInterval(reminderPoll, 1500);
   setInterval(alarmPoll, 2500);
+  setInterval(slPoll, 4000);
   addLog('ready');
 })();

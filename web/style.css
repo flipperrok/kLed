@@ -1144,3 +1144,26 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .gw-device-name { font-size: 13px; font-weight: 600; color: var(--text); }
 .gw-device-sub { font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .gw-device-btn { flex: 0 0 auto; }
+
+/* ---- Sleep mode (independent panel off/on schedule) */
+#pane-sleep .ex-settings { flex-wrap: wrap; gap: 12px 16px; align-items: center; background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.sleep-sched { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 10px; align-items: stretch; margin-bottom: 12px; }
+.sleep-time-box { background: var(--surface-1); border: 1px solid var(--line); border-radius: 12px; padding: 11px 13px; display: flex; flex-direction: column; gap: 7px; }
+.sleep-time-box .lbl { color: var(--text-3); }
+.sleep-time-box input[type="time"] { width: 100%; height: 44px; padding: 0 10px; font-family: var(--mono); font-size: 22px; font-weight: 700; letter-spacing: -.02em; background: var(--recess); border: 1px solid var(--line-strong); border-radius: 9px; color: var(--text); }
+.sleep-time-box.wake input[type="time"] { color: var(--accent); }
+.sleep-arrow { align-self: center; color: var(--text-3); font-size: 20px; line-height: 1; padding: 0 2px; }
+.sleep-opts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.sleep-opts .field { margin-bottom: 0; }
+.sleep-opts .field:first-child { grid-column: 1 / -1; }
+.sleep-opts select { width: 100%; height: 36px; }
+.sleep-status { margin-bottom: 12px; }
+.sleep-status.is-sleep { border-left-color: #6b8afd; background: rgba(107, 138, 253, .1); }
+@media (max-width: 860px) {
+  .sleep-opts { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 560px) {
+  .sleep-sched { grid-template-columns: 1fr; }
+  .sleep-arrow { display: none; }
+  .sleep-opts { grid-template-columns: 1fr; }
+}

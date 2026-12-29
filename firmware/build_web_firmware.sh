@@ -18,7 +18,7 @@ ENVS=(
   "esp32-oled"
 )
 
-echo "Building clean public firmware v2.8.1 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h & host paths excluded)..."
+echo "Building clean public firmware v2.8.2 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h & host paths excluded)..."
 cd "${GW_DIR}"
 PLATFORMIO_BUILD_FLAGS="-DKLED_CLEAN_PUBLIC_BUILD=1 -ffile-prefix-map=${HOME}=/home/builder -ffile-prefix-map=/${HOME}=/home/builder" "${PIO}" run \
   -e lilygo-t3s3-epaper \
@@ -38,7 +38,7 @@ done
 
 cat > "${OUT_DIR}/catalog.json" <<'JSON'
 {
-  "fw_version": "2.8.1",
+  "fw_version": "2.8.2",
   "improv": true,
   "boards": [
     {
