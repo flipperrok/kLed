@@ -81,10 +81,6 @@ docker compose up -d --build
 |---|---|---|---|
 | ![Погода](docs/images/panel-weather.gif) | ![Астрономия](docs/images/panel-astro.gif) | ![Экология](docs/images/panel-eco.gif) | ![Будильник](docs/images/panel-alarm.gif) |
 
-### Русский интерфейс (только после выбора RU)
-
-<img src="docs/images/web-ui-russian.png" alt="Русский интерфейс после выбора RU" width="640">
-
 ---
 
 ## ESP32 BLE‑шлюз (`firmware/kled_gateway`)

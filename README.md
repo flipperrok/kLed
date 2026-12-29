@@ -86,10 +86,6 @@ All user data — settings, pixel-art gallery, events, alarms, playlist, MQTT co
 |---|---|---|---|
 | ![Weather animation](docs/images/panel-weather.gif) | ![Astronomy animation](docs/images/panel-astro.gif) | ![Ecology animation](docs/images/panel-eco.gif) | ![Alarm animation](docs/images/panel-alarm.gif) |
 
-### Optional Russian interface (only after selecting RU)
-
-<img src="docs/images/web-ui-russian.png" alt="Russian interface after selecting RU" width="640">
-
 ---
 
 ## ESP32 BLE gateway (`firmware/kled_gateway`)
