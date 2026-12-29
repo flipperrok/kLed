@@ -1,0 +1,5705 @@
+"""kLed web panel: FastAPI backend that proxies to the BLE bridge on the host."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, available_timezones
+from pathlib import Path
+from typing import Optional, Union
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from PIL import Image
+
+from . import astro, bridge, clocks, eco, extras, fonts as kfonts, ha_mqtt, imaging, presets, splash as connect_splash, status_presets as spresets, timers, weather
+
+TEXT_EFFECTS = [
+    {"id": "auto", "name": "Авто (по ширине: статика / бегущая)"},
+    {"id": "scroll_left", "name": "Бегущая строка влево"},
+    {"id": "scroll_right", "name": "Бегущая строка вправо"},
+    {"id": "blink", "name": "Мигание"},
+    {"id": "typewriter", "name": "Печатная машинка"},
+    {"id": "slide", "name": "Пролистывание"},
+    {"id": "decode", "name": "Декодирование"},
+    {"id": "scanline", "name": "Сканирование"},
+    {"id": "wave", "name": "Волна"},
+    {"id": "pulse", "name": "Дыхание"},
+    {"id": "glitch", "name": "Глитч"},
+    {"id": "hue", "name": "Перелив цвета"},
+    {"id": "reveal", "name": "Проявление"},
+]
+FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse", "glitch", "hue", "reveal"}
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+# Human version (footer, manifest, /api/version) and content hash used as ?version= on every
+# static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
+APP_VERSION = "0.13.0"
+_ASSET_FILES = (
+    "index.html", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
+    "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
+    "icons/apple-touch-icon.png", "icons/favicon-32.png", "icons/favicon.ico",
+)
+
+
+def _compute_asset_version() -> str:
+    h = hashlib.sha256()
+    for rel in _ASSET_FILES:
+        path = WEB_DIR / rel
+        try:
+            h.update(rel.encode("utf-8"))
+            h.update(path.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:10]
+
+
+ASSET_VERSION = _compute_asset_version()
+
+
+def _render_web_template(text: str) -> str:
+    return text.replace("__ASSET_VERSION__", ASSET_VERSION).replace("__APP_VERSION__", APP_VERSION)
+
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+SETTINGS_FILE = DATA_DIR / "settings.json"
+DEFAULT_TZ = os.environ.get("TZ") or "Europe/Moscow"
+POPULAR_TZ = [
+    "Europe/Kaliningrad", "Europe/Moscow", "Europe/Samara", "Asia/Yekaterinburg",
+    "Asia/Omsk", "Asia/Novosibirsk", "Asia/Krasnoyarsk", "Asia/Irkutsk",
+    "Asia/Yakutsk", "Asia/Vladivostok", "Asia/Magadan", "Asia/Kamchatka",
+    "UTC", "Europe/Minsk", "Europe/Kyiv", "Asia/Almaty", "Asia/Tbilisi",
+    "Asia/Yerevan", "Asia/Baku", "Asia/Tashkent", "Europe/Berlin", "Europe/London",
+    "Europe/Istanbul", "Europe/Belgrade", "Asia/Dubai", "Asia/Bangkok", "America/New_York",
+    "America/Los_Angeles",
+]
+
+
+_ALL_TIMEZONES: frozenset[str] = frozenset(available_timezones())
+_ALL_TIMEZONES_SORTED: tuple[str, ...] = tuple(sorted(_ALL_TIMEZONES))
+_settings_cache: tuple[float, dict] | None = None
+
+
+def _load_settings() -> dict:
+    global _settings_cache
+    try:
+        mtime = SETTINGS_FILE.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    if _settings_cache is not None and _settings_cache[0] == mtime:
+        return dict(_settings_cache[1])
+    try:
+        st = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if mtime >= 0 else {}
+        if not isinstance(st, dict):
+            st = {}
+    except Exception:  # noqa: BLE001
+        st = {}
+    if not st.get("tz") or st["tz"] not in _ALL_TIMEZONES:
+        st["tz"] = DEFAULT_TZ if DEFAULT_TZ in _ALL_TIMEZONES else "UTC"
+    try:
+        st["brightness"] = max(1, min(100, int(st.get("brightness", 80))))
+    except Exception:  # noqa: BLE001
+        st["brightness"] = 80
+    st["power"] = bool(st.get("power", True))
+    st["flip"] = bool(st.get("flip", True))  # True = standard mounting (cable on the right, hardware 180°)
+    try:
+        st["speed"] = max(0, min(100, int(st.get("speed", 25))))
+    except Exception:  # noqa: BLE001
+        st["speed"] = 25
+    _settings_cache = (mtime, dict(st))
+    return st
+
+
+def _save_settings(st: dict) -> None:
+    global _settings_cache
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    try:
+        mtime = SETTINGS_FILE.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    _settings_cache = (mtime, dict(st))
+
+
+def _panel_power_on() -> bool:
+    """Background content pushes are paused while the panel screen is switched off.
+
+    Uploading GIFs to a powered-off panel is slow (the panel does not acknowledge file
+    transfers) and floods the single-threaded gateway — the screen stays off until the
+    user turns power back on.
+    """
+    try:
+        return bool(_load_settings().get("power", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _tz_name() -> str:
+    return _load_settings().get("tz", "UTC")
+
+
+def _now_local() -> datetime:
+    """Wall-clock time in the configured timezone (naive, for clocks.render_frame)."""
+    return datetime.now(ZoneInfo(_tz_name())).replace(tzinfo=None)
+
+
+def _tz_offset_label(name: str) -> str:
+    try:
+        off = datetime.now(ZoneInfo(name)).utcoffset()
+        if off is None:
+            return name
+        total = int(off.total_seconds())
+        sign = "+" if total >= 0 else "-"
+        total = abs(total)
+        return f"UTC{sign}{total // 3600:02d}:{(total % 3600) // 60:02d}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+app = FastAPI(title="kLed Web", version="0.4.0")
+
+
+def _http(e: bridge.BridgeError) -> HTTPException:
+    code = e.status if e.status in (400, 404, 409, 502, 503) else 502
+    return HTTPException(code, e.detail)
+
+
+async def bpost(path: str, payload: dict):
+    try:
+        return await bridge.post_json(path, payload)
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+async def bfile(path: str, data: bytes, filename: str, extra: dict[str, str]):
+    try:
+        return await bridge.call(
+            "POST",
+            path,
+            files={"file": (filename, data, "application/octet-stream")},
+            data=extra,
+        )
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+class GatewayTransportReq(BaseModel):
+    transport: str = "local"
+
+
+class GatewayConfigReq(BaseModel):
+    ip: str = ""
+
+
+class GatewayScanReq(BaseModel):
+    timeout_ms: int = 4000
+
+
+class GatewayConnectReq(BaseModel):
+    address: str
+    name: Optional[str] = None
+
+
+@app.get("/api/gateway")
+async def gateway_get():
+    try:
+        return await bridge.call("GET", "/gateway")
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/gateway/config")
+async def gateway_config(req: GatewayConfigReq):
+    try:
+        res = await bridge.call("POST", "/gateway/config", json={"ip": req.ip})
+        asyncio.create_task(_sync_alarms_to_gateway(force=True))
+        return res
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/gateway/scan")
+async def gateway_scan(req: GatewayScanReq):
+    try:
+        return await bridge.call("POST", "/gateway/scan", json={"timeout_ms": req.timeout_ms})
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/gateway/connect")
+async def gateway_connect(req: GatewayConnectReq):
+    try:
+        res = await bridge.call("POST", "/gateway/connect",
+                                 json={"address": req.address, "name": req.name})
+        asyncio.create_task(_sync_alarms_to_gateway(force=True))
+        return res
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/gateway/transport")
+async def gateway_transport(req: GatewayTransportReq):
+    try:
+        return await bridge.call("POST", "/gateway/transport", json={"transport": req.transport})
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/gateway/ota")
+async def gateway_ota_upload(file: UploadFile = File(...)):
+    raw = await file.read()
+    try:
+        return await bridge.call(
+            "POST",
+            "/gateway/ota",
+            files={"file": (file.filename or "firmware.bin", raw, "application/octet-stream")},
+        )
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+def _load_webflash_catalog() -> dict:
+    cpath = WEB_DIR / "firmware" / "catalog.json"
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("boards"), list):
+            return raw
+    except Exception:  # noqa: BLE001
+        pass
+    return {"fw_version": "2.8.0", "improv": True, "boards": []}
+
+
+@app.get("/api/gateway/webflash/catalog")
+async def gateway_webflash_catalog():
+    cat = _load_webflash_catalog()
+    fw_dir = WEB_DIR / "firmware"
+    boards = []
+    for b in cat.get("boards") or []:
+        if not isinstance(b, dict):
+            continue
+        fn = str(b.get("file") or "")
+        boards.append({
+            **b,
+            "available": bool(fn and (fw_dir / fn).is_file()),
+        })
+    return {**cat, "boards": boards}
+
+
+@app.get("/api/gateway/webflash/{board_id}/factory.bin")
+async def gateway_webflash_factory_bin(board_id: str):
+    cat = _load_webflash_catalog()
+    hit = next((b for b in (cat.get("boards") or []) if isinstance(b, dict) and b.get("id") == board_id), None)
+    if not hit:
+        raise HTTPException(404, "неизвестный профиль платы")
+    gz_path = WEB_DIR / "firmware" / str(hit.get("file") or "")
+    if not gz_path.is_file():
+        raise HTTPException(404, "образ прошивки ещё не собран")
+    raw = await asyncio.to_thread(lambda: gzip.decompress(gz_path.read_bytes()))
+    return Response(
+        content=raw,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="kled-gateway-{board_id}-factory.bin"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+class ConnectReq(BaseModel):
+    name: Optional[str] = "P0AE"
+    address: Optional[str] = None
+    timeout: float = Field(default=10.0, ge=2, le=30)
+
+
+class PowerReq(BaseModel):
+    on: bool = True
+
+
+class BrightnessReq(BaseModel):
+    level: int = Field(ge=1, le=100)
+
+
+class FlipReq(BaseModel):
+    flip: bool = False
+
+
+class SpeedReq(BaseModel):
+    speed: int = Field(ge=0, le=100)
+
+
+class TextReq(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    color: str = "00ff88"
+    speed: int = Field(default=25, ge=0, le=100)
+    rainbow: Optional[int] = Field(default=None, ge=0, le=255)
+    font_path: Optional[str] = None
+    font_size: int = Field(default=16, ge=6, le=32)
+    mode: Optional[int] = Field(default=None, ge=0, le=12)
+    effect: str = "auto"
+    once: bool = False
+
+
+class ClockReq(BaseModel):
+    # str = style id; int = legacy numeric index from older cached UI
+    style: Union[str, int] = "minimal"
+    h24: bool = True
+    color: str = "00ff88"
+
+
+class SceneReq(BaseModel):
+    id: str
+    speed: int = Field(default=25, ge=0, le=100)
+    save: bool = True
+
+
+class PixelsReq(BaseModel):
+    pixels: dict[str, str] = Field(default_factory=dict)
+    save: bool = True
+
+
+class TextPreviewReq(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    color: str = "ffffff"
+    rainbow: bool = False
+    font_path: Optional[str] = None
+    font_size: int = Field(default=16, ge=6, le=32)
+    effect: str = "auto"
+    speed: int = Field(default=25, ge=0, le=100)
+    once: bool = False
+
+
+# --------------------------------------------------------------------------- panel / connection
+
+@app.get("/api/version")
+async def version_info():
+    return {"version": APP_VERSION, "asset_version": ASSET_VERSION,
+            "query": "?version=" + ASSET_VERSION}
+
+
+@app.get("/api/health")
+async def health():
+    try:
+        br = await bridge.call("GET", "/health")
+    except bridge.BridgeError as e:
+        return {"ok": True, "bridge": {"ok": False, "error": e.detail}}
+    return {"ok": True, "bridge": br}
+
+
+@app.get("/api/status")
+async def status():
+    try:
+        st = await bridge.status()
+        st["bridge"] = True
+        return st
+    except bridge.BridgeError as e:
+        return {"connected": False, "bridge": False, "error": e.detail}
+
+
+@app.get("/api/scan")
+async def scan(timeout: float = 8.0):
+    try:
+        return await bridge.call("GET", "/scan", params={"timeout": timeout})
+    except bridge.BridgeError as e:
+        raise _http(e)
+
+
+@app.post("/api/connect")
+async def connect(req: ConnectReq):
+    global _panel_ready
+    res = await bpost("/connect", req.model_dump())
+    _cancel_connect_splash()
+    _panel_ready = True
+    _schedule_after_connect()
+    await asyncio.sleep(0)  # let the splash state become active before the response returns
+    return res
+
+
+DISCONNECT_SPLASH_HOLD_S = 1.6
+OFFLINE_BRIGHTNESS = 1
+
+
+def _disconnect_mode_keeps_offline() -> bool:
+    """True for modes that cannot run without the server: clock, timer, ПОМОДОРО, presets.
+
+    They are replaced by the static «ОФФЛАЙН» label at minimum brightness on disconnect.
+    Scenes, animated text/GIF, static text and pixels keep running on the panel as-is.
+    """
+    t = _load_timer()
+    if t.get("running") or t.get("paused") or t.get("fired"):
+        return True
+    if _pstate().get("active"):
+        return True
+    if _load_clock().get("enabled"):
+        return True
+    if weather.load_state().get("active"):
+        return True
+    if astro.load_state().get("active"):
+        return True
+    if eco.load_state().get("active"):
+        return True
+    if ha_mqtt.load_sensors().get("active"):
+        return True
+    if extras.load_events().get("active"):
+        return True
+    if extras.load_finance().get("active"):
+        return True
+    plst = extras.load_playlist()
+    if plst.get("active") and plst.get("steps"):
+        step = plst["steps"][plst["current"] % len(plst["steps"])]
+        if step.get("type") != "scene":
+            return True
+    ps = _load_panel_state()
+    if not isinstance(ps, dict):
+        return True
+    if ps.get("kind") in ("clock", "preset", "weather", "astro", "eco", "sensors", "events", "finance"):
+        return True
+    if ps.get("kind") == "text" and (ps.get("payload") or {}).get("once"):
+        return True  # finished one-shot text has nothing left to keep
+    return False
+
+
+@app.post("/api/disconnect")
+async def disconnect():
+    """Show the farewell animation briefly, then leave the right screen on the panel and release BLE.
+
+    * clock / timer / ПОМОДОРО / presets -> static «ОФФЛАЙН» label at minimum brightness;
+    * scene / animated text / GIF -> continues playing on the panel;
+    * static text / pixels -> stay as they are;
+    * nothing saved -> «ОФФЛАЙН» label at minimum brightness.
+    """
+    global _panel_ready
+    await _stop_after_connect()
+    anim = connect_splash.build_disconnect()
+    # Generous holder: background tickers must stay off until BLE is actually released.
+    gen = _start_overlay(30.0)
+    try:
+        shown = False
+        try:
+            bst = await bridge.status()
+            st = _load_settings()
+            if bst.get("connected") and st.get("power", True):
+                # Lift brightness for the farewell animation; the final brightness is set below.
+                try:
+                    await bridge.post_json("/brightness",
+                                           {"level": max(int(st["brightness"]), connect_splash.MIN_BRIGHTNESS)})
+                except bridge.BridgeError:
+                    pass
+                await bridge.call("POST", "/gif",
+                                  files={"file": ("disconnect.gif", anim["gif"], "image/gif")},
+                                  data={"speed": "600", "raw": "true"})
+                shown = True
+        except bridge.BridgeError:
+            pass
+        if shown:
+            # Keep BLE connected while the animation plays so the panel actually shows it.
+            await asyncio.sleep(DISCONNECT_SPLASH_HOLD_S)
+            try:
+                if _disconnect_mode_keeps_offline():
+                    # Clock/timer/ПОМОДОРО/presets (or nothing saved): leave the offline label
+                    # at the minimum panel brightness instead of a frozen last frame.
+                    png = connect_splash.build_offline_png()
+                    try:
+                        await bridge.post_json("/brightness", {"level": OFFLINE_BRIGHTNESS})
+                    except bridge.BridgeError:
+                        pass
+                    await bridge.call("POST", "/image",
+                                      files={"file": ("offline.png", png, "image/png")},
+                                      data={"fit": "stretch"})
+                else:
+                    # Scene / animated text / GIF / static text / pixels keep going on the panel.
+                    await _apply_saved_hardware()
+                    await _restore_last_content(immediate=True)
+                await asyncio.sleep(0.4)  # let the panel apply the last command before BLE closes
+            except Exception:  # noqa: BLE001
+                pass
+        res = await bpost("/disconnect", {})
+        _panel_ready = False
+        return res
+    finally:
+        _end_overlay(gen)
+
+
+@app.get("/api/disconnect/splash/sprite")
+async def disconnect_splash_sprite():
+    anim = connect_splash.build_disconnect()
+    return Response(content=anim["sprite"], media_type="image/png",
+                    headers={"X-Frames": str(anim["frames"]),
+                             "X-Interval": str(anim["interval_ms"]),
+                             "Cache-Control": "no-store"})
+
+
+@app.get("/api/disconnect/splash.gif")
+async def disconnect_splash_gif():
+    anim = connect_splash.build_disconnect()
+    return Response(content=anim["gif"], media_type="image/gif",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/connect/splash")
+async def connect_splash_status():
+    rem = max(0.0, _splash_until - time.time())
+    return {"active": rem > 0.0, "remaining_ms": int(round(rem * 1000)),
+            "duration_ms": int(round(connect_splash.DURATION_S * 1000))}
+
+
+@app.get("/api/connect/splash/sprite")
+async def connect_splash_sprite():
+    anim = connect_splash.build_splash()
+    return Response(content=anim["sprite"], media_type="image/png",
+                    headers={"X-Frames": str(anim["frames"]),
+                             "X-Interval": str(anim["interval_ms"]),
+                             "Cache-Control": "no-store"})
+
+
+@app.get("/api/connect/splash.gif")
+async def connect_splash_gif():
+    anim = connect_splash.build_splash()
+    return Response(content=anim["gif"], media_type="image/gif",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/power")
+async def power(req: PowerReq):
+    # Save the desired web state even while the panel is offline; /api/connect re-applies it.
+    st = _load_settings()
+    st["power"] = bool(req.on)
+    _save_settings(st)
+    asyncio.create_task(ha_mqtt.mqtt_bridge.publish_panel_state(power=bool(req.on), brightness=int(st.get("brightness", 80))))
+    try:
+        res = await bpost("/power", req.model_dump())
+        if req.on:
+            # Panel ignores SET_FLIP while its power is off, so re-apply orientation after power-on.
+            try:
+                await bpost("/flip", {"flip": bool(st.get("flip", False))})
+            except HTTPException:
+                pass
+            # Tickers were paused while power was off: bring the active mode back after the
+            # panel wakes up (immediately after SET_LIGHT the panel is still initialising its
+            # display and would stall the first GIF upload for tens of seconds).
+            async def _restore_after_power_on() -> None:
+                await asyncio.sleep(1.6)
+                try:
+                    await _restore_last_content(immediate=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            asyncio.create_task(_restore_after_power_on())
+        return res
+    except HTTPException as e:
+        if e.status_code == 409:
+            return {"ok": True, "pending": True, "on": bool(req.on)}
+        raise
+
+
+@app.post("/api/brightness")
+async def brightness(req: BrightnessReq):
+    st = _load_settings()
+    st["brightness"] = int(req.level)
+    _save_settings(st)
+    asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(ha_mqtt.mqtt_bridge.publish_panel_state(power=bool(st.get("power", True)), brightness=int(req.level)))
+    try:
+        return await bpost("/brightness", req.model_dump())
+    except HTTPException as e:
+        if e.status_code == 409:
+            return {"ok": True, "pending": True, "level": int(req.level)}
+        raise
+
+
+@app.post("/api/flip")
+async def set_flip(req: FlipReq):
+    """Save panel orientation (normal / 180°) and apply it immediately when the panel is online."""
+    st = _load_settings()
+    st["flip"] = bool(req.flip)
+    _save_settings(st)
+    asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    pushed = False
+    try:
+        await bpost("/flip", {"flip": bool(req.flip)})
+        pushed = True
+    except HTTPException as e:
+        if e.status_code not in (409, 502):
+            raise
+    return {"ok": True, "flip": bool(req.flip), "pushed": pushed}
+
+
+@app.post("/api/speed")
+async def set_speed(req: SpeedReq):
+    st = _load_settings()
+    st["speed"] = int(req.speed)
+    _save_settings(st)
+    try:
+        await _apply_global_speed(int(req.speed))
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "speed": int(req.speed)}
+
+
+# --------------------------------------------------------------------------- content
+
+@app.get("/api/fonts")
+async def fonts_list():
+    return {"fonts": kfonts.FONT_OPTIONS, "default": kfonts.DEFAULT_FONT}
+
+
+@app.get("/api/text/effects")
+async def text_effects():
+    return TEXT_EFFECTS
+
+
+@app.post("/api/text/preview")
+async def text_preview(req: TextPreviewReq):
+    async def fx_preview(effect: str):
+        try:
+            r = await bridge.call_raw("POST", "/text/fx/preview", json={
+                "text": req.text, "color": req.color, "effect": effect,
+                "speed": req.speed, "rainbow": req.rainbow,
+                "font_path": req.font_path, "font_size": req.font_size,
+                "once": req.once,
+            })
+        except bridge.BridgeError as e:
+            raise _http(e)
+        return Response(content=r.content, media_type="image/png", headers={
+            "X-Mode": "fx",
+            "X-Effect": effect,
+            "X-Frames": r.headers.get("x-frames", ""),
+            "X-Interval": r.headers.get("x-interval", ""),
+        })
+
+    if req.effect in FX_IDS:
+        return await fx_preview(req.effect)
+
+    # native static path: get the strip and its width first
+    try:
+        r = await bridge.call_raw("POST", "/text/preview", json={
+            "text": req.text, "color": req.color, "rainbow": req.rainbow,
+            "font_path": req.font_path, "font_size": req.font_size,
+        })
+    except bridge.BridgeError as e:
+        raise _http(e)
+    width = int(r.headers.get("x-text-width") or 0)
+    pw, _ = await bridge.panel_size()
+    # Scrolling effects (and auto for long text) preview the exact GIF frames used on the panel.
+    if req.effect == "scroll_left":
+        return await fx_preview("scroll_left")
+    if req.effect == "scroll_right":
+        return await fx_preview("scroll_right")
+    if width > pw:
+        return await fx_preview("scroll_left")
+    return Response(content=r.content, media_type="image/png",
+                    headers={"X-Mode": "strip", "X-Text-Width": str(width)})
+
+
+_once_task: asyncio.Task | None = None
+
+
+def _cancel_once_task() -> None:
+    global _once_task
+    if _once_task is not None and not _once_task.done():
+        _once_task.cancel()
+    _once_task = None
+
+
+def _schedule_once_stop(final_png_b64: str | None, cycle_s: float) -> None:
+    """After a one-shot animation finishes, turn the panel off (dark screen)."""
+    global _once_task
+    _cancel_once_task()
+
+    async def _wait_and_stop() -> None:
+        await asyncio.sleep(max(0.15, float(cycle_s) - 0.06))
+        try:
+            w, h = await bridge.panel_size()
+            black = timers.frame_png("fired", color="000000", w=w, h=h, blink_on=False)
+            await bridge.call(
+                "POST",
+                "/image",
+                files={"file": ("once_end.png", black, "image/png")},
+                data={"fit": "stretch"},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    _once_task = asyncio.create_task(_wait_and_stop())
+
+
+_stream_state: dict | None = None
+_stream_lock = asyncio.Lock()
+_text_loop: dict | None = None
+
+
+def _stop_text_loop() -> None:
+    global _text_loop
+    _text_loop = None
+
+
+def _start_text_loop(payload: dict, res: dict | None) -> None:
+    """Restart native hardware scrolling when the line has fully exited the panel."""
+    global _text_loop
+    _stop_text_loop()
+    if not isinstance(res, dict):
+        return
+    if res.get("render") != "native" or res.get("mode") not in (1, 2):
+        return
+    cyc = res.get("cycle_s")
+    if cyc is None:
+        return
+    cyc = max(0.8, float(cyc))
+    p = dict(payload)
+    p.pop("once", None)
+    _text_loop = {"payload": p, "cycle_s": cyc, "next_at": time.time() + cyc, "busy": False}
+
+
+async def _text_loop_ticker() -> None:
+    while True:
+        st = _text_loop
+        if st and not st.get("busy") and not _splash_active() and time.time() >= float(st.get("next_at", 0)):
+            st["busy"] = True
+            try:
+                res = await bpost("/text", st["payload"])
+                if isinstance(res, dict) and res.get("render") == "native":
+                    st["cycle_s"] = max(0.8, float(res.get("cycle_s", st["cycle_s"])))
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                if _text_loop is st:
+                    st["busy"] = False
+                    st["next_at"] = time.time() + float(st["cycle_s"])
+        await asyncio.sleep(0.05)
+
+
+def _stop_stream() -> None:
+    global _stream_state
+    _stream_state = None
+
+
+async def _send_png_to_panel(png: bytes) -> bool:
+    try:
+        await bridge.call("POST", "/image", files={"file": ("frame.png", png, "image/png")},
+                          data={"fit": "stretch"})
+        return True
+    except bridge.BridgeError:
+        return False
+
+
+async def _start_stream(frames_png: list[bytes], interval_ms: int, once: bool = False) -> bool:
+    """Start server-driven PNG animation (web preview gets same frames + interval)."""
+    global _stream_state
+    if not frames_png:
+        return False
+    interval = max(0.02, float(interval_ms) / 1000.0)
+    now = time.time()
+    _stream_state = {
+        "frames": frames_png,
+        "interval": interval,
+        "once": bool(once),
+        "start": now,
+        "idx": 0,
+        "sent": 0,
+        "next_at": now,
+    }
+    ok = await _send_png_to_panel(frames_png[0])
+    _stream_state["idx"] = 1 % len(frames_png)
+    _stream_state["sent"] = 1
+    _stream_state["next_at"] = time.time() + interval
+    return ok
+
+
+async def _push_stream() -> bool:
+    global _stream_state
+    if _splash_active():
+        return False
+    st = _stream_state
+    if not st:
+        return False
+    now = time.time()
+    interval = st["interval"]
+    frames = st["frames"]
+    n = len(frames)
+    if n <= 0:
+        _stop_stream()
+        return False
+    if st["once"] and st["sent"] >= n:
+        if now < st.get("next_at", 0):
+            return False
+        w, h = await bridge.panel_size()
+        black = timers.frame_png("fired", color="000000", w=w, h=h, blink_on=False)
+        ok = await _send_png_to_panel(black)
+        _stop_stream()
+        return ok
+    if now < st.get("next_at", 0) - 0.005:
+        return False
+    idx = st["idx"] % n
+    prev_next = st.get("next_at", now)
+    ok = await _send_png_to_panel(frames[idx])
+    st["idx"] = (idx + 1) % n
+    st["sent"] = st.get("sent", 0) + 1
+    after = time.time()
+    nxt = prev_next + interval
+    if nxt < after - 0.03:
+        nxt = after + interval * 0.5
+    st["next_at"] = nxt
+    return ok
+
+
+async def _stream_ticker() -> None:
+    while True:
+        try:
+            await _push_stream()
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.02)
+
+
+async def _text_stream_from_bridge(effect: str, req: TextReq) -> dict | None:
+    """Fetch sprite from bridge and start PNG streaming for speeds below 20."""
+    try:
+        r = await bridge.call_raw("POST", "/text/fx/preview", json={
+            "text": req.text, "color": req.color, "effect": effect,
+            "speed": req.speed, "rainbow": req.rainbow,
+            "font_path": req.font_path, "font_size": req.font_size,
+            "once": req.once,
+        })
+    except bridge.BridgeError:
+        return None
+    try:
+        iv = int(r.headers.get("x-interval") or 20)
+    except Exception:  # noqa: BLE001
+        iv = 20
+    if iv <= 20:
+        return None
+    try:
+        n = int(r.headers.get("x-frames") or "1")
+    except Exception:  # noqa: BLE001
+        n = 1
+    w, h = await bridge.panel_size()
+    img = Image.open(io.BytesIO(r.content)).convert("RGB")
+    n = max(1, min(n, img.width // w))
+    frames: list[bytes] = []
+    for i in range(n):
+        fr = img.crop((i * w, 0, (i + 1) * w, h))
+        buf = io.BytesIO()
+        fr.save(buf, "PNG")
+        frames.append(buf.getvalue())
+    _stop_stream()
+    await _start_stream(frames, iv, once=req.once)
+    return {"ok": True, "effect": effect, "kind": "stream", "interval": iv, "frames": n}
+
+
+async def _deliver_text(req: TextReq) -> dict:
+    effect = req.effect or "auto"
+    speed = max(0, min(100, int(req.speed)))
+    # Resolve auto mode: short static text stays native; long text scrolls.
+    resolved_effect = effect
+    if effect == "auto":
+        try:
+            w, _ = await bridge.panel_size()
+            pr = await bridge.call_raw("POST", "/text/preview", json={
+                "text": req.text, "color": req.color, "rainbow": req.rainbow,
+                "font_path": req.font_path, "font_size": req.font_size,
+            })
+            width = int(pr.headers.get("x-text-width") or 0)
+            resolved_effect = "scroll_left" if width > w else "static"
+        except bridge.BridgeError:
+            resolved_effect = "static"
+    elif effect in ("scroll_left", "scroll_right"):
+        resolved_effect = effect
+
+    _stop_stream()
+    _stop_text_loop()
+    if resolved_effect in FX_IDS:
+        res = await bpost("/text/fx", {
+            "text": req.text, "effect": resolved_effect, "color": req.color,
+            "speed": speed, "rainbow": req.rainbow,
+            "font_path": req.font_path, "font_size": req.font_size,
+            "once": req.once,
+        })
+    else:
+        payload = req.model_dump()
+        payload["speed"] = speed
+        if effect == "scroll_left" or resolved_effect == "scroll_left":
+            payload["mode"] = 1
+        elif effect == "scroll_right" or resolved_effect == "scroll_right":
+            payload["mode"] = 2
+        elif effect not in ("auto",):
+            raise HTTPException(400, f"unknown effect {effect!r}")
+        res = await bpost("/text", payload)
+        if isinstance(res, dict):
+            _start_text_loop(payload, res)
+    return res
+
+
+@app.post("/api/text")
+async def show_text(req: TextReq):
+    _modes_off()
+    res = await _deliver_text(req)
+    _save_panel_state({"kind": "text", "payload": req.model_dump()})
+    if req.once and isinstance(res, dict) and res.get("kind") != "stream":
+        cyc = res.get("cycle_s")
+        if cyc is None and isinstance(res.get("result"), dict):
+            cyc = res["result"].get("cycle_s")
+        if cyc is not None:
+            _schedule_once_stop(None, float(cyc))
+        elif res.get("final_png_b64"):
+            # fallback path (bridge older response)
+            _schedule_once_stop(res["final_png_b64"], float(res.get("cycle_s", 1.0)))
+        res = {k: v for k, v in res.items() if k != "final_png_b64"}
+    elif req.once and isinstance(res, dict) and res.get("kind") == "stream":
+        res = {k: v for k, v in res.items() if k != "final_png_b64"}
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/image")
+async def show_image(file: UploadFile = File(...), fit: str = Form("stretch")):
+    _modes_off()
+    if fit not in {"stretch", "contain", "cover"}:
+        raise HTTPException(400, "fit: stretch | contain | cover")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "пустой файл")
+    w, h = await bridge.panel_size()
+    try:
+        png = imaging.resize_image(data, w, h, fit)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"не удалось прочитать изображение: {e}")
+    res = await bfile("/image", png, "image.png", {"fit": "stretch"})
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/gif")
+async def show_gif(file: UploadFile = File(...), speed: int = Form(25)):
+    _modes_off()
+    s = max(0, min(100, int(speed)))
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "пустой файл")
+    w, h = await bridge.panel_size()
+    try:
+        payload, kind, n_frames = imaging.prepare_gif_for_panel(data, w, h, s)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"не удалось прочитать GIF: {e}")
+    if kind == "png":
+        res = await bfile("/image", payload, "anim.png", {"fit": "stretch"})
+    else:
+        res = await bfile("/gif", payload, "anim.gif", {"speed": "600", "raw": "true"})
+    return {"ok": True, "frames": n_frames, "kind": kind, "result": res}
+
+
+@app.post("/api/gif/preview")
+async def gif_preview(file: UploadFile = File(...), speed: int = Form(25)):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "пустой файл")
+    w, h = await bridge.panel_size()
+    s = max(0, min(100, int(speed)))
+    try:
+        sprite, frames, interval = imaging.gif_sprite_png(data, w, h, s)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"не удалось прочитать GIF: {e}")
+    return Response(content=sprite, media_type="image/png",
+                    headers={"X-Frames": str(frames), "X-Interval": str(interval),
+                             "X-Width": str(w), "X-Height": str(h)})
+
+
+CLOCK_FILE = DATA_DIR / "clock.json"
+_clock_lock = asyncio.Lock()
+
+
+def _load_clock() -> dict:
+    try:
+        st = json.loads(CLOCK_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"enabled": False}
+    if isinstance(st, dict) and st.get("style") and st["style"] not in clocks.CLOCK_IDS:
+        st["style"] = "minimal"
+    return st if isinstance(st, dict) else {"enabled": False}
+
+
+def _save_clock(st: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CLOCK_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+
+
+def _clock_off() -> None:
+    """Any other content command turns the clock mode off."""
+    if _load_clock().get("enabled"):
+        st = _load_clock()
+        st["enabled"] = False
+        _save_clock(st)
+
+
+def _clock_key(style: str, now: datetime) -> str:
+    """How often the frame changes: seconds for ticking styles, minute for the rest."""
+    if style in ("seconds", "secondsbar", "blink"):
+        return now.strftime("%H:%M:%S")
+    if style == "daybar":
+        return now.strftime("%H:%M:") + str(now.second // 10)
+    return now.strftime("%H:%M")
+
+
+async def _push_clock(force: bool = False) -> bool:
+    """Push a fresh 64x16 frame when the clock reading has changed."""
+    if _splash_active():
+        return False
+    st = _load_clock()
+    if not st.get("enabled"):
+        return False
+    style = st.get("style", "minimal")
+    now = _now_local()
+    key = _clock_key(style, now)
+    if not force and key == st.get("last_key"):
+        return False
+    async with _clock_lock:
+        st = _load_clock()
+        if not st.get("enabled"):
+            return False
+        style = st.get("style", "minimal")
+        color = st.get("color", "00ff88")
+        h24 = bool(st.get("h24", True))
+        now = _now_local()
+        key = _clock_key(style, now)
+        if not force and key == st.get("last_key"):
+            return False
+        if time.time() - float(st.get("last_attempt", 0)) < 0.25 and not force:
+            return False
+        st["last_attempt"] = time.time()
+        _save_clock(st)
+        try:
+            bst = await bridge.status()
+        except bridge.BridgeError:
+            return False
+        if not bst.get("connected"):
+            return False
+        m = bst["model"]
+        w, h = int(m["width"]), int(m["height"])
+        try:
+            png = clocks.frame_png(style, now, w, h, color, h24)
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            await bridge.call("POST", "/image", files={"file": ("clock.png", png, "image/png")},
+                              data={"fit": "stretch"})
+        except bridge.BridgeError:
+            return False
+        # Do not overwrite a newer style/color/format or a mode switch made during the BLE upload.
+        cur = _load_clock()
+        if not cur.get("enabled"):
+            return False
+        if cur.get("style", "minimal") != style or cur.get("color", "00ff88") != color or bool(cur.get("h24", True)) != h24:
+            return False
+        cur["last_key"] = key
+        cur["last_push"] = time.time()
+        _save_clock(cur)
+        return True
+
+
+_event_cd_lead: float = 0.18
+_event_last_yearly_sync: float = 0.0
+
+
+async def _clock_ticker() -> None:
+    last_slow = 0.0
+    while True:
+        now_ts = time.time()
+        run_slow = (now_ts - last_slow) >= 0.25
+        if run_slow:
+            last_slow = now_ts
+        if _panel_power_on():
+            # Precision 1 Hz pushers run first on every boundary-snapped wake (~20 Hz max)
+            # so seconds in Clock, Timer, and Events countdown never drift or stutter.
+            try:
+                await _push_clock()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await _push_timer()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await _push_events()
+            except Exception:  # noqa: BLE001
+                pass
+            if run_slow:
+                try:
+                    await _push_scene()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _push_weather()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _push_astro()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _push_eco()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _push_sensors()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _push_finance()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _playlist_tick()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await _check_reminders()
+                except Exception:  # noqa: BLE001
+                    pass
+        if run_slow:
+            try:
+                await _alarm_tick()
+            except Exception:  # noqa: BLE001
+                pass
+        # Snap wake-up to both raw wall-clock second boundaries (.002s) and BLE-lead-compensated
+        # countdown boundaries so 1 Hz frames never suffer phase-slip beat jitter.
+        after_ts = time.time()
+        d_raw = 1.002 - (after_ts % 1.0)
+        d_lead = 1.002 - ((after_ts + _event_cd_lead) % 1.0)
+        d_next = min(d_raw, d_lead)
+        await asyncio.sleep(max(0.003, d_next) if d_next <= 0.085 else 0.05)
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    try:
+        await _alarm_tick()
+    except Exception:  # noqa: BLE001
+        pass
+    ha_mqtt.mqtt_bridge.app_version = APP_VERSION
+    ha_mqtt.mqtt_bridge.on_command = _handle_mqtt_command
+    ha_mqtt.mqtt_bridge.get_initial_state = _collect_mqtt_state
+    asyncio.create_task(ha_mqtt.mqtt_bridge.restart())
+    asyncio.create_task(_mqtt_telemetry_ticker())
+    asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    asyncio.create_task(_clock_ticker())
+    asyncio.create_task(_preset_ticker())
+    asyncio.create_task(_reconnect_ticker())
+
+
+TIMER_FILE = DATA_DIR / "timer.json"
+PANEL_STATE_FILE = DATA_DIR / "panel_state.json"
+TIMER_BLINK_SECONDS = 5.0
+TIMER_BLINK_STEP = 0.25
+_timer_lock = asyncio.Lock()
+_restore_task: asyncio.Task | None = None
+
+
+def _cancel_restore_task() -> None:
+    global _restore_task
+    if _restore_task is not None and not _restore_task.done():
+        _restore_task.cancel()
+    _restore_task = None
+
+
+def _start_restore_task(prev: dict | None) -> None:
+    global _restore_task
+    _cancel_restore_task()
+
+    async def _runner() -> None:
+        while True:
+            try:
+                if await _restore_previous_mode(prev):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.5)
+
+    _restore_task = asyncio.create_task(_runner())
+
+
+def _load_timer() -> dict:
+    try:
+        return json.loads(TIMER_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"running": False, "paused": False, "fired": False}
+
+
+def _save_timer(st: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    TIMER_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+
+
+def _timer_off() -> None:
+    st = _load_timer()
+    if st.get("running") or st.get("paused") or st.get("fired"):
+        _save_timer({"running": False, "paused": False, "fired": False, "duration": st.get("duration", 60),
+                     "remaining": 0, "color": st.get("color", "ff453a"), "last_key": ""})
+
+
+def _load_panel_state() -> dict | None:
+    try:
+        data = json.loads(PANEL_STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _save_panel_state(state: dict | None) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if state is None:
+        try:
+            PANEL_STATE_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    PANEL_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+async def _restore_previous_mode(prev: dict | None) -> bool:
+    """Re-apply the content that was on the panel before the timer/preset was started."""
+    try:
+        if not prev or not isinstance(prev, dict):
+            # No stored previous content: clear the panel to black
+            w, h = await bridge.panel_size()
+            png = timers.frame_png("fired", color="000000", w=w, h=h, blink_on=False)
+            try:
+                await _send_timer_frame(png)
+            except Exception:  # noqa: BLE001
+                pass
+            _save_panel_state(None)
+            return True
+        kind = prev.get("kind")
+        if kind == "preset":
+            ok = await _preset_restore_snapshot(prev.get("preset"))
+            return bool(ok)
+        if kind == "weather":
+            try:
+                wst = weather.load_state()
+                wst["active"] = True
+                wst["last_key"] = ""
+                wst["last_attempt"] = 0
+                weather.save_state(wst)
+                ok = await _push_weather(force=True)
+                if ok:
+                    _save_panel_state({"kind": "weather"})
+                return ok
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "astro":
+            try:
+                ast = astro.load_state()
+                ast["active"] = True
+                ast["last_key"] = ""
+                ast["last_attempt"] = 0
+                astro.save_state(ast)
+                ok = await _push_astro(force=True)
+                if ok:
+                    _save_panel_state({"kind": "astro"})
+                return ok
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "eco":
+            try:
+                ec = eco.load_state()
+                ec["active"] = True
+                ec["last_key"] = ""
+                ec["last_attempt"] = 0
+                eco.save_state(ec)
+                ok = await _push_eco(force=True)
+                if ok:
+                    _save_panel_state({"kind": "eco"})
+                return ok
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "sensors":
+            try:
+                sst = ha_mqtt.load_sensors()
+                sst["active"] = True
+                sst["last_key"] = ""
+                sst["last_attempt"] = 0
+                ha_mqtt.save_sensors(sst)
+                ok = await _push_sensors(force=True)
+                if ok:
+                    _save_panel_state({"kind": "sensors"})
+                return ok
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "clock":
+            style = prev.get("style", "minimal")
+            if style not in clocks.CLOCK_IDS:
+                style = "minimal"
+            _save_clock({"enabled": True, "style": style,
+                         "color": prev.get("color", "00ff88"),
+                         "h24": bool(prev.get("h24", True)),
+                         "last_push": 0, "last_key": "", "last_attempt": 0})
+            ok = await _push_clock(force=True)
+            if ok:
+                _save_panel_state(prev)
+            return ok
+        if kind == "scene":
+            try:
+                sp = int(_load_settings().get("speed", 25))
+                await _send_scene(prev.get("id", "matrix"), sp, 1)
+                prev = dict(prev)
+                prev["speed"] = sp
+                _save_panel_state(prev)
+                return True
+            except HTTPException:
+                return False
+        if kind == "text":
+            try:
+                p2 = dict(prev.get("payload", {}))
+                p2["speed"] = int(_load_settings().get("speed", 25))
+                req = TextReq(**p2)
+                await _deliver_text(req)
+                prev = dict(prev)
+                prev["payload"] = p2
+                _save_panel_state(prev)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "pixels":
+            try:
+                w, h = await bridge.panel_size()
+                png = imaging.pixels_to_png(prev.get("pixels", {}), w, h)
+                await bfile("/image", png, "pixels.png", {"fit": "stretch"})
+                _save_panel_state(prev)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+SCENE_FILE = DATA_DIR / "scene.json"
+
+
+def _load_scene() -> dict:
+    try:
+        return json.loads(SCENE_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"active": False}
+
+
+def _save_scene(st: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    SCENE_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+
+
+def _scene_off() -> None:
+    st = _load_scene()
+    if st.get("active"):
+        st["active"] = False
+        _save_scene(st)
+
+
+def _modes_off() -> None:
+    """Any content command turns the server-driven clock/timer/scene/once/stream modes off."""
+    _cancel_connect_splash()
+    _cancel_once_task()
+    _cancel_restore_task()
+    _stop_stream()
+    _stop_text_loop()
+    _clock_off()
+    _weather_off()
+    _astro_off()
+    _eco_off()
+    _sensors_off()
+    _events_off()
+    _finance_off()
+    _playlist_off()
+    _timer_off()
+    _preset_off()
+    _scene_off()
+
+
+def _timer_status(st: dict | None = None) -> dict:
+    st = st or _load_timer()
+    now = time.time()
+    running = bool(st.get("running"))
+    paused = bool(st.get("paused"))
+    fired = bool(st.get("fired"))
+    duration = int(st.get("duration", 0) or 0)
+    if running:
+        remaining = max(0, int(math.ceil(float(st.get("ends_at", now)) - now)))
+    else:
+        remaining = int(st.get("remaining", 0) or 0)
+    fired_left = 0.0
+    if fired:
+        fired_left = max(0.0, TIMER_BLINK_SECONDS - (now - float(st.get("fired_at", now))))
+    return {"running": running, "paused": paused, "fired": fired,
+            "fired_left": round(fired_left, 1),
+            "remaining": remaining, "duration": duration, "color": st.get("color", "ff453a"),
+            "then_clock": bool(st.get("then_clock", False)),
+            "clock_color": st.get("clock_color", "00ff88"),
+            "clock_style": st.get("clock_style", "minimal")}
+
+
+async def _send_timer_frame(png: bytes) -> bool:
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    try:
+        await bridge.call("POST", "/image", files={"file": ("timer.png", png, "image/png")},
+                          data={"fit": "stretch"})
+    except bridge.BridgeError:
+        return False
+    return True
+
+
+async def _push_timer() -> bool:
+    if _splash_active():
+        return False
+    st = _load_timer()
+    if not (st.get("running") or st.get("fired")):
+        return False
+    now = time.time()
+    fired = bool(st.get("fired"))
+    if st.get("running") and not fired:
+        remaining = max(0, int(math.ceil(float(st.get("ends_at", now)) - now)))
+        if remaining <= 0:
+            # The timer finishes with a 5-second blinking signal, then the panel
+            # returns to whatever mode was active before the timer.
+            async with _timer_lock:
+                st = _load_timer()
+                st["running"] = False
+                st["paused"] = False
+                st["fired"] = True
+                st["fired_at"] = now
+                st["remaining"] = 0
+                st["last_key"] = ""
+                _save_timer(st)
+            fired = True
+            st = _load_timer()
+    if fired:
+        fired_at = float(st.get("fired_at", now))
+        if now - fired_at >= TIMER_BLINK_SECONDS:
+            # 5 seconds elapsed: stop blinking immediately, clear timer state and
+            # restore the previous panel mode in the background (BLE upload takes ~1s).
+            async with _timer_lock:
+                st = _load_timer()
+                resume = st.get("resume")
+                _save_timer({"running": False, "paused": False, "fired": False,
+                             "duration": st.get("duration", 60), "remaining": 0,
+                             "color": st.get("color", "ff453a"),
+                             "last_key": "", "last_attempt": 0})
+            _start_restore_task(resume)
+            return True
+        phase = int((now - fired_at) / TIMER_BLINK_STEP) % 2
+        blink_on = phase == 0
+        key = "fired:1" if blink_on else "fired:0"
+        if key == st.get("last_key"):
+            return False
+        if time.time() - float(st.get("last_attempt", 0)) < 0.12:
+            return False
+        st["last_attempt"] = time.time()
+        _save_timer(st)
+        w, h = await bridge.panel_size()
+        png = timers.frame_png("fired", color=st.get("color", "ff453a"), w=w, h=h, blink_on=blink_on)
+        if await _send_timer_frame(png):
+            st = _load_timer()
+            st["last_key"] = key
+            _save_timer(st)
+            return True
+        return False
+    if st.get("running"):
+        remaining = max(0, int(math.ceil(float(st.get("ends_at", now)) - now)))
+        key = f"run:{remaining}"
+        if key == st.get("last_key"):
+            return False
+        if time.time() - float(st.get("last_attempt", 0)) < 0.2:
+            return False
+        st["last_attempt"] = time.time()
+        _save_timer(st)
+        w, h = await bridge.panel_size()
+        png = timers.frame_png("running", remaining=remaining, duration=int(st.get("duration", 1)),
+                               color=st.get("color", "ff453a"), w=w, h=h)
+        if await _send_timer_frame(png):
+            st = _load_timer()
+            st["last_key"] = key
+            _save_timer(st)
+            return True
+    return False
+
+
+class TimerReq(BaseModel):
+    seconds: int = Field(ge=1, le=86400)
+    color: str = "ff453a"
+    then_clock: bool = False
+    clock_style: str = "minimal"
+    clock_color: str = "00ff88"
+
+
+@app.get("/api/timer")
+async def timer_status():
+    return _timer_status()
+
+
+@app.get("/api/timer/preview")
+async def timer_preview(seconds: int = 300, duration: int = 300, color: str = "ff453a",
+                        kind: str = "running", blink: int = 1):
+    w, h = await bridge.panel_size()
+    png = timers.frame_png(kind, remaining=seconds, duration=max(1, duration), color=color,
+                           w=w, h=h, blink_on=bool(blink))
+    return Response(content=png, media_type="image/png")
+
+
+@app.post("/api/timer")
+async def timer_start(req: TimerReq):
+    _cancel_restore_task()
+    old = _load_timer()
+    resume = old.get("resume") if (old.get("running") or old.get("paused") or old.get("fired")) else None
+    if resume is None:
+        resume = _load_panel_state()
+    if resume is None:
+        clk = _load_clock()
+        if clk.get("enabled"):
+            resume = {"kind": "clock", "style": clk.get("style", "minimal"),
+                      "color": clk.get("color", "00ff88"), "h24": bool(clk.get("h24", True))}
+        else:
+            sc = _load_scene()
+            if sc.get("active"):
+                resume = {"kind": "scene", "id": sc.get("id", "matrix"),
+                          "speed": int(sc.get("speed", 60))}
+    _stop_stream()
+    _clock_off()
+    _weather_off()
+    _astro_off()
+    _eco_off()
+    _sensors_off()
+    _events_off()
+    _finance_off()
+    _playlist_off()
+    _scene_off()
+    _preset_off()
+    now = time.time()
+    _save_timer({"running": True, "paused": False, "fired": False, "fired_at": 0,
+                 "ends_at": now + req.seconds, "duration": req.seconds, "remaining": req.seconds,
+                 "color": req.color, "last_key": "", "last_attempt": 0,
+                 "then_clock": req.then_clock, "clock_style": req.clock_style,
+                 "clock_color": req.clock_color, "resume": resume})
+    pushed = await _push_timer()
+    return {"ok": True, "pushed": pushed, "status": _timer_status()}
+
+
+@app.post("/api/timer/pause")
+async def timer_pause():
+    st = _load_timer()
+    if st.get("running"):
+        st["remaining"] = max(0, int(math.ceil(float(st.get("ends_at", time.time())) - time.time())))
+        st["running"] = False
+        st["paused"] = True
+        _save_timer(st)
+    return {"ok": True, "status": _timer_status()}
+
+
+@app.post("/api/timer/resume")
+async def timer_resume():
+    st = _load_timer()
+    if st.get("paused"):
+        st["running"] = True
+        st["paused"] = False
+        st["fired"] = False
+        st["ends_at"] = time.time() + max(1, int(st.get("remaining", 1)))
+        st["last_key"] = ""
+        _save_timer(st)
+        await _push_timer()
+    return {"ok": True, "status": _timer_status()}
+
+
+@app.post("/api/timer/stop")
+async def timer_stop():
+    st = _load_timer()
+    was_active = bool(st.get("running") or st.get("paused") or st.get("fired"))
+    resume = st.get("resume")
+    _timer_off()
+    restored = False
+    if was_active and resume:
+        restored = await _restore_previous_mode(resume)
+    return {"ok": True, "restored": restored}
+
+
+@app.get("/api/clocks")
+async def clock_styles():
+    return clocks.CLOCKS
+
+
+@app.get("/api/clocks/{style_id}/preview")
+async def clock_preview(style_id: str, color: str = "00ff88", h24: bool = True):
+    if style_id not in clocks.CLOCK_IDS:
+        raise HTTPException(404, "unknown clock style")
+    w, h = await bridge.panel_size()
+    return Response(clocks.frame_png(style_id, _now_local(), w, h, color, h24), media_type="image/png")
+
+
+@app.get("/api/clock/status")
+async def clock_status():
+    return _load_clock()
+
+
+@app.post("/api/clock")
+async def show_clock(req: ClockReq):
+    _stop_stream()
+    _timer_off()
+    _preset_off()
+    _weather_off()
+    _astro_off()
+    _eco_off()
+    _sensors_off()
+    _events_off()
+    _finance_off()
+    _playlist_off()
+    _scene_off()
+    style = req.style
+    if isinstance(style, int):
+        style = clocks.CLOCK_IDS[style % len(clocks.CLOCK_IDS)]
+    if style not in clocks.CLOCK_IDS:
+        raise HTTPException(404, "unknown clock style")
+    _save_clock({"enabled": True, "style": style, "color": req.color,
+                 "h24": req.h24, "last_push": 0, "last_key": "", "last_attempt": 0})
+    _save_panel_state({"kind": "clock", "style": style, "color": req.color, "h24": req.h24})
+    pushed = await _push_clock(force=True)
+    return {"ok": True, "pushed": pushed, "pending": not pushed}
+
+
+class ClockPrefsReq(BaseModel):
+    style: Optional[Union[str, int]] = None
+    color: Optional[str] = None
+    h24: Optional[bool] = None
+
+
+@app.put("/api/clock/prefs")
+async def save_clock_prefs(req: ClockPrefsReq):
+    """Persist style/colour/24h from the Clock tab even when clocks are not running yet.
+
+    Playlist clock steps read these saved preferences; if clocks are currently on the panel,
+    the new frame is pushed immediately.
+    """
+    async with _clock_lock:
+        st = _load_clock()
+        if req.style is not None:
+            style = req.style
+            if isinstance(style, int):
+                style = clocks.CLOCK_IDS[style % len(clocks.CLOCK_IDS)]
+            if style in clocks.CLOCK_IDS:
+                st["style"] = style
+        if req.color is not None:
+            c = str(req.color).strip().lstrip("#")[:6]
+            if len(c) == 6:
+                try:
+                    int(c, 16)
+                    st["color"] = c
+                except ValueError:
+                    pass
+        if req.h24 is not None:
+            st["h24"] = bool(req.h24)
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        _save_clock(st)
+        ps = _load_panel_state()
+        if isinstance(ps, dict) and ps.get("kind") == "clock":
+            _save_panel_state({**ps, "style": st.get("style", "minimal"),
+                               "color": st.get("color", "00ff88"), "h24": bool(st.get("h24", True))})
+    pushed = False
+    if st.get("enabled"):
+        pushed = await _push_clock(force=True)
+    return {"ok": True, "style": st.get("style", "minimal"), "color": st.get("color", "00ff88"),
+            "h24": bool(st.get("h24", True)), "enabled": bool(st.get("enabled")), "pushed": bool(pushed)}
+
+
+@app.post("/api/clock/stop")
+async def stop_clock():
+    _modes_off()
+    _save_panel_state(None)
+    return {"ok": True}
+
+
+@app.get("/api/scenes")
+async def scenes():
+    return presets.SCENES
+
+
+@app.get("/api/scenes/{scene_id}/preview")
+async def scene_preview(scene_id: str, speed: int = 25):
+    if scene_id not in presets.PRESET_IDS:
+        raise HTTPException(404, "unknown scene")
+    w, h = await bridge.panel_size()
+    data, ext = presets.build(scene_id, w, h, max(0, min(100, speed)), 1)
+    return Response(content=data, media_type="image/gif" if ext == "gif" else "image/png",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/scenes/{scene_id}/sprite")
+async def scene_sprite(scene_id: str, speed: int = 25):
+    if scene_id not in presets.PRESET_IDS:
+        raise HTTPException(404, "unknown scene")
+    w, h = await bridge.panel_size()
+    png, n, interval = presets.scene_sprite(scene_id, w, h, max(0, min(100, speed)))
+    return Response(content=png, media_type="image/png",
+                    headers={"X-Frames": str(n), "X-Interval": str(interval),
+                             "Cache-Control": "no-cache"})
+
+
+async def _send_scene(scene_id: str, speed: int = 25, seed: int = 1) -> dict:
+    if scene_id not in presets.PRESET_IDS:
+        raise HTTPException(404, "unknown scene")
+    w, h = await bridge.panel_size()
+    out = presets.build_scene(scene_id, w, h, speed, seed)
+    if out.get("stream"):
+        # Legacy fallback: no built-in scene sets stream=True anymore.
+        frames, iv, n = presets.scene_stream_pngs(scene_id, w, h, speed, seed)
+        _stop_stream()
+        await _start_stream(frames, iv, once=False)
+        return {"frame_ms": iv, "frames": n, "dynamic": out["dynamic"],
+                "cycle_s": round(n * iv / 1000.0, 2), "stream": True}
+    _stop_stream()
+    if out["ext"] == "png":
+        await bfile("/image", out["data"], "scene.png", {"fit": "stretch"})
+    else:
+        await bfile("/gif", out["data"], "scene.gif", {"speed": "600", "raw": "true"})
+    return {"frame_ms": out["frame_ms"], "frames": out["frames"], "dynamic": out["dynamic"],
+            "cycle_s": out["cycle_s"], "stream": False}
+
+
+async def _push_scene() -> bool:
+    """Re-randomise live scenes (stars, fire, matrix, snow, meteor, fireflies) each cycle."""
+    if _splash_active():
+        return False
+    st = _load_scene()
+    if not st.get("active") or not st.get("dynamic"):
+        return False
+    if time.time() < float(st.get("next_at", 0)):
+        return False
+    if time.time() - float(st.get("last_attempt", 0)) < 0.5:
+        return False
+    st["last_attempt"] = time.time()
+    _save_scene(st)
+    scene_id = st["id"]
+    speed = int(st.get("speed", 25))
+    seed = random.randrange(1, 1 << 30)
+    try:
+        info = await _send_scene(scene_id, speed, seed)
+    except HTTPException:
+        return False
+    st = _load_scene()
+    if not st.get("active") or st.get("id") != scene_id:
+        return False
+    st["seed"] = seed
+    st["next_at"] = time.time() + max(1.0, float(info["cycle_s"])) - 0.15
+    _save_scene(st)
+    return True
+
+
+@app.post("/api/scene")
+async def show_scene(req: SceneReq):
+    _modes_off()
+    seed = random.randrange(1, 1 << 30) if req.id in presets.DYNAMIC else 1
+    info = await _send_scene(req.id, req.speed, seed)
+    if info["dynamic"]:
+        _save_scene({"active": True, "id": req.id, "speed": req.speed, "seed": seed,
+                     "dynamic": True, "next_at": time.time() + max(1.0, float(info["cycle_s"])) - 0.15,
+                     "last_attempt": 0})
+    _save_panel_state({"kind": "scene", "id": req.id, "speed": req.speed})
+    return {"ok": True, "result": info}
+
+
+class PixelArtSaveReq(BaseModel):
+    id: Optional[str] = None
+    name: str = ""
+    pixels: dict[str, str] = Field(default_factory=dict)
+
+
+@app.post("/api/pixels")
+async def show_pixels(req: PixelsReq):
+    _modes_off()
+    w, h = await bridge.panel_size()
+    png = imaging.pixels_to_png(req.pixels, w, h)
+    res = await bfile("/image", png, "pixels.png", {"fit": "stretch"})
+    _save_panel_state({"kind": "pixels", "pixels": req.pixels})
+    return {"ok": True, "result": res}
+
+
+@app.get("/api/pixels/gallery")
+async def pixels_gallery_get():
+    return extras.load_pixel_gallery()
+
+
+@app.post("/api/pixels/gallery")
+async def pixels_gallery_save(req: PixelArtSaveReq):
+    px = extras._clean_pixels_map(req.pixels)
+    if not px:
+        raise HTTPException(400, "рисунок пуст — закрасьте хотя бы один пиксель")
+    gal = extras.load_pixel_gallery()
+    items = gal.get("items") or []
+    nm = str(req.name or "").strip()[:36]
+    now = time.time()
+    target = None
+    if req.id:
+        target = next((it for it in items if it.get("id") == req.id), None)
+    if target is not None and (not nm or nm == target.get("name")):
+        target["pixels"] = px
+        target["count"] = len(px)
+        target["updated_at"] = now
+        if nm:
+            target["name"] = nm
+        saved = target
+    else:
+        if not nm:
+            nm = f"Рисунок {len(items) + 1}"
+        art_id = f"px_{int(now * 1000)}"
+        saved = {"id": art_id, "name": nm, "pixels": px, "count": len(px), "updated_at": now}
+        items.append(saved)
+    extras.save_pixel_gallery({"items": items})
+    return {"ok": True, "item": saved, "items": extras.load_pixel_gallery()["items"]}
+
+
+@app.delete("/api/pixels/gallery/{art_id}")
+async def pixels_gallery_delete(art_id: str):
+    gal = extras.load_pixel_gallery()
+    items = [it for it in (gal.get("items") or []) if it.get("id") != art_id]
+    extras.save_pixel_gallery({"items": items})
+    return {"ok": True, "items": items}
+
+
+@app.get("/api/pixels/gallery/{art_id}/preview")
+async def pixels_gallery_preview(art_id: str):
+    gal = extras.load_pixel_gallery()
+    art = next((it for it in (gal.get("items") or []) if it.get("id") == art_id), None)
+    if not art:
+        raise HTTPException(404, "drawing not found")
+    png = imaging.pixels_to_png(art.get("pixels") or {}, 64, 16)
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+# --------------------------------------------------------------------------- settings
+
+
+class SettingsReq(BaseModel):
+    tz: str
+
+
+@app.get("/api/settings")
+async def get_settings():
+    st = _load_settings()
+    zones = []
+    seen = set()
+    for z in POPULAR_TZ:
+        if z in _ALL_TIMEZONES and z not in seen:
+            zones.append({"id": z, "label": z, "offset": _tz_offset_label(z), "popular": True})
+            seen.add(z)
+    for z in _ALL_TIMEZONES_SORTED:
+        if z not in seen:
+            zones.append({"id": z, "label": z, "offset": _tz_offset_label(z), "popular": False})
+            seen.add(z)
+    return {"tz": st["tz"], "zones": zones, "now": _now_local().strftime("%H:%M:%S"),
+            "date": _now_local().strftime("%d.%m.%Y"),
+            "brightness": int(st.get("brightness", 80)), "power": bool(st.get("power", True)),
+            "speed": int(st.get("speed", 25)), "flip": bool(st.get("flip", False))}
+
+
+@app.put("/api/settings")
+async def put_settings(req: SettingsReq):
+    if req.tz not in available_timezones():
+        raise HTTPException(400, f"unknown timezone {req.tz!r}")
+    st = _load_settings()
+    st["tz"] = req.tz
+    _save_settings(st)
+    asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    # sync the panel RTC as well (best effort: panel may be disconnected)
+    synced = False
+    try:
+        await bpost("/time", {"tz_name": req.tz})
+        synced = True
+    except HTTPException:
+        pass
+    # if the server clock is running, force a fresh frame in the new timezone
+    clk = _load_clock()
+    if clk.get("enabled"):
+        clk["last_key"] = ""
+        _save_clock(clk)
+        try:
+            await _push_clock(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "tz": req.tz, "synced": synced, "now": _now_local().strftime("%H:%M:%S")}
+
+
+# --------------------------------------------------------------------------- status presets
+
+PRESET_CONFIG_FILE = DATA_DIR / "presets.json"
+PRESET_STATE_FILE = DATA_DIR / "preset_state.json"
+_preset_state: dict | None = None
+_preset_lock = asyncio.Lock()
+
+
+def _preset_merge_config(raw: dict | None) -> dict:
+    cfg = {k: dict(v) for k, v in spresets.DEFAULT_CONFIG.items()}
+    shared_font = None
+    if isinstance(raw, dict):
+        if raw.get("_font") in kfonts.FONT_IDS:
+            shared_font = raw["_font"]
+        for pid in cfg:
+            src = raw.get(pid)
+            if not isinstance(src, dict):
+                continue
+            allowed = spresets.PRESET_ANIMS.get(pid, spresets.ANIM_IDS)
+            if src.get("animation") in allowed:
+                cfg[pid]["animation"] = src["animation"]
+            if src.get("font") in kfonts.FONT_IDS:
+                cfg[pid]["font"] = src["font"]
+                if shared_font is None:
+                    shared_font = src["font"]
+            if pid == "busy_timer":
+                if src.get("duration_min") is not None:
+                    try:
+                        cfg[pid]["duration_min"] = max(1, min(1440, int(src["duration_min"])))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if src.get("on_finish") in spresets.FINISH_IDS:
+                    cfg[pid]["on_finish"] = src["on_finish"]
+                txt = str(src.get("text") or "").strip()
+                if spresets.text_fits(txt, font=cfg[pid]["font"]):
+                    cfg[pid]["text"] = txt
+    eff_font = shared_font or kfonts.DEFAULT_FONT
+    for pid, vals in cfg.items():
+        allowed = spresets.PRESET_ANIMS.get(pid, spresets.ANIM_IDS)
+        if vals.get("animation") not in allowed:
+            vals["animation"] = spresets.DEFAULT_CONFIG[pid]["animation"]
+        vals["font"] = kfonts.normalize_font(vals.get("font") or eff_font)
+    bt_txt = str(cfg.get("busy_timer", {}).get("text") or "").strip()
+    if not spresets.text_fits(bt_txt, font=cfg["busy_timer"]["font"]):
+        cfg["busy_timer"]["text"] = spresets.POMODORO_TEXT_DEFAULT
+    else:
+        cfg["busy_timer"]["text"] = bt_txt
+    return cfg
+
+
+def _load_preset_config() -> dict:
+    try:
+        raw = json.loads(PRESET_CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        raw = None
+    cfg = _preset_merge_config(raw)
+    spd = int(_load_settings().get("speed", 25))
+    for vals in cfg.values():
+        vals["speed"] = spd
+    return cfg
+
+
+def _save_preset_config(cfg: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PRESET_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+
+def _pstate() -> dict:
+    global _preset_state
+    if _preset_state is None:
+        try:
+            raw = json.loads(PRESET_STATE_FILE.read_text(encoding="utf-8"))
+            _preset_state = raw if isinstance(raw, dict) else {"active": False}
+        except Exception:  # noqa: BLE001
+            _preset_state = {"active": False}
+        if _preset_state.get("id") not in spresets.DEF_BY_ID:
+            _preset_state = {"active": False}
+    return _preset_state
+
+
+def _save_pstate(st: dict) -> None:
+    global _preset_state
+    _preset_state = st
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PRESET_STATE_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+
+
+def _preset_off() -> None:
+    st = _pstate()
+    if st.get("active"):
+        _save_pstate({"active": False})
+
+
+def _preset_snapshot(st: dict) -> dict:
+    keys = ("id", "animation", "speed", "font", "text", "started_at", "duration", "total", "ends_at",
+            "on_finish", "resume", "fired", "fired_at")
+    return {k: st.get(k) for k in keys}
+
+
+def _preset_sync_panel_state(st: dict) -> None:
+    _save_panel_state({"kind": "preset", "preset": _preset_snapshot(st)})
+
+
+def _panel_resume_snapshot() -> dict | None:
+    ps = _load_panel_state()
+    if ps:
+        return ps
+    clk = _load_clock()
+    if clk.get("enabled"):
+        return {"kind": "clock", "style": clk.get("style", "minimal"),
+                "color": clk.get("color", "00ff88"), "h24": bool(clk.get("h24", True))}
+    sc = _load_scene()
+    if sc.get("active"):
+        return {"kind": "scene", "id": sc.get("id", "matrix"), "speed": int(sc.get("speed", 60))}
+    return None
+
+
+def _preset_color(pid: str) -> str:
+    return spresets.DEF_BY_ID[pid]["color"]
+
+
+def _preset_text(pid: str) -> str:
+    return spresets.DEF_BY_ID[pid]["text"]
+
+
+async def _preset_push_persistent(st: dict) -> bool:
+    pid = st["id"]
+    try:
+        pfont = kfonts.normalize_font(st.get("font") or _load_preset_config().get(pid, {}).get("font"))
+        data = spresets.build_status_gif(
+            _preset_text(pid), _preset_color(pid),
+            st.get("animation", "static"), int(st.get("speed", 0)),
+            font=pfont,
+        )
+        await bfile("/gif", data, "preset.gif", {"speed": "600", "raw": "true"})
+        st["last_push"] = time.time()
+        st["last_conn_check"] = st["last_push"]
+        st["was_connected"] = True
+        _save_pstate(st)
+        return True
+    except Exception:  # noqa: BLE001
+        st["last_push"] = 0
+        _save_pstate(st)
+        return False
+
+
+async def _preset_apply_persistent(pid: str, cfg: dict, resume: dict | None) -> bool:
+    now = time.time()
+    st = {
+        "active": True, "id": pid,
+        "animation": cfg.get("animation", "static"),
+        "speed": int(cfg.get("speed", 0)),
+        "font": kfonts.normalize_font(cfg.get("font")),
+        "started_at": now, "resume": resume,
+        # sentinel: ticker leaves the state alone while the start request uploads the first frame
+        "last_push": -1, "last_conn_check": now, "was_connected": True,
+    }
+    _save_pstate(st)
+    _preset_sync_panel_state(st)
+    return await _preset_push_persistent(st)
+
+
+async def _preset_push_timed_block(st: dict, target_start: float) -> float:
+    """Build and upload a 1-second block for target display time; returns upload duration."""
+    remaining = max(1, int(math.ceil(float(st["ends_at"]) - target_start)))
+    elapsed = max(0.0, target_start - float(st["started_at"]))
+    pfont = kfonts.normalize_font(st.get("font") or _load_preset_config().get("busy_timer", {}).get("font"))
+    data, _n, _iv = spresets.build_timed_block(
+        remaining, int(st["total"]), _preset_color("busy_timer"),
+        st.get("animation", "static"), int(st.get("speed", 0)), elapsed,
+        text=st.get("text") or spresets.POMODORO_TEXT_DEFAULT,
+        font=pfont,
+    )
+    t0 = time.time()
+    await bfile("/gif", data, "preset.gif", {"speed": "600", "raw": "true"})
+    return time.time() - t0
+
+
+async def _preset_timed_finish(st: dict) -> None:
+    mode = st.get("on_finish", "free")
+    resume = st.get("resume")
+    _save_pstate({"active": False})
+    if mode == "free":
+        cfg = _load_preset_config()["free"]
+        await _preset_apply_persistent("free", cfg, resume)
+    elif mode == "prev":
+        await _restore_previous_mode(resume)
+    else:
+        await _restore_previous_mode(None)
+
+
+async def _preset_step_timed(st: dict) -> None:
+    """Advance the timed preset: upload next 1s block, blink 00:00 after expiry, then finish."""
+    now = time.time()
+    if st.get("fired"):
+        fired_at = float(st.get("fired_at") or now)
+        if now - fired_at >= TIMER_BLINK_SECONDS:
+            await _preset_timed_finish(st)
+            return
+        if now - float(st.get("last_attempt", 0)) < 0.12:
+            return
+        blink_on = int((now - fired_at) / TIMER_BLINK_STEP) % 2 == 0
+        key = "fired:1" if blink_on else "fired:0"
+        if key == st.get("last_key"):
+            return
+        st["last_attempt"] = now
+        w, h = 64, 16
+        try:
+            bst = await bridge.status()
+            if bst.get("connected") and bst.get("model"):
+                w, h = int(bst["model"]["width"]), int(bst["model"]["height"])
+        except bridge.BridgeError:
+            pass
+        png = spresets.fired_png(_preset_color("busy_timer"), blink_on, w, h)
+        try:
+            await bfile("/image", png, "preset_fired.png", {"fit": "stretch"})
+            st["last_key"] = key
+        except Exception:  # noqa: BLE001
+            pass
+        _save_pstate(st)
+        return
+
+    ends_at = float(st.get("ends_at") or 0)
+    if not ends_at:
+        await _preset_timed_finish(st)
+        return
+    if now >= ends_at and float(st.get("next_push_at", 0)) <= now:
+        # The last block has played; switch to blinking 00:00.
+        st["fired"] = True
+        st["fired_at"] = now
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        _save_pstate(st)
+        return
+    if now < float(st.get("next_push_at", 0)):
+        return
+    target = float(st.get("next_block_start") or st.get("started_at") or now)
+    # After a container restart/reconnect do not fast-forward stale 1-second blocks:
+    # realign the next block to "now" and count down from the true remaining time.
+    if target < now - 0.75:
+        target = now
+        st["next_block_start"] = now
+    if target >= ends_at:
+        st["fired"] = True
+        st["fired_at"] = now
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        _save_pstate(st)
+        return
+    try:
+        dur = await _preset_push_timed_block(st, target)
+    except Exception:  # noqa: BLE001
+        st["next_push_at"] = now + 0.35
+        _save_pstate(st)
+        return
+    now2 = time.time()
+    st["last_push"] = now2
+    st["last_block_start"] = target
+    st["next_block_start"] = target + 1.0
+    lead = max(0.25, min(0.75, dur + 0.02))
+    st["next_push_at"] = max(now2 + 0.05, target + 1.0 - lead)
+    st["last_conn_check"] = now2
+    st["was_connected"] = True
+    _save_pstate(st)
+
+
+async def _preset_tick() -> None:
+    async with _preset_lock:
+        if _splash_active():
+            return
+        st = _pstate()
+        if not st.get("active"):
+            return
+        if st.get("id") == "busy_timer":
+            await _preset_step_timed(st)
+            return
+        # Persistent preset: retry/push again after reconnect or a failed first upload.
+        now = time.time()
+        if now - float(st.get("last_conn_check", 0)) < 2.0 and st.get("last_push"):
+            return
+        try:
+            bst = await bridge.status()
+            conn = bool(bst.get("connected"))
+        except bridge.BridgeError:
+            conn = False
+        st["last_conn_check"] = now
+        if not conn:
+            st["was_connected"] = False
+            st["last_push"] = 0
+            _save_pstate(st)
+            return
+        if not st.get("last_push") or not st.get("was_connected"):
+            await _preset_push_persistent(st)
+        st["was_connected"] = True
+        _save_pstate(st)
+
+
+async def _preset_ticker() -> None:
+    while True:
+        try:
+            await _preset_tick()
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.05)
+
+
+async def _preset_restore_snapshot(snap: dict | None) -> bool:
+    """Called when the timer returns to a preset that was on the panel before it."""
+    if not isinstance(snap, dict) or snap.get("id") not in spresets.DEF_BY_ID:
+        return False
+    pid = snap["id"]
+    resume = snap.get("resume")
+    pfont = kfonts.normalize_font(snap.get("font") or _load_preset_config().get(pid, {}).get("font"))
+    cfg = {
+        "animation": snap.get("animation", "slide"),
+        "speed": int(_load_settings().get("speed", 25)),
+        "font": pfont,
+        "on_finish": snap.get("on_finish", "free"),
+        "text": snap.get("text") if spresets.text_fits(snap.get("text") or "", font=pfont) else spresets.POMODORO_TEXT_DEFAULT,
+    }
+    if pid != "busy_timer":
+        return await _preset_apply_persistent(pid, cfg, resume)
+    ends_at = float(snap.get("ends_at") or 0)
+    now = time.time()
+    if ends_at and now < ends_at and not snap.get("fired"):
+        total = max(1, int(snap.get("total") or int(round(ends_at - float(snap.get("started_at", now))))))
+        st = dict(snap)
+        st.update({"active": True, "total": total, "next_block_start": now, "next_push_at": now,
+                   "speed": int(_load_settings().get("speed", 25)),
+                   "font": pfont,
+                   "text": snap.get("text") if spresets.text_fits(snap.get("text") or "", font=pfont) else spresets.POMODORO_TEXT_DEFAULT,
+                   "last_push": 0, "last_attempt": 0, "last_key": "", "fired": False, "fired_at": 0})
+        _save_pstate(st)
+        _preset_sync_panel_state(st)
+        await _preset_tick()
+        return True
+    mode = snap.get("on_finish", "free")
+    if mode == "free":
+        return await _preset_apply_persistent("free", _load_preset_config()["free"], resume)
+    if mode == "prev":
+        return await _restore_previous_mode(resume)
+    await _restore_previous_mode(None)
+    return True
+
+
+def _preset_status() -> dict:
+    st = _pstate()
+    if not st.get("active"):
+        return {"active": False}
+    out = {
+        "active": True, "id": st["id"],
+        "animation": st.get("animation", "static"),
+        "speed": int(st.get("speed", 0) or 0),
+        "font": kfonts.normalize_font(st.get("font") or _load_preset_config().get(st["id"], {}).get("font")),
+        "started_at": st.get("started_at"),
+    }
+    if st["id"] == "busy_timer":
+        now = time.time()
+        out.update({
+            "duration": int(st.get("duration", 0) or 0),
+            "total": int(st.get("total", 0) or 0),
+            "on_finish": st.get("on_finish", "free"),
+            "fired": bool(st.get("fired")),
+            "remaining": 0 if st.get("fired") else max(0, int(math.ceil(float(st.get("ends_at", now)) - now))),
+            "fired_left": max(0.0, round(TIMER_BLINK_SECONDS - (now - float(st.get("fired_at", now))), 1)) if st.get("fired") else 0.0,
+        })
+    return out
+
+
+class PresetConfigReq(BaseModel):
+    id: str
+    animation: Optional[str] = None
+    speed: Optional[int] = Field(default=None, ge=0, le=100)
+    duration_min: Optional[int] = Field(default=None, ge=1, le=1440)
+    on_finish: Optional[str] = None
+    text: Optional[str] = None
+    font: Optional[str] = None
+
+
+class PresetStartReq(BaseModel):
+    id: str
+    animation: Optional[str] = None
+    speed: Optional[int] = Field(default=None, ge=0, le=100)
+    duration_min: Optional[int] = Field(default=None, ge=1, le=1440)
+    duration_seconds: Optional[int] = Field(default=None, ge=1, le=86400)
+    on_finish: Optional[str] = None
+    text: Optional[str] = None
+    font: Optional[str] = None
+
+
+def _preset_apply_overrides(cfg: dict, req, pid: str | None = None) -> dict:
+    if getattr(req, "font", None) is not None:
+        if req.font not in kfonts.FONT_IDS:
+            raise HTTPException(400, "unknown font")
+        cfg["font"] = req.font
+    if req.animation is not None:
+        allowed = spresets.PRESET_ANIMS.get(pid, spresets.ANIM_IDS) if pid else spresets.ANIM_IDS
+        if req.animation not in spresets.ANIM_IDS:
+            raise HTTPException(400, "unknown animation")
+        if req.animation not in allowed:
+            raise HTTPException(400, f"animation {req.animation!r} is not available for this preset")
+        cfg["animation"] = req.animation
+    if req.duration_min is not None:
+        cfg["duration_min"] = int(req.duration_min)
+    if req.on_finish is not None:
+        if req.on_finish not in spresets.FINISH_IDS:
+            raise HTTPException(400, "unknown on_finish")
+        cfg["on_finish"] = req.on_finish
+    if getattr(req, "text", None) is not None:
+        txt = str(req.text).strip()
+        if pid not in (None, "busy_timer"):
+            raise HTTPException(400, "custom text is only available for ПОМОДОРО")
+        if not spresets.text_fits(txt, font=cfg.get("font", kfonts.DEFAULT_FONT)):
+            raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters and fit 64 px")
+        cfg["text"] = txt
+    return cfg
+
+
+@app.get("/api/presets")
+async def presets_meta():
+    cfg = _load_preset_config()
+    items = []
+    for d in spresets.ALL_DEFS:
+        item = dict(d)
+        item["config"] = dict(cfg[d["id"]])
+        allowed = spresets.PRESET_ANIMS.get(d["id"], spresets.ANIM_IDS)
+        item["animations"] = [a for a in spresets.ANIMATIONS if a["id"] in allowed]
+        if d["id"] == "busy_timer":
+            item["max_chars"] = spresets.max_text_chars(64)
+        items.append(item)
+    return {
+        "presets": items,
+        "animations": spresets.ANIMATIONS,
+        "finish_options": spresets.FINISH_OPTIONS,
+        "fonts": kfonts.FONT_OPTIONS,
+        "font": kfonts.normalize_font(cfg["busy"].get("font")),
+    }
+
+
+@app.get("/api/presets/state")
+async def presets_state():
+    return _preset_status()
+
+
+@app.put("/api/presets/config")
+async def presets_config(req: PresetConfigReq):
+    cfg = _load_preset_config()
+    spd = int(_load_settings().get("speed", 25))
+    if req.id == "*":
+        if req.font is None or req.font not in kfonts.FONT_IDS:
+            raise HTTPException(400, "unknown font")
+        for pid, vals in cfg.items():
+            vals["font"] = req.font
+            vals["speed"] = spd
+        _save_preset_config(cfg)
+        st = _pstate()
+        if st.get("active") and st.get("font") != req.font:
+            st["font"] = req.font
+            if st.get("id") == "busy_timer":
+                now = time.time()
+                st["next_block_start"] = now
+                st["next_push_at"] = now
+                st["last_conn_check"] = 0
+                st["was_connected"] = False
+                _save_pstate(st)
+                _preset_sync_panel_state(st)
+            else:
+                _save_pstate(st)
+                _preset_sync_panel_state(st)
+                await _preset_push_persistent(st)
+        return {"ok": True, "font": req.font}
+
+    if req.id not in spresets.DEF_BY_ID:
+        raise HTTPException(404, "unknown preset")
+    target = cfg[req.id]
+    _preset_apply_overrides(target, req, req.id)
+    if req.font is not None:
+        for vals in cfg.values():
+            vals["font"] = req.font
+    if req.id == "busy_timer":
+        target["duration_min"] = max(1, min(1440, int(target.get("duration_min", 25))))
+    else:
+        target.pop("duration_min", None)
+        target.pop("on_finish", None)
+    target["speed"] = spd
+    _save_preset_config(cfg)
+    st = _pstate()
+    if st.get("active") and st.get("id") == req.id:
+        prev_anim = st.get("animation")
+        prev_text = st.get("text")
+        prev_font = st.get("font")
+        st["animation"] = target.get("animation", st.get("animation"))
+        st["speed"] = int(target.get("speed", st.get("speed", 0)))
+        st["font"] = kfonts.normalize_font(target.get("font", st.get("font")))
+        if req.id == "busy_timer":
+            st["on_finish"] = target.get("on_finish", st.get("on_finish", "free"))
+            st["text"] = target.get("text", st.get("text", spresets.POMODORO_TEXT_DEFAULT))
+            if st["animation"] != prev_anim or st["text"] != prev_text or st["font"] != prev_font:
+                now = time.time()
+                st["next_block_start"] = now
+                st["next_push_at"] = now
+                st["last_conn_check"] = 0
+                st["was_connected"] = False
+        else:
+            _save_pstate(st)
+            _preset_sync_panel_state(st)
+            await _preset_push_persistent(st)
+        if req.id == "busy_timer":
+            _save_pstate(st)
+            _preset_sync_panel_state(st)
+    return {"ok": True, "id": req.id, "config": cfg[req.id]}
+
+
+@app.post("/api/presets/start")
+async def presets_start(req: PresetStartReq):
+    if req.id not in spresets.DEF_BY_ID:
+        raise HTTPException(404, "unknown preset")
+    cfg_all = _load_preset_config()
+    cfg = cfg_all[req.id]
+    _preset_apply_overrides(cfg, req, req.id)
+    if req.font is not None:
+        for vals in cfg_all.values():
+            vals["font"] = req.font
+    cfg["speed"] = int(_load_settings().get("speed", 25))
+    if req.id == "busy_timer":
+        cfg["duration_min"] = max(1, min(1440, int(cfg.get("duration_min", 25))))
+    _save_preset_config(cfg_all)
+
+    old = _pstate()
+    resume = old.get("resume") if old.get("active") and old.get("resume") is not None else _panel_resume_snapshot()
+    _modes_off()  # stops timer/clock/scene and clears old preset state
+    now = time.time()
+    if req.id == "busy_timer":
+        duration = int(req.duration_seconds) if req.duration_seconds else int(cfg.get("duration_min", 25)) * 60
+        duration = max(1, min(86400, duration))
+        st = {
+            "active": True, "id": "busy_timer",
+            "animation": cfg.get("animation", "slide"),
+            "speed": int(cfg.get("speed", 0)),
+            "font": kfonts.normalize_font(cfg.get("font")),
+            "text": cfg.get("text", spresets.POMODORO_TEXT_DEFAULT),
+            "started_at": now, "duration": duration, "total": duration,
+            "ends_at": now + duration, "on_finish": cfg.get("on_finish", "free"),
+            "resume": resume, "fired": False, "fired_at": 0,
+            "next_block_start": now, "next_push_at": now,
+            "last_push": 0, "last_attempt": 0, "last_key": "",
+            "last_conn_check": 0, "was_connected": False,
+        }
+        _save_pstate(st)
+        _preset_sync_panel_state(st)
+        await _preset_tick()
+        st = _pstate()
+        return {"ok": True, "pushed": bool(st.get("last_push")), "status": _preset_status()}
+    ok = await _preset_apply_persistent(req.id, cfg, resume)
+    return {"ok": True, "pushed": bool(ok), "pending": not bool(ok), "status": _preset_status()}
+
+
+@app.post("/api/presets/stop")
+async def presets_stop():
+    st = _pstate()
+    if not st.get("active"):
+        return {"ok": True, "restored": False}
+    resume = st.get("resume")
+    _save_pstate({"active": False})
+    restored = await _restore_previous_mode(resume)
+    return {"ok": True, "restored": bool(restored)}
+
+
+@app.get("/api/presets/{preset_id}/preview")
+async def preset_preview(preset_id: str, animation: str = "static", speed: Optional[int] = None,
+                         duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None):
+    if preset_id not in spresets.DEF_BY_ID:
+        raise HTTPException(404, "unknown preset")
+    if animation not in spresets.ANIM_IDS:
+        raise HTTPException(400, "unknown animation")
+    sp = int(_load_settings().get("speed", 25)) if speed is None else int(speed)
+    speed = max(0, min(100, sp))
+    data = _preset_preview_bytes(preset_id, animation, speed, duration_min, text, font)
+    return Response(content=data, media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+async def _apply_global_speed(speed: int) -> None:
+    """Apply the common speed slider to whatever is currently on the panel."""
+    now = time.time()
+    t = _load_timer()
+    if t.get("running") or t.get("paused") or t.get("fired"):
+        return  # timer digits run once per second; speed does not apply
+    st = _pstate()
+    if st.get("active"):
+        st["speed"] = int(speed)
+        if st.get("id") == "busy_timer":
+            # next 1-second block must use the new speed immediately
+            st["next_block_start"] = now
+            st["next_push_at"] = now
+            st["last_conn_check"] = 0
+            st["was_connected"] = False
+            _save_pstate(st)
+            _preset_sync_panel_state(st)
+        else:
+            _save_pstate(st)
+            _preset_sync_panel_state(st)
+            await _preset_push_persistent(st)
+        return
+    if _load_clock().get("enabled"):
+        return  # clocks tick by wall time, not by speed
+    if weather.load_state().get("active") or astro.load_state().get("active") or extras.load_events().get("active") or extras.load_finance().get("active"):
+        return
+    ps = _load_panel_state()
+    if not ps or not isinstance(ps, dict):
+        return
+    kind = ps.get("kind")
+    if kind == "scene":
+        try:
+            await _send_scene(ps.get("id", "matrix"), int(speed), 1)
+            ps["speed"] = int(speed)
+            _save_panel_state(ps)
+            sc = _load_scene()
+            if sc.get("active"):
+                sc["speed"] = int(speed)
+                _save_scene(sc)
+        except Exception:  # noqa: BLE001
+            pass
+    elif kind == "text":
+        payload = ps.get("payload") or {}
+        if payload.get("once"):
+            return
+        try:
+            p2 = dict(payload)
+            p2["speed"] = int(speed)
+            await _deliver_text(TextReq(**p2))
+            ps["payload"] = p2
+            _save_panel_state(ps)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _preset_preview_bytes(preset_id: str, animation: str, speed: int, duration_min: int = 25,
+                          text: Optional[str] = None, font: Optional[str] = None) -> bytes:
+    d = spresets.DEF_BY_ID[preset_id]
+    cfg_all = _load_preset_config()
+    pfont = kfonts.normalize_font(font or cfg_all.get(preset_id, {}).get("font"))
+    if preset_id == "busy_timer":
+        mins = max(1, min(1440, int(duration_min)))
+        if text is None:
+            txt = cfg_all["busy_timer"].get("text", spresets.POMODORO_TEXT_DEFAULT)
+        else:
+            txt = str(text).strip()
+            if not spresets.text_fits(txt, font=pfont):
+                raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters and fit 64 px")
+        return spresets.build_timed_preview(d["color"], animation, speed,
+                                            remaining=mins * 60, total=mins * 60, text=txt, font=pfont)
+    return spresets.build_status_gif(d["text"], d["color"], animation, speed, font=pfont)
+
+
+@app.get("/api/presets/{preset_id}/sprite")
+async def preset_sprite(preset_id: str, animation: str = "static", speed: Optional[int] = None,
+                        duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None):
+    """Horizontal PNG sprite of the preset preview frames + real GIF interval (for the main LED)."""
+    if preset_id not in spresets.DEF_BY_ID:
+        raise HTTPException(404, "unknown preset")
+    if animation not in spresets.ANIM_IDS:
+        raise HTTPException(400, "unknown animation")
+    sp = int(_load_settings().get("speed", 25)) if speed is None else int(speed)
+    sp = max(0, min(100, sp))
+    data = _preset_preview_bytes(preset_id, animation, sp, duration_min, text, font)
+    im = Image.open(io.BytesIO(data))
+    n = getattr(im, "n_frames", 1)
+    frames = []
+    interval = 50
+    for i in range(n):
+        im.seek(i)
+        frames.append(im.convert("RGB").copy())
+        if i == 0:
+            interval = int(im.info.get("duration") or 50)
+    w, h = frames[0].size
+    sprite = Image.new("RGB", (w * n, h), (0, 0, 0))
+    for i, fr in enumerate(frames):
+        sprite.paste(fr, (i * w, 0))
+    buf = io.BytesIO()
+    sprite.save(buf, "PNG")
+    return Response(content=buf.getvalue(), media_type="image/png", headers={
+        "X-Frames": str(n), "X-Interval": str(interval), "X-Width": str(w), "X-Height": str(h),
+        "Cache-Control": "no-cache",
+    })
+
+
+# --------------------------------------------------------------------------- weather mode
+
+_weather_lock = asyncio.Lock()
+
+
+def _weather_off() -> None:
+    st = weather.load_state()
+    if st.get("active"):
+        st["active"] = False
+        weather.save_state(st)
+
+
+async def _push_weather(force: bool = False, fc: dict | None = None) -> bool:
+    """Push the weather GIF when the forecast changes or when force=True (bypassing the key check)."""
+    if _splash_active():
+        return False
+    st = weather.load_state()
+    if not st.get("active"):
+        return False
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    now = time.time()
+    city = st["city"]
+    if fc is None:
+        try:
+            fc = await weather.get_forecast(city)
+        except weather.WeatherError:
+            if now - float(st.get("last_attempt", 0)) < 0.5:
+                return False
+            st["last_attempt"] = now
+            weather.save_state(st)
+            return False
+    key = weather.forecast_key(fc)
+    if not force and key == st.get("last_key"):
+        return False
+    if not force and now - float(st.get("last_attempt", 0)) < 0.8:
+        return False
+    async with _weather_lock:
+        st = weather.load_state()
+        if not st.get("active"):
+            return False
+        key = weather.forecast_key(fc)
+        if not force and key == st.get("last_key"):
+            return False
+        st["last_attempt"] = time.time()
+        weather.save_state(st)
+        try:
+            media = await asyncio.to_thread(weather.build_media, fc)
+            await bridge.call("POST", "/gif",
+                              files={"file": ("weather.gif", media["gif"], "image/gif")},
+                              data={"speed": "600", "raw": "true"})
+        except Exception:  # noqa: BLE001
+            return False
+        st = weather.load_state()
+        if not st.get("active"):
+            return False
+        st["last_key"] = key
+        st["last_push"] = time.time()
+        weather.save_state(st)
+        return True
+
+
+class WeatherSettingsReq(BaseModel):
+    city_id: Optional[str] = None
+    name: Optional[str] = None
+    country: Optional[str] = None
+    admin1: Optional[str] = None
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lon: Optional[float] = Field(default=None, ge=-180, le=180)
+
+
+@app.get("/api/weather/cities")
+async def weather_cities():
+    return {"cities": weather.public_cities()}
+
+
+@app.get("/api/weather/search")
+async def weather_search(q: str = ""):
+    return {"results": await weather.search_cities(q)}
+
+
+@app.get("/api/weather")
+async def weather_info():
+    st = weather.load_state()
+    out = {"city": st["city"], "active": bool(st.get("active")), "forecast": None, "error": None}
+    try:
+        out["forecast"] = await weather.get_forecast(st["city"])
+    except weather.WeatherError as e:
+        out["error"] = str(e)
+    return out
+
+
+@app.put("/api/weather/settings")
+async def weather_set_city(req: WeatherSettingsReq):
+    city = weather.make_city(req.city_id, req.name, req.country, req.lat, req.lon, req.admin1)
+    if not city:
+        raise HTTPException(400, "unknown city")
+    st = weather.load_state()
+    st["city"] = city
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    weather.save_state(st)
+    pushed = False
+    if st.get("active"):
+        pushed = await _push_weather(force=True)
+    return {"ok": True, "city": city, "pushed": bool(pushed)}
+
+
+@app.post("/api/weather/show")
+async def weather_show():
+    _modes_off()
+    st = weather.load_state()
+    st["active"] = True
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    st["last_push"] = 0
+    st["was_connected"] = False
+    weather.save_state(st)
+    _save_panel_state({"kind": "weather"})
+    fc = None
+    err = None
+    try:
+        fc = await weather.get_forecast(st["city"])
+    except weather.WeatherError as e:
+        err = str(e)
+    pushed = await _push_weather(force=True, fc=fc) if fc is not None else False
+    return {"ok": True, "pushed": bool(pushed), "forecast": fc, "error": err}
+
+
+@app.post("/api/weather/stop")
+async def weather_stop():
+    _weather_off()
+    return {"ok": True}
+
+
+@app.post("/api/weather/refresh")
+async def weather_refresh():
+    st = weather.load_state()
+    try:
+        fc = await weather.get_forecast(st["city"], force=True)
+    except weather.WeatherError as e:
+        raise HTTPException(502, f"weather unavailable: {e}")
+    pushed = await _push_weather(force=True, fc=fc) if st.get("active") else False
+    return {"ok": True, "pushed": bool(pushed), "forecast": fc}
+
+
+@app.get("/api/weather/preview")
+async def weather_preview():
+    st = weather.load_state()
+    try:
+        fc = await weather.get_forecast(st["city"])
+    except weather.WeatherError as e:
+        raise HTTPException(502, f"weather unavailable: {e}")
+    media = await asyncio.to_thread(weather.build_media, fc)
+    return Response(content=media["gif"], media_type="image/gif",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/weather/sprite")
+async def weather_sprite():
+    st = weather.load_state()
+    try:
+        fc = await weather.get_forecast(st["city"])
+    except weather.WeatherError as e:
+        raise HTTPException(502, f"weather unavailable: {e}")
+    media = await asyncio.to_thread(weather.build_media, fc)
+    return Response(content=media["sprite"], media_type="image/png",
+                    headers={"X-Frames": str(media["frames"]),
+                             "X-Interval": str(media["interval_ms"]),
+                             "Cache-Control": "no-cache"})
+
+
+# --------------------------------------------------------------------------- astronomy & daylight
+
+_astro_lock = asyncio.Lock()
+
+
+def _astro_off() -> None:
+    st = astro.load_state()
+    if st.get("active"):
+        st["active"] = False
+        astro.save_state(st)
+
+
+def _astro_city_and_tz() -> tuple[dict, str]:
+    city = weather.load_state().get("city") or {"name": "Москва", "country": "Россия", "lat": 55.7558, "lon": 37.6173}
+    tz_name = _load_settings().get("tz") or "Europe/Moscow"
+    return city, tz_name
+
+
+async def _push_astro(force: bool = False) -> bool:
+    if _splash_active():
+        return False
+    st = astro.load_state()
+    if not st.get("active"):
+        return False
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    city, tz_name = _astro_city_and_tz()
+    now_dt = _now_local()
+    # Refresh key every 30 minutes (or whenever city / timezone / date changes)
+    now = time.time()
+    slot = int(now // 1800)
+    key = f"{city.get('lat')},{city.get('lon')}|{tz_name}|{now_dt.strftime('%Y-%m-%d')}|{slot}"
+    if not force and key == st.get("last_key"):
+        return False
+    if not force and (now - float(st.get("last_attempt") or 0)) < 1.0:
+        return False
+    st["last_attempt"] = now
+    astro.save_state(st)
+    async with _astro_lock:
+        try:
+            media = await asyncio.to_thread(astro.build_media, city, tz_name, now_dt)
+            await bridge.call("POST", "/gif",
+                              files={"file": ("astro.gif", media["gif"], "image/gif")},
+                              data={"speed": "600", "raw": "true"})
+        except Exception:  # noqa: BLE001
+            return False
+        st = astro.load_state()
+        if not st.get("active"):
+            return False
+        st["last_key"] = key
+        st["last_push"] = time.time()
+        astro.save_state(st)
+        return True
+
+
+@app.get("/api/astro")
+async def astro_get():
+    city, tz_name = _astro_city_and_tz()
+    st = astro.load_state()
+    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local())
+    return {"active": bool(st.get("active")), "tz": tz_name, "summary": summary}
+
+
+@app.post("/api/astro/show")
+async def astro_show():
+    _modes_off()
+    st = astro.load_state()
+    st["active"] = True
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    astro.save_state(st)
+    _save_panel_state({"kind": "astro"})
+    pushed = await _push_astro(force=True)
+    return {"ok": True, "pushed": bool(pushed)}
+
+
+@app.post("/api/astro/stop")
+async def astro_stop():
+    _astro_off()
+    return {"ok": True}
+
+
+@app.get("/api/astro/moon.png")
+async def astro_moon_png():
+    city, tz_name = _astro_city_and_tz()
+    summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local())
+    png = await asyncio.to_thread(astro.moon_icon_png, summary["moon"]["phase"], 6)
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/astro/preview")
+async def astro_preview():
+    city, tz_name = _astro_city_and_tz()
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+    return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/astro/sprite")
+async def astro_sprite():
+    city, tz_name = _astro_city_and_tz()
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+    return Response(
+        content=media["sprite"],
+        media_type="image/png",
+        headers={
+            "X-Frames": str(media["frames"]),
+            "X-Interval": str(media["interval_ms"]),
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+# --------------------------------------------------------------------------- ecology (AQI / UV / Kp)
+
+_eco_lock = asyncio.Lock()
+
+
+def _eco_off() -> None:
+    st = eco.load_state()
+    if st.get("active"):
+        st["active"] = False
+        eco.save_state(st)
+
+
+async def _push_eco(force: bool = False) -> bool:
+    if _splash_active():
+        return False
+    st = eco.load_state()
+    if not st.get("active"):
+        return False
+    city, _ = _astro_city_and_tz()
+    summary = await eco.get_summary(city, force=force)
+    key = eco.summary_key(summary)
+    now = time.time()
+    if not force and key == st.get("last_key"):
+        return False
+    if not force and (now - float(st.get("last_attempt") or 0)) < 1.0:
+        return False
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    st["last_attempt"] = now
+    eco.save_state(st)
+    async with _eco_lock:
+        try:
+            media = await asyncio.to_thread(eco.build_media_from_summary, summary)
+            await bridge.call("POST", "/gif",
+                              files={"file": ("eco.gif", media["gif"], "image/gif")},
+                              data={"speed": "600", "raw": "true"})
+        except Exception:  # noqa: BLE001
+            return False
+        st = eco.load_state()
+        if not st.get("active"):
+            return False
+        st["last_key"] = key
+        st["last_push"] = time.time()
+        eco.save_state(st)
+        return True
+
+
+@app.get("/api/eco")
+async def eco_get(refresh: bool = False):
+    city, _ = _astro_city_and_tz()
+    st = eco.load_state()
+    summary = await eco.get_summary(city, force=bool(refresh))
+    return {"active": bool(st.get("active")), "summary": summary}
+
+
+@app.post("/api/eco/show")
+async def eco_show():
+    _modes_off()
+    st = eco.load_state()
+    st["active"] = True
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    eco.save_state(st)
+    _save_panel_state({"kind": "eco"})
+    pushed = await _push_eco(force=True)
+    asyncio.create_task(ha_mqtt.mqtt_bridge.publish_panel_state(mode="eco"))
+    return {"ok": True, "pushed": bool(pushed)}
+
+
+@app.post("/api/eco/stop")
+async def eco_stop():
+    _eco_off()
+    return {"ok": True}
+
+
+@app.get("/api/eco/preview")
+async def eco_preview():
+    city, _ = _astro_city_and_tz()
+    summary = await eco.get_summary(city)
+    media = await asyncio.to_thread(eco.build_media_from_summary, summary)
+    return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/eco/sprite")
+async def eco_sprite():
+    city, _ = _astro_city_and_tz()
+    summary = await eco.get_summary(city)
+    media = await asyncio.to_thread(eco.build_media_from_summary, summary)
+    return Response(
+        content=media["sprite"],
+        media_type="image/png",
+        headers={
+            "X-Frames": str(media["frames"]),
+            "X-Interval": str(media["interval_ms"]),
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+# --------------------------------------------------------------------------- Home Assistant / MQTT / Notify / Sensors
+
+_sensors_lock = asyncio.Lock()
+_notify_task: asyncio.Task | None = None
+_notify_active: dict | None = None
+
+
+def _sensors_off() -> None:
+    st = ha_mqtt.load_sensors()
+    if st.get("active"):
+        st["active"] = False
+        ha_mqtt.save_sensors(st)
+
+
+async def _push_sensors(force: bool = False) -> bool:
+    if _splash_active():
+        return False
+    st = ha_mqtt.load_sensors()
+    if not st.get("active"):
+        return False
+    cards = [c for c in (st.get("cards") or []) if c.get("enabled")]
+    if not cards:
+        return False
+    now = time.time()
+    rotate = max(3, min(60, int(st.get("rotate_s") or 6)))
+    started = float(st.get("started_at") or 0.0)
+    if started <= 0:
+        started = now
+        st["started_at"] = now
+        ha_mqtt.save_sensors(st)
+    idx = int(max(0.0, now - started) // rotate) % len(cards)
+    card = cards[idx]
+    key = f"{idx}|{card.get('id')}|{card.get('icon')}|{card.get('line1_value')}|{card.get('line1_color')}|{card.get('line2_value')}|{card.get('line2_color')}|{len(cards)}"
+    if not force and key == st.get("last_key"):
+        return False
+    if not force and (now - float(st.get("last_attempt") or 0)) < 0.45:
+        return False
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    st["last_attempt"] = now
+    ha_mqtt.save_sensors(st)
+    async with _sensors_lock:
+        try:
+            img = ha_mqtt.render_sensor_card_frame(card)
+            png = extras._encode_png(img)
+            await bridge.call("POST", "/image",
+                              files={"file": ("sensor.png", png, "image/png")},
+                              data={"fit": "stretch"})
+        except Exception:  # noqa: BLE001
+            return False
+        cur = ha_mqtt.load_sensors()
+        if not cur.get("active"):
+            return False
+        cur["last_key"] = key
+        cur["last_push"] = time.time()
+        ha_mqtt.save_sensors(cur)
+        return True
+
+
+def _check_notify_token(request: Request) -> None:
+    expected = (os.environ.get("KLED_API_TOKEN") or ha_mqtt.load_mqtt_config().get("api_token") or "").strip()
+    if not expected:
+        return
+    auth = (request.headers.get("authorization") or "").strip()
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    hdr = (request.headers.get("x-api-token") or "").strip()
+    qtok = (request.query_params.get("token") or "").strip()
+    if expected not in (bearer, hdr, qtok):
+        raise HTTPException(401, "неверный API-токен (X-API-Token / Authorization: Bearer)")
+
+
+async def _trigger_notify_overlay(payload: dict) -> dict:
+    global _notify_task, _notify_active, _splash_until
+    prev = _notify_task
+    if prev is not None and not prev.done():
+        prev.cancel()
+        try:
+            await prev
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+    media = await asyncio.to_thread(ha_mqtt.build_notify_media, payload)
+    dur = max(3, min(120, int(media["duration"])))
+    gen = _start_overlay(float(dur) + 1.0)
+    _notify_active = {
+        "text": str(payload.get("text") or "Уведомление")[:120],
+        "icon": str(payload.get("icon") or "bell"),
+        "color": str(payload.get("color") or ""),
+        "font": str(payload.get("font") or "pixel"),
+        "until": time.time() + dur,
+        "media": media,
+    }
+
+    async def _runner() -> None:
+        global _notify_active, _splash_until
+        try:
+            try:
+                bst = await bridge.status()
+                if bst.get("connected"):
+                    await bridge.call("POST", "/gif",
+                                      files={"file": ("notify.gif", media["gif"], "image/gif")},
+                                      data={"speed": "600", "raw": "true"})
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(dur)
+        finally:
+            if _splash_gen == gen:
+                _notify_active = None
+                _splash_until = 0.0
+                try:
+                    await _restore_last_content(immediate=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    _notify_task = asyncio.create_task(_runner())
+    return {"ok": True, "duration": dur, "frames": media["frames"]}
+
+
+@app.post("/api/notify")
+async def api_notify(request: Request, payload: dict):
+    _check_notify_token(request)
+    if not str(payload.get("text") or "").strip():
+        raise HTTPException(400, "поле text не должно быть пустым")
+    return await _trigger_notify_overlay(payload)
+
+
+@app.post("/api/notify/dismiss")
+async def api_notify_dismiss():
+    global _notify_task, _notify_active, _splash_until
+    t = _notify_task
+    _notify_active = None
+    _cancel_connect_splash()
+    if t is not None and not t.done():
+        t.cancel()
+        try:
+            await t
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+    _notify_task = None
+    try:
+        await _restore_last_content(immediate=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True}
+
+
+@app.get("/api/mqtt")
+async def mqtt_get():
+    return {
+        "config": ha_mqtt.public_mqtt_config(),
+        "status": ha_mqtt.mqtt_bridge.status(),
+        "notify_icons": ha_mqtt.NOTIFY_ICONS,
+        "modes": ha_mqtt.HA_MODES,
+    }
+
+
+@app.put("/api/mqtt")
+async def mqtt_put(payload: dict):
+    cur = ha_mqtt.load_mqtt_config()
+    for k in ("enabled", "tls"):
+        if k in payload:
+            cur[k] = bool(payload[k])
+    for k in ("host", "username", "topic_prefix", "discovery_prefix", "device_name"):
+        if k in payload and payload[k] is not None:
+            cur[k] = str(payload[k]).strip()
+    if "port" in payload:
+        try:
+            cur["port"] = max(1, min(65535, int(payload["port"])))
+        except (TypeError, ValueError):
+            pass
+    if "password" in payload and payload["password"] is not None:
+        pw = str(payload["password"])
+        if pw != "••••••••":
+            cur["password"] = pw
+    if "api_token" in payload and payload["api_token"] is not None:
+        tk = str(payload["api_token"]).strip()
+        if tk != "••••••••":
+            cur["api_token"] = tk
+    ha_mqtt.save_mqtt_config(cur)
+    cur = ha_mqtt.load_mqtt_config()
+    ha_mqtt.save_mqtt_config(cur)
+    await ha_mqtt.mqtt_bridge.restart()
+    await asyncio.sleep(0.15)
+    return {
+        "ok": True,
+        "config": ha_mqtt.public_mqtt_config(cur),
+        "status": ha_mqtt.mqtt_bridge.status(),
+    }
+
+
+@app.get("/api/sensors")
+async def sensors_get():
+    return {
+        "state": ha_mqtt.load_sensors(),
+        "icons": ha_mqtt.SENSOR_ICONS,
+        "mqtt": ha_mqtt.mqtt_bridge.status(),
+    }
+
+
+@app.put("/api/sensors")
+async def sensors_put(payload: dict):
+    st = ha_mqtt.load_sensors()
+    if "rotate_s" in payload:
+        try:
+            st["rotate_s"] = max(3, min(60, int(payload["rotate_s"])))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(payload.get("cards"), list):
+        st["cards"] = payload["cards"]
+    st["last_key"] = ""
+    ha_mqtt.save_sensors(st)
+    st = ha_mqtt.load_sensors()
+    ha_mqtt.save_sensors(st)
+    await ha_mqtt.mqtt_bridge.refresh_sensor_subscriptions()
+    if st.get("active"):
+        asyncio.create_task(_push_sensors(force=True))
+    return {"ok": True, "state": st}
+
+
+@app.post("/api/sensors/values")
+async def sensors_push_values(request: Request, payload: dict):
+    """REST endpoint for updating sensor card values without MQTT: {id, line1?, line2?}."""
+    _check_notify_token(request)
+    st = ha_mqtt.load_sensors()
+    cid = str(payload.get("id") or "s1")
+    card = next((c for c in (st.get("cards") or []) if c.get("id") == cid), None)
+    if card is None and st.get("cards"):
+        card = st["cards"][0]
+    if card is None:
+        raise HTTPException(404, "нет карточек датчиков")
+    if "line1" in payload and payload["line1"] is not None:
+        card["line1_value"] = ha_mqtt.extract_sensor_text(str(payload["line1"]), "", str(card.get("line1_suffix") or ""))
+    if "line2" in payload and payload["line2"] is not None:
+        card["line2_value"] = ha_mqtt.extract_sensor_text(str(payload["line2"]), "", str(card.get("line2_suffix") or ""))
+    st["last_key"] = ""
+    ha_mqtt.save_sensors(st)
+    if st.get("active"):
+        asyncio.create_task(_push_sensors(force=True))
+    return {"ok": True, "card": card}
+
+
+@app.post("/api/sensors/show")
+async def sensors_show():
+    _modes_off()
+    st = ha_mqtt.load_sensors()
+    if not any(c.get("enabled") for c in (st.get("cards") or [])):
+        if st.get("cards"):
+            st["cards"][0]["enabled"] = True
+    st["active"] = True
+    st["started_at"] = time.time()
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    ha_mqtt.save_sensors(st)
+    _save_panel_state({"kind": "sensors"})
+    pushed = await _push_sensors(force=True)
+    asyncio.create_task(ha_mqtt.mqtt_bridge.publish_panel_state(mode="sensors"))
+    return {"ok": True, "pushed": bool(pushed)}
+
+
+@app.post("/api/sensors/stop")
+async def sensors_stop():
+    _sensors_off()
+    return {"ok": True}
+
+
+@app.get("/api/sensors/preview")
+async def sensors_preview(index: int = 0):
+    st = ha_mqtt.load_sensors()
+    cards = st.get("cards") or []
+    if not cards:
+        raise HTTPException(404, "no sensor cards")
+    img = ha_mqtt.render_sensor_card_frame(cards[index % len(cards)])
+    return Response(content=extras._encode_png(img), media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+def _current_ha_mode_name() -> str:
+    if extras.load_playlist().get("active"):
+        return "playlist"
+    pst = _pstate()
+    if pst.get("active"):
+        pid = str(pst.get("id") or "free")
+        if f"preset_{pid}" in ha_mqtt.HA_MODES:
+            return f"preset_{pid}"
+    if _load_clock().get("enabled"):
+        return "clock"
+    if weather.load_state().get("active"):
+        return "weather"
+    if astro.load_state().get("active"):
+        return "astro"
+    if eco.load_state().get("active"):
+        return "eco"
+    if ha_mqtt.load_sensors().get("active"):
+        return "sensors"
+    if extras.load_events().get("active"):
+        return "events"
+    if extras.load_finance().get("active"):
+        return "finance"
+    return "clock"
+
+
+async def _collect_mqtt_state() -> dict:
+    sst = _load_settings()
+    conn = False
+    wifi_rssi = None
+    ble_rssi = None
+    try:
+        gw = await bridge.call("GET", "/gateway")
+        if isinstance(gw, dict):
+            wifi_rssi = gw.get("rssi")
+            p = gw.get("panel") or {}
+            conn = bool(p.get("connected"))
+            ble_rssi = p.get("rssi")
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "power": bool(sst.get("power", True)),
+        "brightness": int(sst.get("brightness", 80)),
+        "mode": _current_ha_mode_name(),
+        "panel_connected": conn,
+        "wifi_rssi": wifi_rssi if isinstance(wifi_rssi, int) else None,
+        "ble_rssi": ble_rssi if isinstance(ble_rssi, int) else None,
+    }
+
+
+async def _mqtt_telemetry_ticker() -> None:
+    while True:
+        await asyncio.sleep(15.0)
+        try:
+            if ha_mqtt.mqtt_bridge.connected:
+                st = await _collect_mqtt_state()
+                await ha_mqtt.mqtt_bridge.publish_panel_state(**st)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _handle_mqtt_command(cmd: str, msg: str) -> None:
+    if cmd == "sensors_updated":
+        if ha_mqtt.load_sensors().get("active"):
+            await _push_sensors(force=True)
+        return
+    if cmd == "dismiss":
+        await api_notify_dismiss()
+        await alarms_dismiss()
+        await reminders_dismiss()
+        return
+    if cmd == "notify":
+        raw = (msg or "").strip()
+        if not raw:
+            return
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                pl = json.loads(raw)
+                if isinstance(pl, dict):
+                    await _trigger_notify_overlay(pl)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        await _trigger_notify_overlay({"text": raw, "icon": "bell", "duration": 10})
+        return
+    if cmd == "light_set":
+        raw = (msg or "").strip()
+        on_val: Optional[bool] = None
+        br_val: Optional[int] = None
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    if "state" in obj:
+                        on_val = str(obj["state"]).upper() == "ON"
+                    if "brightness" in obj and obj["brightness"] is not None:
+                        br_val = max(1, min(100, int(obj["brightness"])))
+            except Exception:  # noqa: BLE001
+                pass
+        elif raw.upper() in ("ON", "OFF"):
+            on_val = (raw.upper() == "ON")
+        if br_val is not None:
+            try:
+                await brightness(BrightnessReq(level=br_val))
+            except Exception:  # noqa: BLE001
+                pass
+        if on_val is not None:
+            try:
+                await power(PowerReq(on=on_val))
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    if cmd == "mode_set":
+        m = (msg or "").strip()
+        try:
+            if m == "clock":
+                await clock_start(ClockReq(style=_load_clock().get("style", "minimal"),
+                                           color=_load_clock().get("color", "00ff88"),
+                                           h24=bool(_load_clock().get("h24", True))))
+            elif m == "weather":
+                await weather_show()
+            elif m == "astro":
+                await astro_show()
+            elif m == "eco":
+                await eco_show()
+            elif m == "sensors":
+                await sensors_show()
+            elif m == "events":
+                await events_show()
+            elif m == "finance":
+                await finance_show()
+            elif m == "playlist":
+                await playlist_start()
+            elif m in ("preset_free", "preset_busy", "preset_call"):
+                pid = m.replace("preset_", "")
+                cfg = _load_preset_config().get(pid, {})
+                await preset_start(pid, PresetStartReq(animation=cfg.get("animation"), font=cfg.get("font")))
+            await ha_mqtt.mqtt_bridge.publish_panel_state(mode=_current_ha_mode_name())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --------------------------------------------------------------------------- events / reminders / finance / playlist / alarm
+
+_events_lock = asyncio.Lock()
+_finance_lock = asyncio.Lock()
+_playlist_lock = asyncio.Lock()
+_alarm_holding = False
+_reminder_task: asyncio.Task | None = None
+_reminder_active: dict | None = None
+
+
+def _events_off() -> None:
+    st = extras.load_events()
+    if st.get("active"):
+        st["active"] = False
+        extras.save_events(st)
+
+
+def _finance_off() -> None:
+    st = extras.load_finance()
+    if st.get("active"):
+        st["active"] = False
+        extras.save_finance(st)
+
+
+def _playlist_off() -> None:
+    st = extras.load_playlist()
+    if st.get("active"):
+        st["active"] = False
+        extras.save_playlist(st)
+
+
+def _event_index(st: dict, now: float | None = None) -> int:
+    items = st.get("items") or []
+    if not items:
+        return 0
+    try:
+        return int(st.get("idx") or 0) % len(items)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _event_total_s(event: dict, st: dict) -> float:
+    count_s = float(max(extras.EVENT_MIN_SCREEN_S, min(60, int(st.get("duration") or extras.EVENT_MIN_SCREEN_S))))
+    return count_s + extras.event_title_duration(event, st)
+
+
+async def _push_events(force: bool = False) -> bool:
+    global _event_cd_lead, _event_last_yearly_sync
+    if _splash_active():
+        return False
+    st = extras.load_events()
+    raw_items = st.get("items") or []
+    if not st.get("active") or not raw_items:
+        return False
+    now = time.time()
+    now_dt = _now_local()
+    if force or (now - _event_last_yearly_sync) >= 30.0:
+        _event_last_yearly_sync = now
+        extras.sync_yearly_event_dates(st, now_dt)
+        raw_items = st.get("items") or []
+    # Compensate BLE upload latency (~180 ms) so each countdown second illuminates on the
+    # physical LED matrix right on the wall-clock rollover instead of lagging behind it.
+    lead_dt = now_dt + timedelta(seconds=_event_cd_lead)
+    items = extras.sorted_events(raw_items, lead_dt)
+    if not items:
+        return False
+    idx = min(int(st.get("idx") or 0), len(items) - 1)
+    # Pin to items[0] during its climax window (last 60 s of countdown or first 3 min of fireworks)
+    if -180.0 <= extras.event_seconds_left(items[0], lead_dt) <= 60.0 and idx != 0:
+        idx = 0
+        st["idx"] = 0
+        st["sub_stage"] = "count"
+        st["shown_at"] = 0.0
+        st["cd_ticks"] = 0
+        st["last_cd_val"] = -1
+        st["last_key"] = ""
+        extras.save_events(st)
+
+    ev = items[idx]
+    phase, val = extras.event_phase(ev, lead_dt)
+    shown = float(st.get("shown_at") or 0)
+    count_s = float(max(extras.EVENT_MIN_SCREEN_S, min(60, int(st.get("duration") or extras.EVENT_MIN_SCREEN_S))))
+    target_ticks = max(extras.EVENT_MIN_SCREEN_S, int(round(count_s)))
+    title_s = extras.event_title_duration(ev, st)
+
+    # ---- Phase 1: Live per-second HH:MM:SS countdown (< 24 h)
+    if phase == "countdown":
+        title_scrolls = extras.event_title_mask(st, ev.get("name") or "").width > extras.W
+        sub = "count" if val <= 60 else (st.get("sub_stage") if st.get("sub_stage") in ("count", "title") else "count")
+        cd_ticks = int(st.get("cd_ticks") or 0)
+        last_cd_val = int(st.get("last_cd_val") if st.get("last_cd_val") is not None else -1)
+        # Switch to the title ONLY after all N countdown seconds have completed their full 1.0 s tick
+        # (never cut off a freshly uploaded second after 0.2 s!).
+        count_done = (
+            sub == "count"
+            and val > 60
+            and shown > 0
+            and (
+                (cd_ticks >= target_ticks and val != last_cd_val)
+                or (now - shown) >= (count_s + 0.85)
+            )
+        )
+        if count_done:
+            sub = "title"
+            st["sub_stage"] = "title"
+            st["shown_at"] = 0.0
+            st["cd_ticks"] = 0
+            st["last_cd_val"] = -1
+            st["last_key"] = ""
+            st["last_attempt"] = 0
+            extras.save_events(st)
+            shown = 0.0
+        elif sub == "title" and shown > 0 and (now - shown) >= (title_s + (0.5 if title_scrolls else 0.0)):
+            idx = (idx + 1) % len(items)
+            st["idx"] = idx
+            st["sub_stage"] = "count"
+            st["shown_at"] = 0.0
+            st["cd_ticks"] = 0
+            st["last_cd_val"] = -1
+            st["last_key"] = ""
+            st["last_attempt"] = 0
+            extras.save_events(st)
+            shown = 0.0
+            ev = items[idx]
+            phase, val = extras.event_phase(ev, lead_dt)
+            sub = "count"
+
+        if phase == "countdown" and sub == "count":
+            sec_key = f"cd:{idx}:{ev['id']}:{val}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
+            if not force and sec_key == st.get("last_key"):
+                return False
+            if not force and sec_key == st.get("last_try_key") and (now - float(st.get("last_attempt", 0))) < 0.35:
+                return False
+            async with _events_lock:
+                st = extras.load_events()
+                if not st.get("active"):
+                    return False
+                # Re-evaluate timestamp under lock so we always render the freshest second.
+                lead_dt2 = _now_local() + timedelta(seconds=_event_cd_lead)
+                items2 = extras.sorted_events(st.get("items") or [], lead_dt2)
+                if not items2:
+                    return False
+                idx = min(idx, len(items2) - 1)
+                ev = items2[idx]
+                ph2, val2 = extras.event_phase(ev, lead_dt2)
+                if ph2 != "countdown":
+                    return False
+                sec_key = f"cd:{idx}:{ev['id']}:{val2}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
+                if not force and sec_key == st.get("last_key"):
+                    return False
+                st["last_attempt"] = time.time()
+                st["last_try_key"] = sec_key
+                try:
+                    bst = await bridge.status()
+                except bridge.BridgeError:
+                    extras.save_events(st)
+                    return False
+                if not bst.get("connected"):
+                    extras.save_events(st)
+                    return False
+                try:
+                    t_up0 = time.perf_counter()
+                    fr = extras.render_event_countdown_frame(ev, st, val2)
+                    png = extras._encode_png(fr)
+                    await bridge.call("POST", "/image", files={"file": ("event_cd.png", png, "image/png")},
+                                      data={"fit": "stretch"})
+                    up_dt = time.perf_counter() - t_up0
+                    if 0.02 <= up_dt <= 1.2:
+                        _event_cd_lead = max(0.0, min(0.38, 0.7 * _event_cd_lead + 0.3 * up_dt))
+                except Exception:  # noqa: BLE001
+                    extras.save_events(st)
+                    return False
+                cur = extras.load_events()
+                if not cur.get("active"):
+                    return False
+                prev_k = str(cur.get("last_key") or "")
+                fresh_cycle = (not prev_k.startswith(f"cd:{idx}:{ev['id']}:")) or float(cur.get("shown_at") or 0) <= 0
+                if fresh_cycle:
+                    cur["shown_at"] = time.time()
+                    cur["cd_ticks"] = 1
+                else:
+                    cur["cd_ticks"] = int(cur.get("cd_ticks") or 0) + (1 if int(cur.get("last_cd_val") or -1) != val2 else 0)
+                cur["last_cd_val"] = val2
+                cur["idx"] = idx
+                cur["sub_stage"] = "count"
+                cur["last_key"] = sec_key
+                cur["last_try_key"] = sec_key
+                cur["last_attempt"] = st["last_attempt"]
+                cur["last_push"] = time.time()
+                cur["was_connected"] = True
+                extras.save_events(cur)
+                return True
+
+        if phase == "countdown" and sub == "title":
+            tkey = f"cdtitle:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
+            if not force and shown > 0 and tkey == st.get("last_key"):
+                return False
+            if not force and (now - float(st.get("last_attempt", 0))) < 0.6:
+                return False
+            try:
+                bst = await bridge.status()
+            except bridge.BridgeError:
+                return False
+            if not bst.get("connected"):
+                return False
+            st["last_attempt"] = now
+            extras.save_events(st)
+            async with _events_lock:
+                st = extras.load_events()
+                if not st.get("active"):
+                    return False
+                try:
+                    if title_scrolls:
+                        media = await asyncio.to_thread(extras.build_event_title_only_media, ev, st)
+                        await bridge.call("POST", "/gif",
+                                          files={"file": ("event_title.gif", media["gif"], "image/gif")},
+                                          data={"speed": "600", "raw": "true"})
+                    else:
+                        fr = extras.render_event_title_frame(ev, st)
+                        png = extras._encode_png(fr)
+                        await bridge.call("POST", "/image",
+                                          files={"file": ("event_title.png", png, "image/png")},
+                                          data={"fit": "stretch"})
+                except Exception:  # noqa: BLE001
+                    return False
+                st = extras.load_events()
+                if not st.get("active"):
+                    return False
+                st["idx"] = idx
+                st["sub_stage"] = "title"
+                st["cd_ticks"] = 0
+                st["last_cd_val"] = -1
+                st["last_key"] = tkey
+                st["last_push"] = time.time()
+                st["shown_at"] = time.time()
+                st["was_connected"] = True
+                extras.save_events(st)
+                return True
+
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+
+    # ---- Phase 2: Celebration (00:00:00 -> Fireworks <-> Event Title)
+    if phase == "celebrate":
+        if len(items) > 1 and val > 180 and shown > 0 and (now - shown) >= 14.5:
+            idx = (idx + 1) % len(items)
+            st["idx"] = idx
+            st["sub_stage"] = "count"
+            st["shown_at"] = 0.0
+            st["last_key"] = ""
+            st["last_attempt"] = 0
+            extras.save_events(st)
+            return False
+        ckey = f"cel:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
+        if not force and shown > 0 and ckey == st.get("last_key"):
+            return False
+        if not force and (now - float(st.get("last_attempt", 0))) < 0.6:
+            return False
+        st["last_attempt"] = now
+        extras.save_events(st)
+        async with _events_lock:
+            st = extras.load_events()
+            if not st.get("active"):
+                return False
+            try:
+                media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, st)
+                await bridge.call("POST", "/gif",
+                                  files={"file": ("event_cel.gif", media["gif"], "image/gif")},
+                                  data={"speed": "600", "raw": "true"})
+            except Exception:  # noqa: BLE001
+                return False
+            st = extras.load_events()
+            if not st.get("active"):
+                return False
+            st["idx"] = idx
+            st["sub_stage"] = "celebrate"
+            st["last_key"] = ckey
+            st["last_push"] = time.time()
+            st["shown_at"] = time.time()
+            st["was_connected"] = True
+            extras.save_events(st)
+            return True
+
+    # ---- Phase 3: Standard >= 24 h ("N дн.") or past ("ПРОШЛО") GIF rotation
+    if len(items) > 1 and shown > 0 and now - shown >= _event_total_s(items[idx], st) - 0.05:
+        idx = (idx + 1) % len(items)
+        st["idx"] = idx
+        st["sub_stage"] = "count"
+        st["shown_at"] = 0.0
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        extras.save_events(st)
+        shown = 0.0
+        ev = items[idx]
+        phase, val = extras.event_phase(ev, now_dt)
+    if shown <= 0 and st.get("last_key") and not force:
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+    key = "|".join(str(x) for x in (idx, len(items) > 1, val, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
+                                    ev.get("color"), st.get("font"), st.get("color"), st.get("duration")))
+    if not force and shown > 0 and key == st.get("last_key"):
+        return False
+    if not force and now - float(st.get("last_attempt", 0)) < 0.6:
+        return False
+    st["last_attempt"] = now
+    extras.save_events(st)
+    async with _events_lock:
+        st = extras.load_events()
+        now_dt2 = _now_local()
+        items = extras.sorted_events(st.get("items") or [], now_dt2)
+        if not st.get("active") or not items:
+            return False
+        idx = min(int(st.get("idx") or 0), len(items) - 1)
+        ev = items[idx]
+        _ph2, val2 = extras.event_phase(ev, now_dt2)
+        multi = len(items) > 1
+        key = "|".join(str(x) for x in (idx, multi, val2, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
+                                        ev.get("color"), st.get("font"), st.get("color"), st.get("duration")))
+        try:
+            media = await asyncio.to_thread(extras.build_event_media, ev, st, now_dt2, multi)
+            await bridge.call("POST", "/gif",
+                              files={"file": ("event.gif", media["gif"], "image/gif")},
+                              data={"speed": "600", "raw": "true"})
+        except Exception:  # noqa: BLE001
+            return False
+        st = extras.load_events()
+        if not st.get("active"):
+            return False
+        st["idx"] = idx
+        st["sub_stage"] = "days"
+        st["last_key"] = key
+        st["last_push"] = time.time()
+        st["shown_at"] = time.time()
+        st["was_connected"] = True
+        extras.save_events(st)
+        return True
+
+
+async def _push_finance(force: bool = False) -> bool:
+    if _splash_active():
+        return False
+    st = extras.load_finance()
+    if not st.get("active"):
+        return False
+    items = [it for it in st.get("items") or [] if it.get("enabled")]
+    if not items:
+        return False
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    now = time.time()
+    cache = st.get("cache") or {}
+    ttl = max(60, int(st.get("refresh_min", 10)) * 60)
+    need_fetch = force or not cache.get("rates") or now - float(cache.get("fetched_at") or 0) >= ttl
+    if need_fetch and (force or now - float(st.get("last_fetch") or 0) >= 5):
+        st["last_fetch"] = now
+        extras.save_finance(st)
+        try:
+            rates, stale = await extras.finance_rates(st, force=force)
+        except Exception:  # noqa: BLE001
+            rates, stale = cache.get("rates") or {}, True
+    else:
+        rates = cache.get("rates") or {}
+        stale = need_fetch or not cache.get("rates")
+    if not rates:
+        return False
+    rotate = max(2, int(st.get("rotate_s", 5)))
+    started = float(st.get("started_at") or 0)
+    if started <= 0:
+        started = now
+        st["started_at"] = now
+        extras.save_finance(st)
+    idx = int(max(0.0, now - started) // rotate) % len(items)
+    item = items[idx]
+    r = rates.get(item["code"]) or {}
+    price, change = r.get("price"), r.get("change")
+    if price is None:
+        return False
+    key = f"{idx}|{item['code']}|{price}|{change}|{stale}|{len(items)}"
+    if not force and key == st.get("last_key"):
+        return False
+    if not force and now - float(st.get("last_attempt", 0)) < 0.5:
+        return False
+    st["last_attempt"] = now
+    extras.save_finance(st)
+    async with _finance_lock:
+        try:
+            img = await asyncio.to_thread(extras.render_finance_frame, item, price, change, stale)
+            png = await asyncio.to_thread(extras._encode_png, img)
+            await bridge.call("POST", "/image",
+                              files={"file": ("finance.png", png, "image/png")},
+                              data={"fit": "stretch"})
+        except Exception:  # noqa: BLE001
+            return False
+        st = extras.load_finance()
+        if not st.get("active"):
+            return False
+        st["last_key"] = key
+        st["last_push"] = time.time()
+        st["was_connected"] = True
+        extras.save_finance(st)
+        return True
+
+
+async def _run_reminder_overlay(item: dict, gen: int) -> None:
+    global _reminder_active
+    rst = extras.load_reminders()
+    media = await asyncio.to_thread(extras.build_reminder_media, item, rst.get("font", kfonts.DEFAULT_FONT))
+    duration = max(5, min(300, int(media.get("duration", 45))))
+    try:
+        try:
+            await bridge.call("POST", "/gif",
+                              files={"file": ("reminder.gif", media["gif"], "image/gif")},
+                              data={"speed": "600", "raw": "true"})
+        except bridge.BridgeError:
+            pass
+        await asyncio.sleep(duration)
+    finally:
+        _reminder_active = None
+        if _splash_gen == gen:
+            _splash_until = 0.0
+            try:
+                await _restore_last_content(immediate=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _check_reminders() -> None:
+    global _reminder_task, _reminder_active
+    if _splash_active() or _alarm_holding:
+        return
+    if _reminder_task is not None and not _reminder_task.done():
+        return
+    st = extras.load_reminders()
+    now = _now_local()
+    due = [it for it in st.get("items") or [] if extras.reminder_due(it, now)]
+    if not due:
+        return
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return
+    if not bst.get("connected"):
+        return
+    item = due[0]
+    slot = extras.reminder_slot(item, now)
+    key = slot.strftime("%Y-%m-%d %H:%M") if slot else now.strftime("%Y-%m-%d %H:%M")
+    item["last_fired"] = key
+    extras.save_reminders(st)
+    duration = max(5, min(300, int(item.get("duration", 45))))
+    gen = _start_overlay(duration + 20.0)
+    _reminder_active = {"id": item["id"], "text": item["text"], "until": time.time() + duration}
+    _reminder_task = asyncio.create_task(_run_reminder_overlay(item, gen))
+
+
+# ---- playlist orchestration
+
+async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool = False) -> None:
+    if not ignore_gate and (_splash_active() or _alarm_holding):
+        return
+    typ = step.get("type")
+    _clock_off()
+    _weather_off()
+    _astro_off()
+    _eco_off()
+    _sensors_off()
+    _events_off()
+    _finance_off()
+    _scene_off()
+    _preset_off()
+    _timer_off()
+    _stop_stream()
+    _stop_text_loop()
+    _cancel_once_task()
+    _cancel_restore_task()
+    now = time.time()
+    if typ == "clock":
+        # Use the style/colour/24h chosen in the «Часы» tab (saved in clock.json), not defaults.
+        clk_saved = _load_clock()
+        saved_style = clk_saved.get("style") if clk_saved.get("style") in clocks.CLOCK_IDS else "secondsbar"
+        saved_color = str(clk_saved.get("color") or "00ff88").lstrip("#")[:6]
+        saved_h24 = bool(clk_saved.get("h24", True))
+        style = step.get("clock_style") if step.get("clock_style") in clocks.CLOCK_IDS else saved_style
+        color = str(step.get("clock_color") or saved_color).lstrip("#")[:6]
+        h24 = bool(step.get("clock_h24", saved_h24))
+        _save_clock({"enabled": True, "style": style, "color": color, "h24": h24,
+                     "last_push": 0, "last_key": "", "last_attempt": 0})
+        _save_panel_state({"kind": "clock", "style": style, "color": color, "h24": h24})
+        await _push_clock(force=True)
+    elif typ == "weather":
+        st = weather.load_state()
+        st["active"] = True
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        weather.save_state(st)
+        _save_panel_state({"kind": "weather"})
+        await _push_weather(force=True)
+    elif typ == "astro":
+        st = astro.load_state()
+        st["active"] = True
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        astro.save_state(st)
+        _save_panel_state({"kind": "astro"})
+        await _push_astro(force=True)
+    elif typ == "eco":
+        st = eco.load_state()
+        st["active"] = True
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        eco.save_state(st)
+        _save_panel_state({"kind": "eco"})
+        await _push_eco(force=True)
+    elif typ == "sensors":
+        st = ha_mqtt.load_sensors()
+        st["active"] = True
+        st["started_at"] = now
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        ha_mqtt.save_sensors(st)
+        _save_panel_state({"kind": "sensors"})
+        await _push_sensors(force=True)
+    elif typ == "events":
+        st = extras.load_events()
+        st["active"] = True
+        st["started_at"] = now
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        extras.save_events(st)
+        _save_panel_state({"kind": "events"})
+        await _push_events(force=True)
+    elif typ == "finance":
+        st = extras.load_finance()
+        st["active"] = True
+        st["started_at"] = now
+        st["last_key"] = ""
+        st["last_attempt"] = 0
+        extras.save_finance(st)
+        _save_panel_state({"kind": "finance"})
+        await _push_finance(force=True)
+    elif typ == "scene":
+        sid = str(step.get("id") or "storm")
+        if sid not in presets.PRESET_IDS:
+            sid = "storm"
+        spd = int(_load_settings().get("speed", 25))
+        if sid in presets.DYNAMIC:
+            seed = random.randrange(1, 1 << 30)
+            try:
+                info = await _send_scene(sid, spd, seed)
+                _save_scene({"active": True, "id": sid, "speed": spd, "seed": seed, "dynamic": True,
+                             "next_at": time.time() + max(1.0, float(info["cycle_s"])) - 0.15, "last_attempt": 0})
+            except HTTPException:
+                pass
+        else:
+            try:
+                await _send_scene(sid, spd, 1)
+            except HTTPException:
+                pass
+        _save_panel_state({"kind": "scene", "id": sid, "speed": spd})
+    elif typ == "preset":
+        pid = step.get("id") if step.get("id") in ("busy", "call", "free") else "busy"
+        cfg = _load_preset_config()[pid]
+        cfg["speed"] = int(_load_settings().get("speed", 25))
+        await _preset_apply_persistent(pid, cfg, None)
+    elif typ == "pixels":
+        gal = extras.load_pixel_gallery().get("items") or []
+        art = next((a for a in gal if a.get("id") == step.get("id")), gal[0] if gal else None)
+        if art:
+            w, h = await bridge.panel_size()
+            png = imaging.pixels_to_png(art.get("pixels") or {}, w, h)
+            try:
+                await bfile("/image", png, "pixels.png", {"fit": "stretch"})
+            except HTTPException:
+                pass
+            _save_panel_state({"kind": "pixels", "pixels": art.get("pixels") or {}, "name": art.get("name")})
+
+
+async def _playlist_tick() -> None:
+    if _splash_active() or _alarm_holding:
+        return
+    async with _playlist_lock:
+        st = extras.load_playlist()
+        if not st.get("active"):
+            return
+        steps = st.get("steps") or []
+        if not steps:
+            st["active"] = False
+            extras.save_playlist(st)
+            return
+        now = time.time()
+        cur = int(st.get("current", 0)) % len(steps)
+        if st.get("current") != cur:
+            st["current"] = cur
+        started = float(st.get("step_started_at") or 0)
+        if started <= 0:
+            st["step_started_at"] = now
+            extras.save_playlist(st)
+            await _playlist_activate(steps[cur], force=True)
+            return
+        dur = int(steps[cur].get("duration") or 0)
+        if dur > 0 and now - started >= dur:
+            nxt = (cur + 1) % len(steps)
+            st["current"] = nxt
+            st["step_started_at"] = now
+            extras.save_playlist(st)
+            await _playlist_activate(steps[nxt], force=True)
+
+
+# ---- alarms / sunrise
+
+_last_gw_alarm_sig = ""
+_last_gw_alarm_sync_at = 0.0
+
+
+def _build_gateway_alarms_payload(ast: Optional[dict] = None) -> dict:
+    ast = ast if isinstance(ast, dict) else extras.load_alarms()
+    sst = _load_settings()
+    clk = _load_clock()
+    try:
+        tz_off = int(datetime.now(ZoneInfo(sst.get("tz", "Europe/Moscow"))).utcoffset().total_seconds())
+    except Exception:  # noqa: BLE001
+        tz_off = 10800
+    items = []
+    for a in ast.get("alarms") or []:
+        if not isinstance(a, dict):
+            continue
+        items.append({
+            "time": str(a.get("time") or "07:00")[:5],
+            "days": [int(d) for d in (a.get("days") or []) if isinstance(d, (int, str)) and str(d).isdigit()],
+            "enabled": bool(a.get("enabled", True)),
+            "sunrise_min": max(1, min(90, int(a.get("sunrise_min", 20) or 20))),
+            "animation": str(a.get("animation") or "sun_digits"),
+            "brightness": max(1, min(100, int(a.get("brightness", 70) or 70))),
+        })
+    return {
+        "enabled": bool(ast.get("enabled", True)),
+        "night_off": bool(ast.get("night_off", True)),
+        "night_start": str(ast.get("night_start") or "00:30")[:5],
+        "night_end": str(ast.get("night_end") or "07:00")[:5],
+        "tz_offset_s": tz_off,
+        "restore_brightness": max(1, min(100, int(sst.get("brightness", 35) or 35))),
+        "flip": bool(sst.get("flip", False)),
+        "clock_color": str(clk.get("color") or "00ff88").lstrip("#")[:6],
+        "alarms": items,
+    }
+
+
+async def _sync_alarms_to_gateway(force: bool = False, ast: Optional[dict] = None) -> None:
+    global _last_gw_alarm_sig, _last_gw_alarm_sync_at
+    payload = _build_gateway_alarms_payload(ast)
+    sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    now = time.time()
+    if not force and sig == _last_gw_alarm_sig and (now - _last_gw_alarm_sync_at) < 120.0:
+        return
+    _last_gw_alarm_sync_at = now
+    try:
+        res = await bridge.post_json("/gateway/alarms", payload)
+        if isinstance(res, dict) and res.get("synced"):
+            _last_gw_alarm_sig = sig
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _alarm_next_sunrise(alarm: dict, now: datetime) -> datetime:
+    h, m = extras._hm(alarm.get("time", "07:00"), (7, 0))
+    adt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    sm = max(1, min(90, int(alarm.get("sunrise_min", 20) or 20)))
+    return adt - timedelta(seconds=sm * 60)
+
+
+async def _alarm_end_active(restore: bool = True) -> None:
+    global _alarm_holding
+    st = extras.load_alarms()
+    rt = st.get("runtime") or {}
+    rt.update({"active_id": None, "phase": None, "started_at": 0.0, "last_step": -1,
+               "last_key": "", "ring_until": 0.0, "night_applied": False})
+    st["runtime"] = rt
+    extras.save_alarms(st)
+    _alarm_holding = False
+    if restore:
+        try:
+            await _apply_saved_hardware()
+            await _restore_last_content(immediate=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _alarm_tick() -> None:
+    global _alarm_holding
+    st = extras.load_alarms()
+    await _sync_alarms_to_gateway(force=False, ast=st)
+    rt = st.get("runtime") or {}
+    alarms = [a for a in st.get("alarms") or [] if a.get("enabled", True)]
+    if not st.get("enabled"):
+        if _alarm_holding or rt.get("active_id") or rt.get("night_applied"):
+            await _alarm_end_active()
+        return
+    now = _now_local()
+    now_ts = time.time()
+    live_hhmm = now.strftime("%H:%M")
+    if rt.get("active_id"):
+        alarm = next((a for a in alarms if str(a.get("id")) == str(rt.get("active_id"))), None)
+        if not alarm:
+            await _alarm_end_active()
+            return
+        phase = rt.get("phase")
+        sunrise_min = max(1, min(90, int(alarm.get("sunrise_min", 20) or 20)))
+        total_s = sunrise_min * 60
+        target_b = max(1, min(100, int(alarm.get("brightness", 70) or 70)))
+        variant = alarm.get("animation") if alarm.get("animation") in extras.ALARM_ANIM_IDS else "sun_digits"
+        started_at = float(rt.get("started_at") or now_ts)
+        # Auto-heal stale future started_at caused by naive datetime.timestamp() in older containers
+        if started_at > now_ts + 30.0:
+            wdt_fix = _alarm_next_sunrise(alarm, now)
+            already_fix = max(0.0, (now - wdt_fix).total_seconds())
+            started_at = now_ts - already_fix
+            rt["started_at"] = started_at
+            rt["last_step"] = -1
+            rt["last_key"] = ""
+            st["runtime"] = rt
+            extras.save_alarms(st)
+        if phase == "sunrise":
+            elapsed = max(0.0, now_ts - started_at)
+            progress = max(0.0, min(1.0, elapsed / total_s))
+            _alarm_holding = True
+            if elapsed >= total_s:
+                rt["phase"] = "ring"
+                rt["ring_until"] = now_ts + 180.0
+                ring_key = f"ring:{alarm.get('id')}:{variant}:{live_hhmm}"
+                rt["last_key"] = ring_key
+                st["runtime"] = rt
+                extras.save_alarms(st)
+                try:
+                    media = await asyncio.to_thread(extras.build_alarm_loop_media, variant, 1.0, live_hhmm, True)
+                    bst = await bridge.status()
+                    if bst.get("connected"):
+                        await bridge.call("POST", "/power", json={"on": True})
+                        await bridge.call("POST", "/brightness", json={"level": target_b})
+                        await bridge.call("POST", "/gif",
+                                          files={"file": ("alarm_ring.gif", media["gif"], "image/gif")},
+                                          data={"speed": "600", "raw": "true"})
+                except Exception:  # noqa: BLE001
+                    rt["last_key"] = ""
+                    extras.save_alarms(st)
+                return
+            step = int(progress * 20)
+            push_key = f"sunrise:{alarm.get('id')}:{variant}:{step}:{live_hhmm}"
+            if push_key != str(rt.get("last_key") or ""):
+                rt["last_step"] = step
+                rt["last_key"] = push_key
+                st["runtime"] = rt
+                extras.save_alarms(st)
+                try:
+                    media = await asyncio.to_thread(extras.build_alarm_loop_media, variant, progress, live_hhmm, False)
+                    bst = await bridge.status()
+                    if bst.get("connected"):
+                        level = max(1, min(100, int(round(1 + (target_b - 1) * progress))))
+                        await bridge.call("POST", "/power", json={"on": True})
+                        await bridge.call("POST", "/brightness", json={"level": level})
+                        await bridge.call("POST", "/gif",
+                                          files={"file": ("alarm.gif", media["gif"], "image/gif")},
+                                          data={"speed": "600", "raw": "true"})
+                except Exception:  # noqa: BLE001
+                    rt["last_key"] = ""
+                    extras.save_alarms(st)
+            return
+        if phase == "ring":
+            if now_ts >= float(rt.get("ring_until") or 0):
+                await _alarm_end_active()
+            else:
+                _alarm_holding = True
+                ring_key = f"ring:{alarm.get('id')}:{variant}:{live_hhmm}"
+                if ring_key != str(rt.get("last_key") or ""):
+                    rt["last_key"] = ring_key
+                    st["runtime"] = rt
+                    extras.save_alarms(st)
+                    try:
+                        media = await asyncio.to_thread(extras.build_alarm_loop_media, variant, 1.0, live_hhmm, True)
+                        bst = await bridge.status()
+                        if bst.get("connected"):
+                            await bridge.call("POST", "/power", json={"on": True})
+                            await bridge.call("POST", "/brightness", json={"level": target_b})
+                            await bridge.call("POST", "/gif",
+                                              files={"file": ("alarm_ring.gif", media["gif"], "image/gif")},
+                                              data={"speed": "600", "raw": "true"})
+                    except Exception:  # noqa: BLE001
+                        rt["last_key"] = ""
+                        extras.save_alarms(st)
+            return
+        await _alarm_end_active()
+        return
+    # night off and wake-up window
+    today_candidates = []
+    for a in alarms:
+        days = a.get("days")
+        try:
+            day_ids = [int(d) for d in (days if isinstance(days, list) else [])]
+        except Exception:  # noqa: BLE001
+            day_ids = []
+        if day_ids and now.weekday() not in day_ids:
+            continue
+        wdt = _alarm_next_sunrise(a, now)
+        if wdt.date() == now.date():
+            today_candidates.append((wdt, a))
+    wake_dt = min([w[0] for w in today_candidates], default=None)
+    if wake_dt is None:
+        eh, em = extras._hm(st.get("night_end", "07:00"), (7, 0))
+        wake_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+    sh, sm = extras._hm(st.get("night_start", "00:30"), (0, 30))
+    now_min = now.hour * 60 + now.minute
+    start_min = sh * 60 + sm
+    wake_min = wake_dt.hour * 60 + wake_dt.minute
+    in_night = bool(st.get("night_off", True)) and (start_min <= now_min < wake_min)
+    if in_night:
+        if not rt.get("night_applied"):
+            rt["night_applied"] = True
+            st["runtime"] = rt
+            extras.save_alarms(st)
+            _alarm_holding = True
+            try:
+                bst = await bridge.status()
+                if bst.get("connected"):
+                    await bridge.call("POST", "/power", json={"on": False})
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            _alarm_holding = True
+        return
+    if rt.get("night_applied"):
+        rt["night_applied"] = False
+        st["runtime"] = rt
+        extras.save_alarms(st)
+        _alarm_holding = False
+        try:
+            await _apply_saved_hardware()
+            await _restore_last_content(immediate=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    for wdt, a in sorted(today_candidates, key=lambda x: x[0]):
+        h, m = extras._hm(a.get("time", "07:00"), (7, 0))
+        adt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        fired_key = f"{now.strftime('%Y-%m-%d')}|{a.get('id')}|{a.get('time')}"
+        if wdt <= now < adt + timedelta(minutes=5) and rt.get("fired_key") != fired_key:
+            # Never call naive wdt.timestamp() (Docker OS timezone is UTC while `now`/`wdt` are local!).
+            already_s = max(0.0, (now - wdt).total_seconds())
+            rt.update({"active_id": str(a.get("id")), "phase": "sunrise", "started_at": now_ts - already_s,
+                       "last_step": -1, "last_key": "", "ring_until": 0.0, "night_applied": False, "fired_key": fired_key})
+            st["runtime"] = rt
+            extras.save_alarms(st)
+            _alarm_holding = True
+            try:
+                bst = await bridge.status()
+                if bst.get("connected"):
+                    await bridge.call("POST", "/power", json={"on": True})
+                    await bridge.call("POST", "/brightness", json={"level": 1})
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+
+# ---- extra API endpoints
+
+def _events_public_state(st: dict) -> dict:
+    now = _now_local()
+    extras.sync_yearly_event_dates(st, now)
+    items = []
+    for ev in extras.sorted_events(st.get("items") or [], now):
+        try:
+            phase, val = extras.event_phase(ev, now)
+            sec_left = round(extras.event_seconds_left(ev, now), 3)
+            days = val if phase in ("days", "past") else 0
+        except Exception:  # noqa: BLE001
+            phase, val, sec_left, days = "days", 0, 0, 0
+        items.append({
+            **ev,
+            "days": days,
+            "today": phase == "celebrate",
+            "phase": phase,
+            "seconds_left": sec_left,
+        })
+    return {**st, "items": items}
+
+
+@app.get("/api/events")
+async def events_get():
+    st = extras.load_events()
+    return {"state": _events_public_state(st), "fonts": extras.FONT_OPTIONS, "icons": extras.EVENT_ICONS,
+            "active": bool(st.get("active"))}
+
+
+@app.put("/api/events")
+async def events_put(payload: dict):
+    # Accepts {font,color,duration,items} and saves; keeps rotation state
+    st = extras.load_events()
+    if "font" in payload and payload["font"] in kfonts.FONT_IDS:
+        st["font"] = payload["font"]
+    if "color" in payload:
+        st["color"] = str(payload["color"] or "ffb020").lstrip("#")[:6]
+    if "duration" in payload:
+        try:
+            st["duration"] = max(3, min(30, int(payload["duration"])))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(payload.get("items"), list):
+        st["items"] = payload["items"]
+    extras.save_events(extras.load_events() | st) if False else None
+    # normalize/save through load after writing raw items
+    extras._state_save(extras.EVENTS_FILE, st)
+    st = extras.load_events()
+    st["font"] = kfonts.normalize_font(st.get("font"))
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    st["idx"] = 0
+    st["shown_at"] = 0.0
+    extras.save_events(st)
+    # Do not block the UI on GIF rendering/BLE upload: the 0.2 s ticker pushes the update.
+    return {"ok": True, "state": _events_public_state(st), "pushed": False}
+
+
+@app.post("/api/events/show")
+async def events_show():
+    _modes_off()
+    st = extras.load_events()
+    if not st.get("items"):
+        raise HTTPException(400, "нет событий — добавьте хотя бы одно")
+    st["active"] = True
+    st["started_at"] = time.time()
+    st["idx"] = 0
+    st["shown_at"] = 0.0
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    st["was_connected"] = False
+    extras.save_events(st)
+    _save_panel_state({"kind": "events"})
+    pushed = await _push_events(force=True)
+    return {"ok": True, "pushed": bool(pushed)}
+
+
+@app.post("/api/events/stop")
+async def events_stop():
+    _events_off()
+    return {"ok": True}
+
+
+@app.get("/api/events/preview")
+async def events_preview(index: int = 0):
+    st = extras.load_events()
+    items = st.get("items") or []
+    if not items:
+        raise HTTPException(404, "no events")
+    items = extras.sorted_events(items, _now_local())
+    ev = items[index % len(items)]
+    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local())
+    return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/reminders")
+async def reminders_get():
+    return {"state": extras.load_reminders(), "fonts": kfonts.FONT_OPTIONS, "active": _reminder_active}
+
+
+@app.put("/api/reminders")
+async def reminders_put(payload: dict):
+    st = extras.load_reminders()
+    new_font = payload["font"] if ("font" in payload and payload["font"] in kfonts.FONT_IDS) else None
+    if new_font is not None:
+        st["font"] = new_font
+    if isinstance(payload.get("items"), list):
+        st["items"] = payload["items"]
+    if new_font is not None:
+        for it in st.get("items") or []:
+            if isinstance(it, dict):
+                it["font"] = new_font
+    extras._state_save(extras.REMINDERS_FILE, st)
+    st = extras.load_reminders()
+    extras.save_reminders(st)
+    return {"ok": True, "state": st, "fonts": kfonts.FONT_OPTIONS}
+
+
+@app.post("/api/reminders/dismiss")
+async def reminders_dismiss():
+    global _reminder_task, _reminder_active
+    _cancel_connect_splash()
+    t = _reminder_task
+    if t is not None and not t.done():
+        t.cancel()
+        try:
+            await t
+        except BaseException:  # noqa: BLE001
+            pass
+    _reminder_task = None
+    _reminder_active = None
+    try:
+        await _restore_last_content(immediate=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True}
+
+
+@app.get("/api/reminders/preview")
+async def reminders_preview(index: int = 0, font: Optional[str] = None):
+    st = extras.load_reminders()
+    items = st.get("items") or []
+    if not items:
+        raise HTTPException(404, "no reminders")
+    item = dict(items[index % len(items)])
+    eff_font = kfonts.normalize_font(font or st.get("font") or item.get("font"))
+    item["font"] = eff_font
+    media = await asyncio.to_thread(extras.build_reminder_media, item, eff_font)
+    return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/finance")
+async def finance_get():
+    st = extras.load_finance()
+    try:
+        rates, stale = await extras.finance_rates(st)
+    except Exception:  # noqa: BLE001
+        rates, stale = (st.get("cache") or {}).get("rates") or {}, True
+    items = []
+    for it in st.get("items") or []:
+        r = rates.get(it["code"]) or {}
+        items.append({**it, "price": r.get("price"), "change": r.get("change")})
+    return {"state": st, "items": items, "stale": bool(stale), "updated_at": (st.get("cache") or {}).get("fetched_at") or 0}
+
+
+@app.put("/api/finance")
+async def finance_put(payload: dict):
+    st = extras.load_finance()
+    raw = {str(it.get("id")): it for it in (payload.get("items") or []) if isinstance(it, dict)}
+    for it in st["items"]:
+        if it["id"] in raw:
+            it["enabled"] = bool(raw[it["id"]].get("enabled", it["enabled"]))
+    if "rotate_s" in payload:
+        try:
+            st["rotate_s"] = max(2, min(60, int(payload["rotate_s"])))
+        except (TypeError, ValueError):
+            pass
+    if "refresh_min" in payload:
+        try:
+            st["refresh_min"] = max(1, min(240, int(payload["refresh_min"])))
+        except (TypeError, ValueError):
+            pass
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    extras.save_finance(st)
+    pushed = await _push_finance(force=True) if st.get("active") else False
+    return {"ok": True, "state": st, "pushed": bool(pushed)}
+
+
+@app.post("/api/finance/show")
+async def finance_show():
+    _modes_off()
+    st = extras.load_finance()
+    if not any(it.get("enabled") for it in st.get("items") or []):
+        raise HTTPException(400, "выберите хотя бы один инструмент")
+    st["active"] = True
+    st["started_at"] = time.time()
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    st["was_connected"] = False
+    extras.save_finance(st)
+    _save_panel_state({"kind": "finance"})
+    pushed = await _push_finance(force=True)
+    return {"ok": True, "pushed": bool(pushed)}
+
+
+@app.post("/api/finance/stop")
+async def finance_stop():
+    _finance_off()
+    return {"ok": True}
+
+
+@app.get("/api/finance/preview")
+async def finance_preview(index: int = 0):
+    st = extras.load_finance()
+    items = [it for it in st.get("items") or [] if it.get("enabled")]
+    if not items:
+        raise HTTPException(404, "no instruments")
+    try:
+        rates, stale = await extras.finance_rates(st)
+    except Exception:  # noqa: BLE001
+        rates, stale = (st.get("cache") or {}).get("rates") or {}, True
+    item = items[index % len(items)]
+    r = rates.get(item["code"]) or {}
+    img = await asyncio.to_thread(extras.render_finance_frame, item, r.get("price"), r.get("change"), stale)
+    png = await asyncio.to_thread(extras._encode_png, img)
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/alarms")
+async def alarms_get():
+    st = extras.load_alarms()
+    return {"state": st, "animations": extras.ALARM_ANIMATIONS, "active": st.get("runtime") or {}}
+
+
+@app.put("/api/alarms")
+async def alarms_put(payload: dict):
+    st = extras.load_alarms()
+    for key in ("enabled", "night_off"):
+        if key in payload:
+            st[key] = bool(payload[key])
+    for key in ("night_start", "night_end"):
+        if key in payload and isinstance(payload[key], str):
+            st[key] = payload[key][:5]
+    if isinstance(payload.get("alarms"), list):
+        st["alarms"] = payload["alarms"]
+    extras._state_save(extras.ALARMS_FILE, st)
+    st = extras.load_alarms()
+    # normalize saved alarms minimally
+    clean = []
+    for i, a in enumerate(st.get("alarms") or []):
+        if not isinstance(a, dict):
+            continue
+        try:
+            hh, mm = extras._hm(str(a.get("time") or "07:00"))
+        except Exception:  # noqa: BLE001
+            hh, mm = 7, 0
+        days = []
+        for d in (a.get("days") if isinstance(a.get("days"), list) else []):
+            try:
+                di = int(d)
+                if 0 <= di <= 6:
+                    days.append(di)
+            except (TypeError, ValueError):
+                pass
+        clean.append({
+            "id": str(a.get("id") or f"a{i+1}"),
+            "time": f"{hh:02d}:{mm:02d}",
+            "days": sorted(set(days)),
+            "enabled": bool(a.get("enabled", True)),
+            "sunrise_min": max(1, min(90, int(a.get("sunrise_min", 20) or 20))),
+            "animation": a.get("animation") if a.get("animation") in extras.ALARM_ANIM_IDS else "sun_digits",
+            "brightness": max(1, min(100, int(a.get("brightness", 70) or 70))),
+        })
+    st["alarms"] = clean
+    extras.save_alarms(st)
+    asyncio.create_task(_sync_alarms_to_gateway(force=True, ast=st))
+    return {"ok": True, "state": st, "animations": extras.ALARM_ANIMATIONS}
+
+
+@app.post("/api/alarms/dismiss")
+async def alarms_dismiss():
+    st = extras.load_alarms()
+    rt = st.get("runtime") or {}
+    if rt.get("active_id"):
+        await _alarm_end_active()
+    return {"ok": True}
+
+
+@app.get("/api/alarms/preview")
+async def alarms_preview(animation: str = "sun_digits", p: float = 0.5, time: str = "07:00"):
+    if animation not in extras.ALARM_ANIM_IDS:
+        raise HTTPException(400, "unknown animation")
+    pval = max(0.0, min(1.0, float(p)))
+    media = await asyncio.to_thread(extras.build_alarm_loop_media, animation, pval, str(time)[:5], pval >= 0.99)
+    return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/playlist")
+async def playlist_get():
+    st = extras.load_playlist()
+    gal = extras.load_pixel_gallery().get("items") or []
+    return {
+        "state": st,
+        "types": extras.PLAYLIST_STEP_TYPES,
+        "scenes": presets.SCENES,
+        "presets": [{"id": "busy", "name": "ЗАНЯТ"}, {"id": "call", "name": "ЗВОНОК"}, {"id": "free", "name": "СВОБОДЕН"}],
+        "pixels": [{"id": it["id"], "name": it["name"], "count": it.get("count", 0)} for it in gal],
+    }
+
+
+@app.put("/api/playlist")
+async def playlist_put(payload: dict):
+    st = extras.load_playlist()
+    if isinstance(payload.get("steps"), list):
+        raw = []
+        for s in payload["steps"]:
+            if isinstance(s, dict) and s.get("type") in [t["id"] for t in extras.PLAYLIST_STEP_TYPES]:
+                raw.append(s)
+        st["steps"] = raw
+        if st.get("active"):
+            st["current"] = min(int(st.get("current", 0)), max(0, len(raw) - 1))
+            st["step_started_at"] = time.time()
+    extras._state_save(extras.PLAYLIST_FILE, st)
+    st = extras.load_playlist()
+    extras.save_playlist(st)
+    return {"ok": True, "state": st}
+
+
+@app.post("/api/playlist/start")
+async def playlist_start():
+    st = extras.load_playlist()
+    if not st.get("steps"):
+        raise HTTPException(400, "плейлист пуст — добавьте шаги")
+    old = extras.load_playlist()
+    resume = old.get("resume") if old.get("active") else _panel_resume_snapshot()
+    _modes_off()
+    st = extras.load_playlist()
+    st["active"] = True
+    st["current"] = 0
+    st["step_started_at"] = time.time()
+    st["resume"] = resume
+    extras.save_playlist(st)
+    await _playlist_activate(st["steps"][0], force=True)
+    return {"ok": True, "state": st}
+
+
+@app.post("/api/playlist/stop")
+async def playlist_stop():
+    st = extras.load_playlist()
+    resume = st.get("resume")
+    was = bool(st.get("active"))
+    _playlist_off()
+    _clock_off()
+    _weather_off()
+    _astro_off()
+    _eco_off()
+    _sensors_off()
+    _events_off()
+    _finance_off()
+    _scene_off()
+    _preset_off()
+    _timer_off()
+    _stop_stream()
+    _stop_text_loop()
+    restored = False
+    if was:
+        restored = await _restore_previous_mode(resume)
+    return {"ok": True, "restored": bool(restored)}
+
+
+# --------------------------------------------------------------------------- live panel preview
+
+def _decode_gif_frames(data: bytes) -> tuple[list[Image.Image], int]:
+    im = Image.open(io.BytesIO(data))
+    n = getattr(im, "n_frames", 1)
+    frames: list[Image.Image] = []
+    interval = 50
+    for i in range(n):
+        im.seek(i)
+        if i == 0:
+            try:
+                interval = int(im.info.get("duration") or interval)
+            except (TypeError, ValueError):
+                pass
+        frames.append(im.convert("RGB").copy())
+    return frames, max(15, int(interval))
+
+
+def _split_sprite(img: Image.Image, n: int, interval_ms: int) -> list[Image.Image]:
+    w, h = img.size
+    n = max(1, min(n, w // 64)) if w >= 64 else 1
+    return [img.crop((i * 64, 0, (i + 1) * 64, h)).convert("RGB").copy() for i in range(n)]
+
+
+async def _text_live_frames(payload: dict) -> tuple[list[Image.Image], int, str] | None:
+    effect = str(payload.get("effect") or "auto")
+    color = str(payload.get("color") or "00ff88").lstrip("#")[:6]
+    text = str(payload.get("text") or "")
+    speed = int(payload.get("speed", 25) or 0)
+    font_path = payload.get("font_path")
+    font_size = int(payload.get("font_size", 16) or 16)
+    rainbow = bool(payload.get("rainbow"))
+    once = bool(payload.get("once"))
+
+    async def fx(eff: str):
+        r = await bridge.call_raw("POST", "/text/fx/preview", json={
+            "text": text, "color": color, "effect": eff, "speed": speed,
+            "rainbow": rainbow, "font_path": font_path, "font_size": font_size, "once": once,
+        })
+        try:
+            n = int(r.headers.get("x-frames") or 0)
+            iv = int(float(r.headers.get("x-interval") or 50))
+        except Exception:  # noqa: BLE001
+            n, iv = 0, 50
+        img = Image.open(io.BytesIO(r.content)).convert("RGB")
+        if n <= 0:
+            n = max(1, img.width // 64)
+        frames = _split_sprite(img, n, iv)
+        return frames, max(15, iv), f"текст · {text[:20]}"
+
+    try:
+        if effect in FX_IDS:
+            return await fx(effect)
+        r = await bridge.call_raw("POST", "/text/preview", json={
+            "text": text, "color": color, "rainbow": rainbow,
+            "font_path": font_path, "font_size": font_size,
+        })
+        width = int(r.headers.get("x-text-width") or 0)
+        if effect == "scroll_left" or (effect == "auto" and width > 64):
+            return await fx("scroll_left")
+        if effect == "scroll_right":
+            return await fx("scroll_right")
+        strip = Image.open(io.BytesIO(r.content)).convert("RGB")
+        img = Image.new("RGB", (64, 16), (0, 0, 0))
+        img.paste(strip, ((64 - strip.width) // 2, 0))
+        return [img], 0, f"текст · {text[:20]}"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _live_panel_meta_raw() -> dict:
+    """Return key/label/kind for whatever is currently on the panel (cheap, no sprite build)."""
+    now = time.time()
+    if _notify_active:
+        return {
+            "key": f"notify:{int(float(_notify_active.get('until') or 0))}:{_notify_active.get('text')}",
+            "label": "уведомление · " + str(_notify_active.get("text") or "")[:24],
+            "kind": "notify",
+        }
+    if _reminder_active:
+        rid = _reminder_active.get("id")
+        return {"key": f"reminder:{rid}:{int(float(_reminder_active.get('until') or 0))}",
+                "label": "напоминание · " + str(_reminder_active.get("text") or "")[:24], "kind": "reminder"}
+    ast = extras.load_alarms()
+    art = ast.get("runtime") or {}
+    if _alarm_holding and art.get("active_id"):
+        alarm = next((a for a in ast.get("alarms") or [] if str(a.get("id")) == str(art.get("active_id"))), None)
+        if alarm:
+            variant = alarm.get("animation") if alarm.get("animation") in extras.ALARM_ANIM_IDS else "sun_digits"
+            live_t = _now_local().strftime("%H:%M")
+            phase = art.get("phase") or "sunrise"
+            if phase == "ring":
+                return {"key": f"alarm:{art.get('active_id')}:ring:{live_t}:{variant}", "label": f"будильник · {live_t} · звонок", "kind": "alarm"}
+            total = max(1, int(alarm.get("sunrise_min", 20) or 20) * 60)
+            prog = max(0.0, min(1.0, (now - float(art.get("started_at") or now)) / total))
+            return {"key": f"alarm:{art.get('active_id')}:sunrise:{int(prog * 20)}:{live_t}:{variant}",
+                    "label": f"будильник · рассвет {live_t}", "kind": "alarm"}
+    t = _load_timer()
+    if t.get("running") or t.get("paused") or t.get("fired"):
+        st = _timer_status()
+        key = f"timer:{int(st.get('fired') or 0)}:{int(st.get('running') or 0)}:{int(st.get('paused') or 0)}:{st.get('remaining')}:{st.get('duration')}:{st.get('color')}"
+        label = "таймер · 00:00" if st.get("fired") else ("таймер · пауза " if st.get("paused") else "таймер · ") + timers.format_remaining(int(st.get("remaining") or 0))
+        return {"key": key, "label": label, "kind": "timer"}
+    pst = _pstate()
+    if pst.get("active"):
+        pid = pst.get("id") or "busy"
+        cfg = _load_preset_config()
+        d = spresets.DEF_BY_ID.get(pid) or {}
+        label = "пресет · ПОМОДОРО" if pid == "busy_timer" else "пресет · " + str(d.get("name") or pid)
+        if pid == "busy_timer":
+            extra = f"{pst.get('remaining') if pst.get('remaining') is not None else ''}:{int(bool(pst.get('fired')))}:{int(time.time())}"
+            if pst.get("fired"):
+                extra = f"fired:{int(now // 0.25)}"
+            key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{pst.get('ends_at')}:{pst.get('next_block_start')}:{pst.get('text')}:{extra}"
+            return {"key": key, "label": label, "kind": "preset"}
+        key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{cfg.get(pid, {}).get('speed')}"
+        return {"key": key, "label": label, "kind": "preset"}
+    clk = _load_clock()
+    if clk.get("enabled"):
+        style = clk.get("style", "minimal")
+        try:
+            nm = next((c["name"] for c in clocks.CLOCKS if c["id"] == style), style)
+        except Exception:  # noqa: BLE001
+            nm = style
+        key = f"clock:{style}:{clk.get('color')}:{int(bool(clk.get('h24', True)))}:{_clock_key(style, _now_local())}"
+        return {"key": key, "label": f"часы · {nm}", "kind": "clock"}
+    wst = weather.load_state()
+    if wst.get("active"):
+        try:
+            fc = await weather.get_forecast(wst["city"])
+            cur = fc.get("current") or {}
+            label = f"погода · {wst['city'].get('name', '')} · {cur.get('condition', '')} {weather.fmt_temp(cur.get('temp'))}"
+            key = "weather:" + weather.forecast_key(fc) + ":" + wst["city"].get("id", "")
+        except Exception as e:  # noqa: BLE001
+            label = "погода · нет данных"
+            key = "weather:error:" + str(e)[:40]
+        return {"key": key, "label": label, "kind": "weather"}
+    ast_mode = astro.load_state()
+    if ast_mode.get("active"):
+        city, tz_name = _astro_city_and_tz()
+        now_dt = _now_local()
+        summary = await asyncio.to_thread(astro.get_summary, city, tz_name, now_dt)
+        slot = int(now // 1800)
+        moon = summary["moon"]
+        label = f"астрономия · {summary['city']['name']} · {moon['name']} ({moon['illum']}%) · день {summary['panel_day']} ({summary['delta']})"
+        key = f"astro:{city.get('lat')},{city.get('lon')}:{tz_name}:{summary['date']}:{slot}"
+        return {"key": key, "label": label, "kind": "astro"}
+    eco_mode = eco.load_state()
+    if eco_mode.get("active"):
+        city, _ = _astro_city_and_tz()
+        summary = await eco.get_summary(city)
+        key = "eco:" + eco.summary_key(summary)
+        label = f"экология · {summary['city']['name']} · AQI {summary.get('eaqi') if summary.get('eaqi') is not None else '—'} · Kp {summary.get('kp') if summary.get('kp') is not None else '—'}"
+        return {"key": key, "label": label, "kind": "eco"}
+    sens_mode = ha_mqtt.load_sensors()
+    if sens_mode.get("active"):
+        cards = [c for c in (sens_mode.get("cards") or []) if c.get("enabled")]
+        if cards:
+            rotate = max(3, min(60, int(sens_mode.get("rotate_s") or 6)))
+            started = float(sens_mode.get("started_at") or 0.0)
+            idx = int(max(0.0, now - started) // rotate) % len(cards) if started else 0
+            c = cards[idx]
+            key = f"sensors:{idx}:{c.get('id')}:{c.get('icon')}:{c.get('line1_value')}:{c.get('line2_value')}:{c.get('line1_color')}:{c.get('line2_color')}"
+            return {"key": key, "label": f"датчики · {c.get('name')} · {c.get('line1_value')}", "kind": "sensors"}
+    est = extras.load_events()
+    if est.get("active") and est.get("items"):
+        items = extras.sorted_events(est.get("items") or [], _now_local())
+        idx = min(int(est.get("idx") or 0), len(items) - 1)
+        ev = items[idx]
+        now_dt = _now_local()
+        phase, val = extras.event_phase(ev, now_dt)
+        sub = est.get("sub_stage") or "count"
+        if phase == "countdown":
+            if sub == "title" and val > 60:
+                label = f"событие «{ev['name']}»"
+                key = "events:cdtitle:" + "|".join(str(x) for x in (idx, ev["id"], ev["name"], ev.get("color"), est.get("font"), est.get("color")))
+            else:
+                hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
+                label = f"событие «{ev['name']}» · {hh:02d}:{mm:02d}:{ss:02d}"
+                key = f"events:cd:{idx}:{ev['id']}:{val}:{ev.get('icon')}:{ev.get('color')}:{est.get('color')}"
+        elif phase == "celebrate":
+            label = f"событие «{ev['name']}» · салют!"
+            key = "events:cel:" + "|".join(str(x) for x in (idx, ev["id"], ev["name"], ev.get("color"), est.get("font"), est.get("color")))
+        else:
+            label = f"событие «{ev['name']}» · " + ("прошло" if val < 0 else f"{val} дн.")
+            key = "events:" + "|".join(str(x) for x in (idx, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"], ev.get("color"), est.get("font"), est.get("color"), est.get("duration"), val))
+        return {"key": key, "label": label, "kind": "events"}
+    fst = extras.load_finance()
+    if fst.get("active"):
+        items = [it for it in fst.get("items") or [] if it.get("enabled")]
+        if items:
+            try:
+                rates, stale = await extras.finance_rates(fst)
+            except Exception:  # noqa: BLE001
+                rates, stale = (fst.get("cache") or {}).get("rates") or {}, True
+            rotate = max(2, int(fst.get("rotate_s", 5)))
+            started = float(fst.get("started_at") or 0)
+            idx = int(max(0.0, now - started) // rotate) % len(items) if started else 0
+            it = items[idx]
+            r = rates.get(it["code"]) or {}
+            label = extras.finance_label(it, r.get("price"), r.get("change"))
+            key = f"finance:{idx}:{it['code']}:{r.get('price')}:{r.get('change')}:{bool(stale)}:{len(items)}:{started}"
+            return {"key": key, "label": label, "kind": "finance"}
+    ps = _load_panel_state()
+    if isinstance(ps, dict):
+        kind = ps.get("kind")
+        if kind == "scene":
+            sid = ps.get("id", "matrix")
+            sp = int(_load_settings().get("speed", 25))
+            if sid in presets.DYNAMIC and _load_scene().get("active") and _load_scene().get("id") == sid:
+                seed = int(_load_scene().get("seed") or 1)
+            else:
+                seed = 1
+            key = f"scene:{sid}:{sp}:{seed}"
+            nm = next((c["name"] for c in presets.SCENES if c["id"] == sid), sid)
+            return {"key": key, "label": f"сцена «{nm}»", "kind": "scene"}
+        if kind == "text":
+            payload = ps.get("payload") or {}
+            speed = int(_load_settings().get("speed", 25))
+            key = "text:" + json.dumps({**payload, "speed": speed}, ensure_ascii=False, sort_keys=True)
+            return {"key": key, "label": "текст · " + str(payload.get("text") or "")[:22], "kind": "text"}
+        if kind == "pixels":
+            key = "pixels:" + json.dumps(ps.get("pixels") or {}, sort_keys=True)
+            return {"key": key, "label": "рисунок", "kind": "pixels"}
+    if extras.load_playlist().get("active"):
+        st = extras.load_playlist()
+        idx = int(st.get("current", 0)) % max(1, len(st.get("steps") or [1]))
+        step = (st.get("steps") or [{}])[idx]
+        return {"key": f"playlist:{idx}:{step.get('type')}:{step.get('id')}", "label": f"плейлист · шаг {idx + 1}", "kind": "playlist"}
+    return {"key": "idle:black", "label": "нет активного режима", "kind": "idle"}
+
+
+async def _live_panel_meta() -> dict:
+    """Short mode label for the preview badge + full key/kind for sprite refresh."""
+    meta = await _live_panel_meta_raw()
+    kind = meta.get("kind")
+    if _notify_active:
+        label = "Уведомление"
+    elif _reminder_active:
+        label = "Напоминание"
+    elif _alarm_holding:
+        label = "Будильник"
+    elif extras.load_playlist().get("active"):
+        label = "Плейлист"
+    else:
+        label = {
+            "timer": "Таймер",
+            "preset": "Пресет",
+            "clock": "Часы",
+            "weather": "Погода",
+            "astro": "Астрономия",
+            "eco": "Экология",
+            "sensors": "Датчики",
+            "notify": "Уведомление",
+            "events": "События",
+            "finance": "Финансы",
+            "scene": "Сцена",
+            "text": "Текст",
+            "pixels": "Пиксели",
+            "playlist": "Плейлист",
+            "idle": "Нет режима",
+        }.get(kind, "Превью")
+    meta["label"] = label
+    return meta
+
+
+async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
+    """Build the actual current panel content as a horizontal PNG sprite (frames, interval, label)."""
+    w, h = await bridge.panel_size()
+    w, h = int(w), int(h)
+    now = time.time()
+    if _notify_active and isinstance(_notify_active.get("media"), dict):
+        m = _notify_active["media"]
+        return m["sprite"], m["frames"], m["interval_ms"], m["label"]
+    if _reminder_active:
+        st = extras.load_reminders()
+        item = next((it for it in st.get("items") or [] if str(it.get("id")) == str(_reminder_active.get("id"))), None)
+        if item:
+            media = await asyncio.to_thread(extras.build_reminder_media, item, st.get("font", kfonts.DEFAULT_FONT))
+            return media["sprite"], media["frames"], media["interval_ms"], "напоминание · " + str(item.get("text") or "")[:24]
+    ast = extras.load_alarms()
+    art = ast.get("runtime") or {}
+    if _alarm_holding and art.get("active_id"):
+        alarm = next((a for a in ast.get("alarms") or [] if str(a.get("id")) == str(art.get("active_id"))), None)
+        if alarm:
+            variant = alarm.get("animation") if alarm.get("animation") in extras.ALARM_ANIM_IDS else "sun_digits"
+            live_t = _now_local().strftime("%H:%M")
+            phase = art.get("phase") or "sunrise"
+            is_ring = (phase == "ring")
+            if is_ring:
+                prog, label = 1.0, f"будильник · {live_t} · звонок"
+            else:
+                total = max(1, int(alarm.get("sunrise_min", 20) or 20) * 60)
+                prog = max(0.0, min(1.0, (now - float(art.get("started_at") or now)) / total))
+                label = f"будильник · рассвет {live_t}"
+            media = await asyncio.to_thread(extras.build_alarm_loop_media, variant, prog, live_t, is_ring)
+            return media["sprite"], media["frames"], media["interval_ms"], label
+    t = _load_timer()
+    if t.get("running") or t.get("paused") or t.get("fired"):
+        st = _timer_status()
+        color = str(st.get("color") or "ff453a").lstrip("#")[:6]
+        if st.get("fired"):
+            frames = []
+            for on in (True, False):
+                png = timers.frame_png("fired", color=color, w=w, h=h, blink_on=on)
+                frames.append(Image.open(io.BytesIO(png)).convert("RGB"))
+            return await asyncio.to_thread(extras._sprite_png, frames), len(frames), 250, "таймер · 00:00"
+        png = timers.frame_png("running", remaining=int(st.get("remaining") or 0), duration=max(1, int(st.get("duration") or 1)),
+                               color=color, w=w, h=h, blink_on=True)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, "таймер · " + timers.format_remaining(int(st.get("remaining") or 0))
+    pst = _pstate()
+    if pst.get("active"):
+        pid = pst.get("id") or "busy"
+        cfg = _load_preset_config()
+        pfont = kfonts.normalize_font(pst.get("font") or cfg.get(pid, {}).get("font"))
+        d = spresets.DEF_BY_ID.get(pid) or {}
+        if pid == "busy_timer":
+            color = d.get("color", "ff453a")
+            if pst.get("fired"):
+                frames = [Image.open(io.BytesIO(spresets.fired_png(color, bool(on), 64, 16))).convert("RGB") for on in (True, False)]
+                return await asyncio.to_thread(extras._sprite_png, frames), 2, 250, "пресет · ПОМОДОРО · 00:00"
+            total = max(1, int(pst.get("total") or 1))
+            remaining = max(0, int(math.ceil(float(pst.get("ends_at") or now) - now)))
+            elapsed = max(0.0, now - float(pst.get("started_at") or now))
+            text = pst.get("text") or spresets.POMODORO_TEXT_DEFAULT
+            data, _n, _iv = spresets.build_timed_block(remaining, total, color, pst.get("animation", "static"),
+                                                        int(pst.get("speed", 0) or 0), elapsed, seconds=1, text=text, font=pfont)
+            frames, iv = _decode_gif_frames(data)
+            return await asyncio.to_thread(extras._sprite_png, frames), len(frames), iv, "пресет · ПОМОДОРО · " + timers.format_remaining(remaining)
+        text = d.get("text") or "ЗАНЯТ"
+        data = spresets.build_status_gif(text, d.get("color", "ff453a"), pst.get("animation", "static"),
+                                         int(pst.get("speed", 0) or 0), font=pfont)
+        frames, iv = _decode_gif_frames(data)
+        return await asyncio.to_thread(extras._sprite_png, frames), len(frames), iv, "пресет · " + str(d.get("name") or pid)
+    clk = _load_clock()
+    if clk.get("enabled"):
+        style = clk.get("style", "minimal")
+        color = str(clk.get("color") or "00ff88").lstrip("#")[:6]
+        png = clocks.frame_png(style, _now_local(), w, h, color, bool(clk.get("h24", True)))
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        nm = next((c["name"] for c in clocks.CLOCKS if c["id"] == style), style)
+        return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"часы · {nm}"
+    wst = weather.load_state()
+    if wst.get("active"):
+        try:
+            fc = await weather.get_forecast(wst["city"])
+            media = await asyncio.to_thread(weather.build_media, fc)
+            cur = fc.get("current") or {}
+            label = f"погода · {wst['city'].get('name', '')} · {cur.get('condition', '')} {weather.fmt_temp(cur.get('temp'))}"
+            return media["sprite"], media["frames"], media["interval_ms"], label
+        except Exception:  # noqa: BLE001
+            pass
+    ast_mode = astro.load_state()
+    if ast_mode.get("active"):
+        city, tz_name = _astro_city_and_tz()
+        media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+        return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+    eco_mode = eco.load_state()
+    if eco_mode.get("active"):
+        city, _ = _astro_city_and_tz()
+        summary = await eco.get_summary(city)
+        media = await asyncio.to_thread(eco.build_media_from_summary, summary)
+        return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+    sens_mode = ha_mqtt.load_sensors()
+    if sens_mode.get("active"):
+        cards = [c for c in (sens_mode.get("cards") or []) if c.get("enabled")]
+        if cards:
+            rotate = max(3, min(60, int(sens_mode.get("rotate_s") or 6)))
+            started = float(sens_mode.get("started_at") or 0.0)
+            idx = int(max(0.0, now - started) // rotate) % len(cards) if started else 0
+            c = cards[idx]
+            img = ha_mqtt.render_sensor_card_frame(c)
+            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"датчики · {c.get('name')}"
+    est = extras.load_events()
+    if est.get("active") and est.get("items"):
+        now_dt = _now_local()
+        items = extras.sorted_events(est.get("items") or [], now_dt)
+        idx = min(int(est.get("idx") or 0), len(items) - 1)
+        ev = items[idx]
+        phase, val = extras.event_phase(ev, now_dt)
+        sub = est.get("sub_stage") or "count"
+        if phase == "countdown":
+            if sub == "title" and val > 60:
+                if extras.event_title_mask(est, ev.get("name") or "").width <= extras.W:
+                    img = await asyncio.to_thread(extras.render_event_title_frame, ev, est)
+                    return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev.get('name') or ''}»"
+                media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est)
+                return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+            img = await asyncio.to_thread(extras.render_event_countdown_frame, ev, est, val)
+            hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
+            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev['name']}» · {hh:02d}:{mm:02d}:{ss:02d}"
+        if phase == "celebrate":
+            media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, est)
+            return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+        media = await asyncio.to_thread(extras.build_event_media, ev, est, now_dt)
+        return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+    fst = extras.load_finance()
+    if fst.get("active"):
+        items = [it for it in fst.get("items") or [] if it.get("enabled")]
+        if items:
+            try:
+                rates, stale = await extras.finance_rates(fst)
+            except Exception:  # noqa: BLE001
+                rates, stale = (fst.get("cache") or {}).get("rates") or {}, True
+            rotate = max(2, int(fst.get("rotate_s", 5)))
+            started = float(fst.get("started_at") or 0)
+            idx = int(max(0.0, now - started) // rotate) % len(items) if started else 0
+            it = items[idx]
+            r = rates.get(it["code"]) or {}
+            img = await asyncio.to_thread(extras.render_finance_frame, it, r.get("price"), r.get("change"), stale)
+            label = extras.finance_label(it, r.get("price"), r.get("change"))
+            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, label
+    ps = _load_panel_state()
+    if isinstance(ps, dict):
+        kind = ps.get("kind")
+        if kind == "scene":
+            sid = ps.get("id", "matrix")
+            sp = int(_load_settings().get("speed", 25))
+            seed = 1
+            if sid in presets.DYNAMIC and _load_scene().get("active") and _load_scene().get("id") == sid:
+                seed = int(_load_scene().get("seed") or 1)
+            out = presets.build_scene(sid, w, h, sp, seed)
+            nm = next((c["name"] for c in presets.SCENES if c["id"] == sid), sid)
+            if out["ext"] == "png":
+                img = Image.open(io.BytesIO(out["data"])).convert("RGB")
+                return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"сцена «{nm}»"
+            frames, iv = _decode_gif_frames(out["data"])
+            return await asyncio.to_thread(extras._sprite_png, frames), len(frames), iv, f"сцена «{nm}»"
+        if kind == "text":
+            payload = dict(ps.get("payload") or {})
+            payload["speed"] = int(_load_settings().get("speed", 25))
+            res = await _text_live_frames(payload)
+            if res:
+                frames, iv, label = res
+                return await asyncio.to_thread(extras._sprite_png, frames), len(frames), iv, label
+            raise HTTPException(409, "text preview unavailable")
+        if kind == "pixels":
+            png = imaging.pixels_to_png(ps.get("pixels") or {}, w, h)
+            img = Image.open(io.BytesIO(png)).convert("RGB")
+            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, "рисунок"
+    plst = extras.load_playlist()
+    if plst.get("active") and plst.get("steps"):
+        step = plst["steps"][int(plst.get("current", 0)) % len(plst["steps"])]
+        return await asyncio.to_thread(extras._sprite_png, [Image.new("RGB", (w, h), (0, 0, 0))]), 1, 0, f"плейлист · {step.get('type')}"
+    return await asyncio.to_thread(extras._sprite_png, [Image.new("RGB", (w, h), (0, 0, 0))]), 1, 0, "нет активного режима"
+
+
+@app.get("/api/modes/status")
+async def modes_status():
+    clk = _load_clock()
+    return {
+        "clock": bool(clk.get("enabled")),
+        "playlist": bool(extras.load_playlist().get("active")),
+        "events": bool(extras.load_events().get("active")),
+        "finance": bool(extras.load_finance().get("active")),
+        "weather": bool(weather.load_state().get("active")),
+        "astro": bool(astro.load_state().get("active")),
+        "eco": bool(eco.load_state().get("active")),
+        "sensors": bool(ha_mqtt.load_sensors().get("active")),
+    }
+
+
+@app.get("/api/backup")
+async def backup_export():
+    """Export all user configurations, pixel art gallery, events, alarms & playlists as one JSON file."""
+    now_dt = _now_local()
+    sst = _load_settings()
+    clk = _load_clock()
+    wst = weather.load_state()
+    ast_m = astro.load_state()
+    pst = _load_preset_config()
+    est = extras.load_events()
+    rst = extras.load_reminders()
+    fst = extras.load_finance()
+    alst = extras.load_alarms()
+    plst = extras.load_playlist()
+    pgal = extras.load_pixel_gallery()
+
+    bridge_st = {}
+    bpath = DATA_DIR / "bridge_state.json"
+    try:
+        if bpath.is_file():
+            bridge_st = json.loads(bpath.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        bridge_st = {}
+
+    bundle = {
+        "kled_backup": 1,
+        "version": APP_VERSION,
+        "exported_at": now_dt.isoformat(),
+        "data": {
+            "settings": {k: sst.get(k) for k in ("tz", "brightness", "power", "speed", "flip")},
+            "clock": {k: clk.get(k) for k in ("enabled", "style", "color", "h24")},
+            "weather": {"city": wst.get("city"), "active": bool(wst.get("active"))},
+            "astro": {"active": bool(ast_m.get("active"))},
+            "eco": {"active": bool(eco.load_state().get("active"))},
+            "sensors": ha_mqtt.load_sensors(),
+            "mqtt": ha_mqtt.load_mqtt_config(),
+            "presets": pst,
+            "events": {
+                "font": est.get("font", "pixel"),
+                "color": est.get("color", "ffb020"),
+                "duration": est.get("duration", 5),
+                "active": bool(est.get("active")),
+                "items": est.get("items") or [],
+            },
+            "reminders": {"font": rst.get("font", "pixel"), "items": rst.get("items") or []},
+            "finance": {
+                "rotate_s": fst.get("rotate_s", 5),
+                "refresh_min": fst.get("refresh_min", 10),
+                "active": bool(fst.get("active")),
+                "items": [{"id": it.get("id"), "enabled": bool(it.get("enabled"))} for it in (fst.get("items") or [])],
+            },
+            "alarms": {
+                "enabled": bool(alst.get("enabled", True)),
+                "night_off": bool(alst.get("night_off", True)),
+                "night_start": alst.get("night_start", "00:30"),
+                "night_end": alst.get("night_end", "07:00"),
+                "alarms": alst.get("alarms") or [],
+            },
+            "playlist": {"active": bool(plst.get("active")), "steps": plst.get("steps") or []},
+            "pixel_gallery": {"items": pgal.get("items") or []},
+            "bridge_state": bridge_st if isinstance(bridge_st, dict) else {},
+        },
+    }
+    fname = f"kled-backup-{now_dt.strftime('%Y-%m-%d')}.json"
+    raw = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+    return Response(
+        content=raw,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+@app.post("/api/backup")
+async def backup_import(file: UploadFile = File(...)):
+    """Restore a full kLed JSON backup in one click."""
+    raw_bytes = await file.read()
+    try:
+        bundle = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"файл не является корректным JSON: {e}")
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("data"), dict):
+        raise HTTPException(400, "некорректный формат бэкапа kLed (нет секции data)")
+    data = bundle["data"]
+
+    if isinstance(data.get("settings"), dict):
+        s_in = data["settings"]
+        sst = _load_settings()
+        if isinstance(s_in.get("tz"), str) and s_in["tz"] in available_timezones():
+            sst["tz"] = s_in["tz"]
+        if s_in.get("brightness") is not None:
+            sst["brightness"] = max(1, min(100, int(s_in["brightness"])))
+        if s_in.get("speed") is not None:
+            sst["speed"] = max(0, min(100, int(s_in["speed"])))
+        if s_in.get("power") is not None:
+            sst["power"] = bool(s_in["power"])
+        if s_in.get("flip") is not None:
+            sst["flip"] = bool(s_in["flip"])
+        _save_settings(sst)
+
+    if isinstance(data.get("pixel_gallery"), dict):
+        extras._state_save(extras.PIXEL_GALLERY_FILE, data["pixel_gallery"])
+        pgal = extras.load_pixel_gallery()
+        extras.save_pixel_gallery(pgal)
+    else:
+        pgal = extras.load_pixel_gallery()
+
+    if isinstance(data.get("presets"), dict):
+        _save_preset_config(_preset_merge_config(data["presets"]))
+
+    if isinstance(data.get("weather"), dict):
+        wst = weather.load_state()
+        if isinstance(data["weather"].get("city"), dict):
+            wst["city"] = data["weather"]["city"]
+        if "active" in data["weather"]:
+            wst["active"] = bool(data["weather"]["active"])
+        wst["last_key"] = ""
+        wst["last_attempt"] = 0
+        weather.save_state(wst)
+
+    if isinstance(data.get("astro"), dict):
+        ast_m = astro.load_state()
+        if "active" in data["astro"]:
+            ast_m["active"] = bool(data["astro"]["active"])
+        ast_m["last_key"] = ""
+        ast_m["last_attempt"] = 0
+        astro.save_state(ast_m)
+
+    if isinstance(data.get("eco"), dict):
+        ec_m = eco.load_state()
+        if "active" in data["eco"]:
+            ec_m["active"] = bool(data["eco"]["active"])
+        ec_m["last_key"] = ""
+        ec_m["last_attempt"] = 0
+        eco.save_state(ec_m)
+
+    if isinstance(data.get("sensors"), dict):
+        ha_mqtt.save_sensors(data["sensors"])
+        sst_s = ha_mqtt.load_sensors()
+        sst_s["last_key"] = ""
+        ha_mqtt.save_sensors(sst_s)
+
+    if isinstance(data.get("mqtt"), dict):
+        ha_mqtt.save_mqtt_config(data["mqtt"])
+        mc = ha_mqtt.load_mqtt_config()
+        ha_mqtt.save_mqtt_config(mc)
+        asyncio.create_task(ha_mqtt.mqtt_bridge.restart())
+
+    if isinstance(data.get("clock"), dict):
+        c_in = data["clock"]
+        clk = _load_clock()
+        if c_in.get("style") in clocks.CLOCK_IDS:
+            clk["style"] = c_in["style"]
+        if c_in.get("color"):
+            clk["color"] = str(c_in["color"]).lstrip("#")[:6]
+        if "h24" in c_in:
+            clk["h24"] = bool(c_in["h24"])
+        if "enabled" in c_in:
+            clk["enabled"] = bool(c_in["enabled"])
+        clk["last_key"] = ""
+        clk["last_attempt"] = 0
+        _save_clock(clk)
+
+    if isinstance(data.get("events"), dict):
+        est = extras.load_events()
+        est.update({k: data["events"][k] for k in ("font", "color", "duration", "items", "active") if k in data["events"]})
+        extras._state_save(extras.EVENTS_FILE, est)
+        est = extras.load_events()
+        est["last_key"] = ""
+        est["last_attempt"] = 0
+        est["shown_at"] = 0.0
+        extras.save_events(est)
+    else:
+        est = extras.load_events()
+
+    if isinstance(data.get("reminders"), dict):
+        rst = extras.load_reminders()
+        rst.update({k: data["reminders"][k] for k in ("font", "items") if k in data["reminders"]})
+        extras._state_save(extras.REMINDERS_FILE, rst)
+        rst = extras.load_reminders()
+        extras.save_reminders(rst)
+    else:
+        rst = extras.load_reminders()
+
+    if isinstance(data.get("finance"), dict):
+        f_in = data["finance"]
+        fst = extras.load_finance()
+        if "rotate_s" in f_in:
+            fst["rotate_s"] = max(2, min(60, int(f_in["rotate_s"] or 5)))
+        if "refresh_min" in f_in:
+            fst["refresh_min"] = max(1, min(240, int(f_in["refresh_min"] or 10)))
+        if "active" in f_in:
+            fst["active"] = bool(f_in["active"])
+        if isinstance(f_in.get("items"), list):
+            en_map = {str(x.get("id")): bool(x.get("enabled")) for x in f_in["items"] if isinstance(x, dict)}
+            for it in fst.get("items") or []:
+                if it.get("id") in en_map:
+                    it["enabled"] = en_map[it["id"]]
+        fst["last_key"] = ""
+        extras.save_finance(fst)
+
+    if isinstance(data.get("alarms"), dict):
+        await alarms_put(data["alarms"])
+    alst = extras.load_alarms()
+
+    if isinstance(data.get("playlist"), dict):
+        plst = extras.load_playlist()
+        if isinstance(data["playlist"].get("steps"), list):
+            plst["steps"] = data["playlist"]["steps"]
+        if "active" in data["playlist"]:
+            plst["active"] = bool(data["playlist"]["active"])
+        plst["step_started_at"] = 0
+        extras._state_save(extras.PLAYLIST_FILE, plst)
+        plst = extras.load_playlist()
+        extras.save_playlist(plst)
+    else:
+        plst = extras.load_playlist()
+
+    asyncio.create_task(_sync_alarms_to_gateway(force=True))
+    try:
+        await _apply_saved_hardware()
+        await _restore_last_content(immediate=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "ok": True,
+        "summary": {
+            "pixels": len(pgal.get("items") or []),
+            "events": len(est.get("items") or []),
+            "alarms": len(alst.get("alarms") or []),
+            "reminders": len(rst.get("items") or []),
+            "playlist": len(plst.get("steps") or []),
+        },
+    }
+
+
+@app.get("/api/panel/live")
+async def panel_live_meta(have: str = ""):
+    meta = await _live_panel_meta()
+    k = str(meta.get("key") or "")
+    kind = meta.get("kind")
+    meta["fast"] = bool(
+        k.startswith("events:cd")
+        or kind == "timer"
+        or (kind == "clock" and k.count(":") >= 3)
+        or (kind == "preset" and "busy_timer" in k)
+    )
+    # Inline 1-frame 64x16 PNG (~260 bytes) when key changed on fast 1 Hz modes so the browser
+    # updates in a single HTTP roundtrip without waiting for a second /api/panel/live/sprite fetch.
+    if k and k != have and (k.startswith("events:cd") or kind in ("clock", "timer", "finance")):
+        try:
+            sprite, frames, iv, _ = await _live_panel_sprite()
+            if frames == 1:
+                meta["sprite_b64"] = base64.b64encode(sprite).decode("ascii")
+                meta["frames"] = 1
+                meta["interval"] = iv
+        except Exception:  # noqa: BLE001
+            pass
+    return meta
+
+
+@app.get("/api/panel/live/sprite")
+async def panel_live_sprite():
+    try:
+        sprite, frames, iv, label = await _live_panel_sprite()
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"live preview unavailable: {e}")
+    return Response(content=sprite, media_type="image/png", headers={
+        "X-Frames": str(frames), "X-Interval": str(iv),
+        "Cache-Control": "no-cache",
+    })
+
+
+# --------------------------------------------------------------------------- auto reconnect / restore
+
+_panel_ready: bool | None = None
+_restore_lock = asyncio.Lock()
+_splash_until = 0.0
+_splash_gen = 0
+_after_connect_task: asyncio.Task | None = None
+
+
+def _splash_active() -> bool:
+    return _alarm_holding or time.time() < _splash_until
+
+
+def _cancel_connect_splash() -> None:
+    global _splash_until, _splash_gen
+    _splash_gen += 1
+    _splash_until = 0.0
+
+
+def _start_overlay(seconds: float = 0.0) -> int:
+    """Hold background tickers off for ``seconds`` while a splash/overlay owns the panel."""
+    global _splash_until, _splash_gen
+    _splash_gen += 1
+    _splash_until = time.time() + max(0.0, float(seconds))
+    return _splash_gen
+
+
+def _end_overlay(gen: int) -> None:
+    global _splash_until
+    if _splash_gen == gen:
+        _splash_until = 0.0
+
+
+async def _stop_after_connect() -> None:
+    """Cancel an in-flight connect splash flow (e.g. the user pressed «Отключить»)."""
+    global _after_connect_task
+    _cancel_connect_splash()
+    t = _after_connect_task
+    if t is not None and not t.done():
+        t.cancel()
+        try:
+            await t
+        except BaseException:  # noqa: BLE001
+            pass
+    _after_connect_task = None
+
+
+def _schedule_after_connect() -> None:
+    global _after_connect_task
+    if _after_connect_task is not None and not _after_connect_task.done():
+        _after_connect_task.cancel()
+    _after_connect_task = asyncio.create_task(_after_connect_flow())
+
+
+async def _after_connect_flow() -> None:
+    """Right after connecting: play the splash animation, then restore saved hardware and content."""
+    global _splash_until, _splash_gen
+    try:
+        ast = extras.load_alarms()
+        if _alarm_holding or bool((ast.get("runtime") or {}).get("night_applied")):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    gen = _splash_gen + 1
+    _splash_gen = gen
+    st = _load_settings()
+    anim = connect_splash.build_splash()
+    show = bool(st.get("power", True))
+    _splash_until = time.time() + (float(anim["duration_s"]) if show else 0.0)
+    try:
+        await _apply_saved_hardware(brightness_min=connect_splash.MIN_BRIGHTNESS if show else None)
+        if show:
+            try:
+                await bridge.call("POST", "/gif",
+                                  files={"file": ("connect.gif", anim["gif"], "image/gif")},
+                                  data={"speed": "600", "raw": "true"})
+            except bridge.BridgeError:
+                pass
+            await asyncio.sleep(float(anim["duration_s"]))
+            if _splash_gen != gen:
+                return
+            try:
+                bst = await bridge.status()
+            except bridge.BridgeError:
+                bst = {}
+            if not bst.get("connected"):
+                return
+        if _splash_gen != gen:
+            return
+        _splash_until = 0.0
+        await _apply_saved_hardware()
+        await _restore_last_content()
+    finally:
+        if _splash_gen == gen:
+            _splash_until = 0.0
+
+
+async def _apply_saved_hardware(brightness_min: int | None = None) -> None:
+    """Re-apply timezone, brightness and power after the panel (re)connects."""
+    st = _load_settings()
+    level = int(st["brightness"])
+    if brightness_min is not None and st.get("power", True):
+        level = max(level, int(brightness_min))
+    for path, payload in (
+        ("/time", {"tz_name": st["tz"]}),
+        ("/brightness", {"level": level}),
+        ("/power", {"on": bool(st["power"])}),
+        ("/flip", {"flip": bool(st.get("flip", False))}),
+    ):
+        try:
+            await bridge.post_json(path, payload)
+        except bridge.BridgeError:
+            pass
+
+
+async def _restore_last_content(immediate: bool = False) -> None:
+    """After a panel reboot/reconnect bring back whatever was on the panel last.
+
+    Priority: active timer -> active preset -> enabled clock -> last panel_state content.
+    Timers/clock/presets are pushed by their own tickers; we only reset their keys here so
+    the next tick re-sends immediately. Text/scenes/pixels are restored directly.
+    With ``immediate=True`` the timer/preset/clock branch is pushed right here (used when
+    disconnecting, since no ticker will run after BLE is released).
+    """
+    async with _restore_lock:
+        t = _load_timer()
+        if t.get("running") or t.get("paused") or t.get("fired"):
+            t["last_key"] = ""
+            t["last_attempt"] = 0
+            _save_timer(t)
+            if immediate:
+                await _push_timer()
+            return
+        pst = _pstate()
+        if pst.get("active"):
+            if pst.get("id") == "busy_timer":
+                now = time.time()
+                pst["next_block_start"] = now
+                pst["next_push_at"] = now
+                pst["last_push"] = 0
+                pst["last_attempt"] = 0
+                pst["last_key"] = ""
+                pst["last_conn_check"] = 0
+                pst["was_connected"] = False
+            else:
+                pst["last_push"] = 0
+                pst["last_conn_check"] = 0
+                pst["was_connected"] = False
+            _save_pstate(pst)
+            if immediate:
+                await _preset_tick()
+            return
+        clk = _load_clock()
+        if clk.get("enabled"):
+            clk["last_key"] = ""
+            clk["last_attempt"] = 0
+            _save_clock(clk)
+            if immediate:
+                await _push_clock(force=True)
+            return
+        wst = weather.load_state()
+        if wst.get("active"):
+            wst["last_key"] = ""
+            wst["last_attempt"] = 0
+            weather.save_state(wst)
+            if immediate:
+                await _push_weather(force=True)
+            return
+        ast_m = astro.load_state()
+        if ast_m.get("active"):
+            ast_m["last_key"] = ""
+            ast_m["last_attempt"] = 0
+            astro.save_state(ast_m)
+            if immediate:
+                await _push_astro(force=True)
+            return
+        ec_m = eco.load_state()
+        if ec_m.get("active"):
+            ec_m["last_key"] = ""
+            ec_m["last_attempt"] = 0
+            eco.save_state(ec_m)
+            if immediate:
+                await _push_eco(force=True)
+            return
+        sens_m = ha_mqtt.load_sensors()
+        if sens_m.get("active"):
+            sens_m["last_key"] = ""
+            sens_m["last_attempt"] = 0
+            ha_mqtt.save_sensors(sens_m)
+            if immediate:
+                await _push_sensors(force=True)
+            return
+        est = extras.load_events()
+        if est.get("active") and est.get("items"):
+            est["last_key"] = ""
+            est["last_attempt"] = 0
+            est["shown_at"] = 0.0
+            extras.save_events(est)
+            if immediate:
+                await _push_events(force=True)
+            return
+        fst = extras.load_finance()
+        if fst.get("active"):
+            fst["last_key"] = ""
+            fst["last_attempt"] = 0
+            extras.save_finance(fst)
+            if immediate:
+                await _push_finance(force=True)
+            return
+        plst = extras.load_playlist()
+        if plst.get("active") and plst.get("steps"):
+            # Underlying clock/weather/events/finance/preset steps were handled above;
+            # scene steps live directly in panel_state and need a forced re-upload here.
+            cur = plst["current"] % len(plst["steps"])
+            step = plst["steps"][cur]
+            if step.get("type") in ("scene", "pixels"):
+                await _playlist_activate(step, force=True, ignore_gate=True)
+            return
+        ps = _load_panel_state()
+        if not ps or not isinstance(ps, dict):
+            return
+        if ps.get("kind") == "text" and (ps.get("payload") or {}).get("once"):
+            return  # one-shot text has already finished; do not replay it after reconnect
+        await _restore_previous_mode(ps)
+
+
+async def _reconnect_ticker() -> None:
+    """Watch the bridge: when the panel comes online, sync hardware and restore last mode."""
+    global _panel_ready
+    while True:
+        try:
+            st = await bridge.status()
+            conn = bool(st.get("connected"))
+        except bridge.BridgeError:
+            conn = False
+        except Exception:  # noqa: BLE001
+            conn = False
+        if conn and _panel_ready is not True:
+            _panel_ready = True
+            _schedule_after_connect()
+        elif not conn:
+            _panel_ready = False
+            if _splash_active():
+                _cancel_connect_splash()
+        await asyncio.sleep(1.5)
+
+
+# --------------------------------------------------------------------------- static frontend
+
+@app.middleware("http")
+async def _no_cache_static(request, call_next):
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path in ("/manifest.webmanifest", "/service-worker.js"):
+        resp.headers["Cache-Control"] = "no-cache"
+    elif path.startswith("/static/"):
+        ver = request.query_params.get("version") or request.query_params.get("v")
+        if ver == ASSET_VERSION:
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/")
+async def index():
+    html = _render_web_template((WEB_DIR / "index.html").read_text(encoding="utf-8"))
+    return Response(content=html, media_type="text/html; charset=utf-8")
+
+
+@app.get("/manifest.webmanifest")
+async def web_manifest():
+    txt = _render_web_template((WEB_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
+    return Response(content=txt, media_type="application/manifest+json")
+
+
+@app.get("/service-worker.js")
+async def service_worker():
+    js = _render_web_template((WEB_DIR / "service-worker.js").read_text(encoding="utf-8"))
+    return Response(content=js, media_type="application/javascript",
+                    headers={"Service-Worker-Allowed": "/"})
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return FileResponse(WEB_DIR / "icons" / "favicon.ico", media_type="image/x-icon")

@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>kLed 64×16</title>
+<meta name="description" content="kLed — управление LED-панелью PixelJoy 64×16">
+<meta name="theme-color" content="#09090b">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="kLed">
+<meta name="kled-version" content="__APP_VERSION__">
+<meta name="kled-asset-version" content="__ASSET_VERSION__">
+<link rel="manifest" href="/manifest.webmanifest?version=__ASSET_VERSION__">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png?version=__ASSET_VERSION__">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?version=__ASSET_VERSION__">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?version=__ASSET_VERSION__">
+<link rel="stylesheet" href="/static/style.css?version=__ASSET_VERSION__">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="32" height="32">
+          <rect x="0" y="0" width="32" height="32" rx="8" fill="#17171A"/>
+          <rect x="5" y="8" width="4" height="4" rx="0.8" fill="#FFB020"/>
+          <rect x="11" y="8" width="4" height="4" rx="0.8" fill="#FFB020" opacity=".55"/>
+          <rect x="5" y="14" width="4" height="4" rx="0.8" fill="#FFB020" opacity=".55"/>
+          <rect x="11" y="14" width="4" height="4" rx="0.8" fill="#FFB020"/>
+          <rect x="17" y="14" width="4" height="4" rx="0.8" fill="#FFB020" opacity=".55"/>
+          <rect x="5" y="20" width="4" height="4" rx="0.8" fill="#FFB020"/>
+          <rect x="17" y="20" width="4" height="4" rx="0.8" fill="#FFB020"/>
+        </svg>
+      </div>
+      <div>
+        <div class="title">kLed</div>
+        <div class="sub" id="sub">подключение… · v__APP_VERSION__</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">…</span></span>
+      <button class="btn" id="disconnectBtn">Отключить</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- left navigation rail -->
+    <aside class="rail">
+      <nav class="nav" id="tabs">
+        <div class="nav-group">
+          <div class="nav-caption">Контент</div>
+          <div class="nav-row">
+            <button class="tab active" data-t="text">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M10 5v11M7.5 16h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <span>Текст</span>
+            </button>
+            <button class="tab" data-t="scenes">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="4" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="11" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="11" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+              <span>Сцены</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-caption">Время</div>
+          <div class="nav-row">
+            <button class="tab" data-t="clock">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 6.5V10l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <span>Часы</span>
+            </button>
+            <button class="tab" data-t="weather">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="7" r="2.7" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 2.2v1.2M7 10.6v1.2M2.2 7h1.2M10.6 7h1.2M3.6 3.6l.9.9M9.5 9.5l.9.9M10.4 3.6l-.9.9M4.5 9.5l-.9.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M8.2 15.2h7.1a2.4 2.4 0 0 0 .3-4.8 3.4 3.4 0 0 0-6.5-.5 2.7 2.7 0 0 0-.9 5.3Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+              <span>Погода</span>
+            </button>
+            <button class="tab" data-t="astro">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.8 14.2A5.8 5.8 0 0 1 8.3 4.1a6 6 0 1 0 7.6 9.3 5.7 5.7 0 0 1-2.1.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="14.6" cy="5.4" r="1" fill="currentColor"/></svg>
+              <span>Астрономия</span>
+            </button>
+            <button class="tab" data-t="eco">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.8 4.2C9.5 4.2 5 7.4 5 12.6c0 1.4.5 2.5 1.4 3.4 5.2 0 9.4-4.2 9.4-11.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4.2 15.8c2.2-2.4 5.1-4.6 8.3-6.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              <span>Экология</span>
+            </button>
+            <button class="tab" data-t="timer">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3h8M6 17h8M7 3v3.2c0 1.8 3 2.7 3 3.8 0 1.1-3 2-3 3.8V17M13 3v3.2c0 1.8-3 2.7-3 3.8 0 1.1 3 2 3 3.8V17" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <span>Таймер</span>
+            </button>
+            <button class="tab" data-t="presets">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M11.2 2.5 4.5 11h4.4l-.7 6.5 7-8.8h-4.5l.5-6.2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+              <span>Пресеты</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-caption">Режимы</div>
+          <div class="nav-row">
+            <button class="tab" data-t="playlist">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="15" cy="15" r="1.8" fill="currentColor"/></svg>
+              <span>Плейлист</span>
+            </button>
+            <button class="tab" data-t="events">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4.5" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 8h14M7 3v3M13 3v3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <span>События</span>
+            </button>
+            <button class="tab" data-t="reminders">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 14h8l-1-2V9a3 3 0 0 0-6 0v3l-1 2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8.5 16.2a1.6 1.6 0 0 0 3 0M10 3.2V4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <span>Напоминания</span>
+            </button>
+            <button class="tab" data-t="finance">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 8 9l3 2.5L16 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 5H16v3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Финансы</span>
+            </button>
+            <button class="tab" data-t="alarm">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="11" r="5.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 8v3.4l2.2 1.3M3.5 5.5l2-2M16.5 5.5l-2-2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <span>Будильник</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-caption">Своё</div>
+          <div class="nav-row">
+            <button class="tab" data-t="pixels">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h4v4H4zM12 4h4v4h-4zM8 8h4v4H8zM4 12h4v4H4zM12 12h4v4h-4z" fill="currentColor" opacity=".85"/></svg>
+              <span>Пиксели</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-caption">Система</div>
+          <div class="nav-row">
+            <button class="tab" data-t="ha">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 9.5 10 4l6.5 5.5V16a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V9.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 17v-4.5h4V17" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+              <span>Умный дом</span>
+            </button>
+            <button class="tab" data-t="settings">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M4 10h12M4 14h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="7.5" cy="6" r="1.6" fill="currentColor"/><circle cx="12.5" cy="10" r="1.6" fill="currentColor"/><circle cx="8.5" cy="14" r="1.6" fill="currentColor"/></svg>
+              <span>Настройки</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- center: active tab content -->
+    <main class="workspace">
+      <div class="panels card">
+
+        <!-- TEXT -->
+        <div class="pane active" id="pane-text">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Текст</div>
+              <div class="pane-sub">Сообщение, статус или бегущая строка на панели</div>
+            </div>
+          </div>
+          <div class="status-row" id="statusPresets">
+            <span class="micro">СТАТУС</span>
+            <button class="status-btn busy" data-preset="busy"><span class="sdot"></span>Занят</button>
+            <button class="status-btn call" data-preset="call"><span class="sdot"></span>Созвон</button>
+            <button class="status-btn free" data-preset="free"><span class="sdot"></span>Свободен</button>
+          </div>
+          <div class="field">
+            <label class="lbl micro" for="txt">Сообщение · до 600 символов</label>
+            <input type="text" id="txt" value="KLED OK" maxlength="600" class="input-lg">
+          </div>
+          <div class="row control-row">
+            <div class="field color-field">
+              <label class="lbl micro" for="color">Цвет</label>
+              <input type="color" id="color" value="#00ff88">
+            </div>
+            <label class="sw"><input type="checkbox" id="rainbow">Радуга</label>
+          </div>
+          <div class="row control-row">
+            <div class="field grow">
+              <label class="lbl micro" for="fontSel">Шрифт</label>
+              <select id="fontSel">
+                <option value="pixel">Пиксельный</option>
+                <option value="pixel_thin">Пиксельный тонкий</option>
+                <option value="arcade">Аркадный</option>
+                <option value="bold">Жирный</option>
+                <option value="regular">Обычный</option>
+              </select>
+            </div>
+            <div class="field grow">
+              <div class="lbl-row"><label class="lbl micro" for="fontSize">Размер шрифта</label><span class="val" id="sizeVal">16 px</span></div>
+              <input type="range" id="fontSize" min="6" max="16" value="16">
+            </div>
+          </div>
+          <div class="row control-row">
+            <div class="field grow">
+              <label class="lbl micro" for="fxSel">Анимация</label>
+              <select id="fxSel">
+                <option value="auto">Авто: по ширине (статика / бегущая)</option>
+                <option value="scroll_left">Бегущая строка влево</option>
+                <option value="scroll_right">Бегущая строка вправо</option>
+                <option value="blink">Мигание</option>
+                <option value="typewriter">Печатная машинка</option>
+                <option value="slide">Пролистывание</option>
+                <option value="decode">Декодирование</option>
+                <option value="scanline">Сканирование</option>
+                <option value="wave">Волна</option>
+                <option value="pulse">Дыхание</option>
+                <option value="glitch">Глитч</option>
+                <option value="hue">Перелив цвета</option>
+                <option value="reveal">Проявление</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl micro">Повтор</label>
+              <div class="seg" id="loopSeg">
+                <button type="button" class="active" data-once="0">По кругу</button>
+                <button type="button" data-once="1">1 раз</button>
+              </div>
+            </div>
+            <button class="btn primary apply-btn" id="showText">Старт</button>
+          </div>
+          <div class="hint callout">Скорость — <b>общий ползунок в карточке «Экран панели» справа</b>. Для текста это темп чтения: 0 — стоп, 100 — максимум (≈50 px/с), 50 ≈ 26 px/с, 30 ≈ 16 px/с, 5 ≈ 4.4 px/с. Бегущая строка — плавный GIF (до 160 фаз, 20–50 кадров/с), превью и панель получают одни и те же кадры и задержки; «Декодирование» держит результат 2 секунды; в режиме «1 раз» после окончания панель полностью гаснет.</div>
+        </div>
+
+        <!-- SCENES -->
+        <div class="pane" id="pane-scenes">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Сцены</div>
+              <div class="pane-sub">Зацикленные анимации для 64×16 · нажмите на карточку, чтобы запустить</div>
+            </div>
+          </div>
+          <div id="scenes" class="scenes-wrap"></div>
+          <div class="hint callout">Все сцены — бесшовные циклы 64×16 с полными непрозрачными кадрами. Скорость — <b>общий ползунок справа</b>: 0 — пауза, 100 — максимум (≈1.2 с/цикл), 50 ≈ 2.2 с, 30 ≈ 3.1 с, 5 ≈ 5.6 с, 1 ≈ 7 с. Плавность сохраняется на всех скоростях: 60–80 фаз, скорость задаётся задержкой кадров GIF; цвета не зависят от скорости.</div>
+        </div>
+
+        <!-- CLOCK -->
+        <div class="pane" id="pane-clock">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Часы</div>
+              <div class="pane-sub">Шесть стилей циферблата · данные приходят с сервера</div>
+            </div>
+          </div>
+          <div class="clocks" id="clockStyles"></div>
+          <div class="row control-row clock-actions">
+            <div class="field color-field">
+              <label class="lbl micro" for="clockColor">Цвет</label>
+              <input type="color" id="clockColor" value="#00ff88">
+            </div>
+            <label class="sw"><input type="checkbox" id="clockH24" checked>24 часа</label>
+            <span class="spacer"></span>
+            <button class="btn danger" id="stopClock" style="display:none">Стоп</button>
+            <button class="btn primary" id="startClock">Старт</button>
+          </div>
+          <div class="hint callout">Контейнер сам присылает новый кадр при смене показания: раз в секунду для стилей с секундами, для «Прогресса дня» — раз в 10 секунд, для остальных — раз в минуту. Цвет и 24-часовой формат применяются сразу в превью.</div>
+        </div>
+
+        <!-- WEATHER -->
+        <div class="pane" id="pane-weather">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Погода</div>
+              <div class="pane-sub">Прогноз на текущий день по выбранному городу · Open-Meteo</div>
+            </div>
+          </div>
+          <div class="field">
+            <label class="lbl micro" for="weatherCity">Город</label>
+            <div class="weather-search-row">
+              <input type="text" id="weatherSearch" placeholder="Поиск города по названию…" autocomplete="off">
+              <button class="btn" id="weatherSearchBtn" type="button">Найти</button>
+            </div>
+            <select id="weatherCity"></select>
+            <div class="hint" id="weatherSearchNote" style="margin-top:6px"></div>
+          </div>
+          <div class="weather-today">
+            <div class="weather-icon"><img id="weatherIcon" alt=""></div>
+            <div class="weather-info">
+              <div class="weather-cond" id="weatherCond">Загрузка…</div>
+              <div class="weather-temp" id="weatherTemp">—</div>
+              <div class="weather-meta" id="weatherMeta"></div>
+            </div>
+          </div>
+          <div class="row weather-actions">
+            <span class="weather-updated" id="weatherUpdated"></span>
+            <span class="spacer"></span>
+            <button class="btn" id="weatherRefresh" type="button">Обновить прогноз</button>
+            <button class="btn danger" id="weatherStop" type="button" style="display:none">Стоп</button>
+            <button class="btn primary" id="weatherShow" type="button">Старт</button>
+          </div>
+          <div class="hint callout">На панели два экрана чередуются каждые ~6.7 с: текущая температура и максимум/минимум на день. Иконки анимированные, прогноз обновляется автоматически раз в 30 минут; при отключении панели показывается «ОФФЛАЙН» на 1 %, при следующем подключении погода возвращается.</div>
+        </div>
+
+        <!-- ASTRO -->
+        <div class="pane" id="pane-astro">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Астрономия и световой день</div>
+              <div class="pane-sub">Фаза Луны 12×12, восход/закат и прибавка дня · координаты города из «Погоды»</div>
+            </div>
+          </div>
+          <div class="astro-hero">
+            <div class="astro-top">
+              <div class="astro-moon"><img id="astroMoonImg" alt="Луна"></div>
+              <div class="astro-head-info">
+                <div class="astro-city" id="astroCity">Город: —</div>
+                <div class="astro-moon-title" id="astroMoonTitle">Загрузка…</div>
+                <div class="astro-moon-sub" id="astroMoonSub">—</div>
+              </div>
+              <div class="astro-led-mini"><img id="astroPreviewImg" alt="Превью 64×16"></div>
+            </div>
+            <div class="astro-grid">
+              <div class="astro-stat"><span class="gw-k">Восход</span><span class="astro-val sun-up" id="astroSunrise">—</span></div>
+              <div class="astro-stat"><span class="gw-k">Закат</span><span class="astro-val sun-dn" id="astroSunset">—</span></div>
+              <div class="astro-stat"><span class="gw-k">Световой день</span><span class="astro-val" id="astroDayLen">—</span></div>
+              <div class="astro-stat"><span class="gw-k">Изменение за сутки</span><span class="astro-val" id="astroDelta">—</span></div>
+            </div>
+          </div>
+          <div class="row weather-actions">
+            <span class="weather-updated" id="astroNote">Рассчитывается автономно по координатам города без внешних API</span>
+            <span class="spacer"></span>
+            <button class="btn danger" id="astroStop" type="button" style="display:none">Стоп</button>
+            <button class="btn primary" id="astroShow" type="button">Старт</button>
+          </div>
+          <div class="hint callout">На панели три экрана плавно сменяются каждые ~4.5 с: <b>восход и закат</b> (<code>↑ ЧЧ:ММ / ↓ ЧЧ:ММ</code>), <b>длина светового дня и суточная прибавка</b> (<code>07ч01м / +3 мин</code>) и <b>пиксельная фаза Луны 12×12</b> с процентом освещённости. Также доступна шагом «Астрономия» во вкладке <b>«Плейлист»</b>.</div>
+        </div>
+
+        <!-- ECO (AQI / UV / KP) -->
+        <div class="pane" id="pane-eco">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Экология, УФ и магнитный фон</div>
+              <div class="pane-sub">Чистота воздуха (EAQI · PM2.5), УФ‑индекс и геомагнитные бури Kp · город из «Погоды»</div>
+            </div>
+          </div>
+          <div class="astro-hero">
+            <div class="astro-top">
+              <div class="astro-head-info">
+                <div class="astro-city" id="ecoCity">Город: —</div>
+                <div class="astro-moon-title" id="ecoHeadline">Загрузка…</div>
+                <div class="astro-moon-sub" id="ecoSub">Open‑Meteo Air Quality · NOAA SWPC Kp</div>
+              </div>
+              <div class="astro-led-mini"><img id="ecoPreviewImg" alt="Превью 64×16"></div>
+            </div>
+            <div class="astro-grid">
+              <div class="astro-stat"><span class="gw-k">Воздух (EAQI)</span><span class="astro-val" id="ecoAqi">—</span></div>
+              <div class="astro-stat"><span class="gw-k">Частицы PM2.5 / PM10</span><span class="astro-val" id="ecoPm">—</span></div>
+              <div class="astro-stat"><span class="gw-k">УФ‑индекс</span><span class="astro-val" id="ecoUv">—</span></div>
+              <div class="astro-stat"><span class="gw-k">Магнитосфера (Kp)</span><span class="astro-val" id="ecoKp">—</span></div>
+            </div>
+          </div>
+          <div class="row weather-actions">
+            <button class="btn ghost" id="ecoRefresh" type="button">Обновить данные</button>
+            <span class="spacer"></span>
+            <button class="btn danger" id="ecoStop" type="button" style="display:none">Стоп</button>
+            <button class="btn primary" id="ecoShow" type="button">Старт</button>
+          </div>
+          <div class="hint callout">На панели три экрана плавно чередуются каждые ~4 с без API‑ключей: <b>чистота воздуха</b> (<code>AQI / PM2.5</code> с цветовой индикацией), <b>ультрафиолет</b> (<code>УФ 0..11+</code>) и <b>геомагнитный индекс NOAA Kp</b> с живой 9‑сегментной шкалой магнитных бурь <code>1..9</code>. Также доступна шагом «Экология» в <b>«Плейлисте»</b>.</div>
+        </div>
+
+        <!-- TIMER -->
+        <div class="pane" id="pane-timer">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Таймер</div>
+              <div class="pane-sub">Обратный отсчёт с паузой и мигающим 00:00 по окончании</div>
+            </div>
+          </div>
+
+          <div class="timer-hero" id="timerHero">
+            <div class="timer-hero-top"><span class="micro" id="timerKind">ТАЙМЕР</span><span class="timer-led"></span></div>
+            <div class="timer-big" id="timerBig">05:00</div>
+            <div class="timer-status" id="timerStatus">Не запущен</div>
+            <div class="progress"><div class="progress-fill" id="timerBar"></div></div>
+          </div>
+
+          <div class="field">
+            <div class="lbl micro">Быстрая длительность</div>
+            <div class="presets" id="timerPresets">
+              <button class="chip" data-s="60">1 мин</button>
+              <button class="chip" data-s="180">3 мин</button>
+              <button class="chip" data-s="300">5 мин</button>
+              <button class="chip" data-s="600">10 мин</button>
+              <button class="chip" data-s="900">15 мин</button>
+              <button class="chip" data-s="1800">30 мин</button>
+              <button class="chip" data-s="3600">1 час</button>
+            </div>
+          </div>
+
+          <div class="row timer-inputs">
+            <div class="field"><label class="lbl micro" for="tHours">Часы</label><input type="number" id="tHours" min="0" max="23" value="0"></div>
+            <div class="field"><label class="lbl micro" for="tMinutes">Минуты</label><input type="number" id="tMinutes" min="0" max="59" value="5"></div>
+            <div class="field"><label class="lbl micro" for="tSeconds">Секунды</label><input type="number" id="tSeconds" min="0" max="59" value="0"></div>
+            <div class="field color-field"><label class="lbl micro" for="tColor">Цвет</label><input type="color" id="tColor" value="#ff453a"></div>
+            <div class="spacer"></div>
+            <button class="btn primary" id="timerStart">Старт</button>
+            <button class="btn" id="timerPause" disabled>Пауза</button>
+            <button class="btn danger" id="timerStop" disabled>Сброс</button>
+          </div>
+
+          <div class="hint callout">По умолчанию таймер красный. По окончании на панели 5 секунд мигает сам таймер — <b>00:00</b>, затем автоматически включается то, что было на панели до запуска: текст, сцена, часы или рисунок.</div>
+        </div>
+
+        <!-- PRESETS -->
+        <div class="pane" id="pane-presets">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Пресеты</div>
+              <div class="pane-sub">Быстрые статусы и занятость с таймером · один клик до панели</div>
+            </div>
+          </div>
+          <div class="row ex-settings" style="margin-bottom:10px">
+            <div class="field"><label class="lbl micro" for="prFont">Шрифт</label><select id="prFont"></select></div>
+          </div>
+          <div id="presetsWrap" class="pr-wrap"></div>
+          <div class="hint callout">Один активный пресет: включение останавливает таймер, сцену или часы; «Стоп» возвращает прежний режим. «ПОМОДОРО» показывает крупный таймер, а каждые 10 секунд на 3 секунды сменяется анимированным статусом (по умолчанию «ЗАНЯТ», текст можно изменить — до 9 символов, чтобы точно влезло; те же эффекты Статично / Мигание / Пульс). По окончании панель 5 секунд мигает <b>00:00</b>, затем включает выбранный финиш (по умолчанию «СВОБОДЕН»).</div>
+        </div>
+
+        <!-- PLAYLIST -->
+        <div class="pane" id="pane-playlist">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Плейлист</div>
+              <div class="pane-sub">Карусель режимов по кругу · шаги, длительности и порядок</div>
+            </div>
+          </div>
+          <div id="playlistSteps" class="ex-list"></div>
+          <div class="row ex-actions">
+            <button class="btn ghost" id="plAdd" type="button">+ Добавить шаг</button>
+            <span class="spacer"></span>
+            <button class="btn danger" id="plStop" type="button" style="display:none">Стоп</button>
+            <button class="btn primary" id="plStart" type="button">Старт</button>
+          </div>
+          <div class="hint callout">Шаги переключаются по кругу; длительность 0 — стоять на шаге, пока не выключишь. Поддерживаются часы, погода, астрономия, события, финансы, сцены, статусы и сохранённые рисунки из «Пикселей». «Стоп» возвращает режим, который был до запуска плейлиста.</div>
+        </div>
+
+        <!-- EVENTS -->
+        <div class="pane" id="pane-events">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">События</div>
+              <div class="pane-sub">Обратный отсчёт до дат · несколько событий по очереди</div>
+            </div>
+          </div>
+          <div class="row ex-settings">
+            <div class="field"><label class="lbl micro" for="evFont">Шрифт</label><select id="evFont"></select></div>
+            <div class="field color-field"><label class="lbl micro" for="evColor">Цвет</label><input type="color" id="evColor" value="#ffb020"></div>
+            <div class="field"><label class="lbl micro" for="evDuration">Отсчёт, с (мин. 5)</label><input type="number" id="evDuration" min="5" max="60" value="5"></div>
+            <div class="field grow"><label class="lbl micro">Превью</label><div class="ex-mini"><img id="evPreviewImg" alt=""></div></div>
+          </div>
+          <div id="evList" class="ex-list"></div>
+          <div class="row ex-actions">
+            <button class="btn ghost" id="evAdd" type="button">+ Добавить событие</button>
+            <span class="spacer"></span>
+            <button class="btn danger" id="evStop" type="button" style="display:none">Стоп</button>
+            <button class="btn primary" id="evShow" type="button">Старт</button>
+          </div>
+          <div class="hint callout">События хранятся на сервере в <code>events.json</code>. Когда до события больше суток — показываются иконка с числом дней и название. В последние 24 часа включается <b>живой посекундный отсчёт ЧЧ:ММ:СС</b> рядом с иконкой. В момент наступления события запускаются <b>праздничный фейерверк и название события</b>; с галочкой <b>«Ежегодно»</b> после 24 часов салюта дата сама переносится на следующий год.</div>
+        </div>
+
+        <!-- REMINDERS -->
+        <div class="pane" id="pane-reminders">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Напоминания</div>
+              <div class="pane-sub">Всплывают поверх любого режима и возвращают его обратно</div>
+            </div>
+          </div>
+          <div class="row ex-settings">
+            <div class="field"><label class="lbl micro" for="remFont">Шрифт</label><select id="remFont"></select></div>
+            <div class="field grow"><label class="lbl micro">Превью</label><div class="ex-mini"><img id="remPreviewImg" alt=""></div></div>
+          </div>
+          <div id="remList" class="ex-list"></div>
+          <div class="row ex-actions">
+            <button class="btn ghost" id="remAdd" type="button">+ Добавить напоминание</button>
+            <span class="spacer"></span>
+            <span class="hint" id="remActiveText"></span>
+            <button class="btn" id="remDismiss" type="button" style="display:none">Готово</button>
+          </div>
+          <div class="hint callout">Расписание: ежедневно, по будням, один раз или каждые N минут в окне. Напоминание показывается заданное число секунд, затем прежний режим возвращается. Если панель была отключена — покажет при подключении, пока не прошло окно 5 минут.</div>
+        </div>
+
+        <!-- FINANCE -->
+        <div class="pane" id="pane-finance">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Финансы</div>
+              <div class="pane-sub">Курсы валют ЦБ РФ и крипта · карточки меняются по кругу</div>
+            </div>
+          </div>
+          <div class="row ex-settings">
+            <div class="field"><label class="lbl micro" for="finRotate">Смена карточки, с</label><input type="number" id="finRotate" min="2" max="60" value="5"></div>
+            <div class="field"><label class="lbl micro" for="finRefresh">Обновление данных, мин</label><input type="number" id="finRefresh" min="1" max="240" value="10"></div>
+            <div class="field grow"><label class="lbl micro">Статус</label><div class="hint" id="finStatus">—</div></div>
+          </div>
+          <div id="finList" class="ex-list"></div>
+          <div class="row ex-actions">
+            <span class="spacer"></span>
+            <button class="btn danger" id="finStop" type="button" style="display:none">Стоп</button>
+            <button class="btn" id="finSave" type="button">Сохранить</button>
+            <button class="btn primary" id="finShow" type="button">Старт</button>
+          </div>
+          <div class="hint callout">Валюта — ЦБ РФ, крипта — CoinGecko. Если источник недоступен, показывается последний известный курс. Проценты и стрелки — компактным пиксельным шрифтом, всё помещается в 64×16.</div>
+        </div>
+
+        <!-- ALARM -->
+        <div class="pane" id="pane-alarm">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Будильник / рассвет</div>
+              <div class="pane-sub">Плавный рассвет с анимацией · ночью экран гаснет</div>
+            </div>
+          </div>
+          <div class="row ex-settings">
+            <label class="sw"><input type="checkbox" id="alarmEnabled" checked>Будильники включены</label>
+            <label class="sw"><input type="checkbox" id="alarmNight" checked>Ночной режим</label>
+            <div class="field"><label class="lbl micro" for="alarmNightStart">Гасить с</label><input type="time" id="alarmNightStart" value="00:30"></div>
+            <div class="field"><label class="lbl micro" for="alarmNightEnd">до (если нет будильника)</label><input type="time" id="alarmNightEnd" value="07:00"></div>
+          </div>
+          <div id="alarmList" class="ex-list"></div>
+          <div class="row ex-actions">
+            <button class="btn ghost" id="alarmAdd" type="button">+ Добавить будильник</button>
+            <span class="spacer"></span>
+            <span class="hint" id="alarmActiveText"></span>
+            <button class="btn" id="alarmDismiss" type="button" style="display:none">Проснулся</button>
+            <button class="btn primary" id="alarmSave" type="button">Сохранить</button>
+          </div>
+          <div class="ex-alarm-preview" id="alarmPreview"></div>
+          <div class="hint callout">За выбранное время до будильника панель начинает разгораться (яркость 1 % → целевая) и показывает один из вариантов рассвета. В 00:30 экран гаснет; просыпается к началу рассвета или по напоминанию. При работе через ESP32‑шлюз (v2.6+) расписание будильников и ночного режима автоматически сохраняется в память шлюза и срабатывает автономно по NTP, даже если веб‑сервер или компьютер спит.</div>
+        </div>
+
+        <!-- PIXELS -->
+        <div class="pane" id="pane-pixels">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Пиксели</div>
+              <div class="pane-sub">Рисунок 64×16 · палитра 16 цветов, кисть 1–4 px и коллекция для Плейлиста</div>
+            </div>
+          </div>
+          <div class="pixel-frame"><canvas id="pixEdit" width="640" height="160" class="pix-edit"></canvas></div>
+          <div class="pix-palette-wrap">
+            <span class="lbl micro">Палитра (16 цветов)</span>
+            <div class="pix-palette" id="pixPalette" role="radiogroup" aria-label="Палитра 16 цветов"></div>
+          </div>
+          <div class="row pixel-toolbar">
+            <div class="field">
+              <span class="lbl micro">Кисть</span>
+              <div class="seg" id="brushSeg">
+                <button class="active" data-b="1" type="button">1</button><button data-b="2" type="button">2</button><button data-b="3" type="button">3</button><button data-b="4" type="button">4</button>
+              </div>
+            </div>
+            <label class="sw"><input type="checkbox" id="pixEraser">Ластик</label>
+            <input type="text" id="pixName" class="pix-name-input" maxlength="36" placeholder="Название рисунка">
+            <button class="btn" id="pixClear" type="button">Очистить</button>
+            <button class="btn" id="pixSave" type="button">Сохранить</button>
+            <button class="btn primary" id="pixShow" type="button">Старт</button>
+          </div>
+          <div class="pix-gallery-section">
+            <div class="pix-gallery-head">
+              <span class="lbl micro">Коллекция рисунков</span>
+              <span class="hint" id="pixGalleryCount">0 сохр.</span>
+            </div>
+            <div class="pix-gallery" id="pixGallery"></div>
+          </div>
+          <div class="hint callout">Выберите цвет из 16‑цветной палитры и рисуйте кликом или перетаскиванием. <b>«Сохранить»</b> добавляет рисунок в коллекцию на сервере (его можно выбрать шагом «Рисунок» во вкладке <b>«Плейлист»</b>), а <b>«Старт»</b> сразу выводит рисунок на панель.</div>
+        </div>
+
+        <!-- HOME ASSISTANT / MQTT / NOTIFY / SENSORS -->
+        <div class="pane" id="pane-ha">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Умный дом · Home Assistant и Вебхуки</div>
+              <div class="pane-sub">MQTT Auto‑Discovery, всплывающие уведомления поверх экрана и карточки датчиков дома</div>
+            </div>
+          </div>
+
+          <div class="settings-card gw-card">
+            <div class="gw-head">
+              <div class="lbl micro">Всплывающее уведомление (Webhook / MQTT)</div>
+              <span class="hint">POST /api/notify · поверх активного режима</span>
+            </div>
+            <div class="ha-notify-row">
+              <select id="haNotifyIcon" class="sm">
+                <option value="check">Готово (✓)</option>
+                <option value="bell">Колокол</option>
+                <option value="warn">Внимание (!)</option>
+                <option value="info">Инфо (i)</option>
+                <option value="print">3D‑принтер</option>
+                <option value="home">Дом</option>
+                <option value="bolt">Питание</option>
+                <option value="heart">Сердце</option>
+                <option value="none">Без иконки</option>
+              </select>
+              <input id="haNotifyText" type="text" class="grow" placeholder="Текст уведомления (например: Печать завершена!)" value="ГОТОВО!">
+              <input id="haNotifyColor" type="color" value="#30d158" title="Цвет иконки и текста">
+              <input id="haNotifyDur" type="number" min="3" max="120" value="8" style="width:74px" title="Длительность, сек">
+              <button class="btn primary" id="haNotifySend" type="button">Показать</button>
+              <button class="btn ghost" id="haNotifyDismiss" type="button">Скрыть</button>
+            </div>
+            <div class="hint" style="margin-top:8px">Пример вызова из любого скрипта / Home Assistant / Bambu: <code id="haNotifyCurl">curl -X POST http://&lt;host&gt;:8088/api/notify -H 'Content-Type: application/json' -d '{"text":"Печать завершена!","icon":"print","color":"00d4ff","duration":12}'</code></div>
+          </div>
+
+          <div class="settings-card gw-card">
+            <div class="gw-head">
+              <div class="lbl micro">Датчики дома (MQTT / HTTP · режим и шаг Плейлиста)</div>
+              <div class="row" style="gap:8px">
+                <label class="hint" style="margin:0">Смена, сек:</label>
+                <input id="sensRotate" type="number" min="3" max="60" value="6" style="width:66px">
+                <button class="btn" id="sensAdd" type="button">+ Карточка</button>
+              </div>
+            </div>
+            <div id="sensList" class="sens-list"></div>
+            <div class="row weather-actions" style="margin-top:12px">
+              <button class="btn" id="sensSave" type="button">Сохранить датчики</button>
+              <span class="spacer"></span>
+              <button class="btn danger" id="sensStop" type="button" style="display:none">Стоп</button>
+              <button class="btn primary" id="sensShow" type="button">Вывести на панель</button>
+            </div>
+          </div>
+
+          <div class="settings-card gw-card">
+            <div class="gw-head">
+              <div class="lbl micro">Home Assistant · MQTT Auto‑Discovery</div>
+              <div class="gw-state" id="mqttState"><span class="gw-dot" id="mqttDot"></span><span id="mqttStateText">Выключено</span></div>
+            </div>
+            <div class="mqtt-grid">
+              <label class="chk-row" style="grid-column:1/-1">
+                <input type="checkbox" id="mqttEnabled">
+                <span>Включить подключение к MQTT‑брокеру и автообнаружение в Home Assistant</span>
+              </label>
+              <div class="field"><label class="lbl micro" for="mqttHost">Хост MQTT‑брокера</label><input id="mqttHost" type="text" placeholder="192.168.1.10 или core-mosquitto" autocomplete="off"></div>
+              <div class="field"><label class="lbl micro" for="mqttPort">Порт</label><input id="mqttPort" type="number" min="1" max="65535" value="1883"></div>
+              <div class="field"><label class="lbl micro" for="mqttUser">Логин (опционально)</label><input id="mqttUser" type="text" autocomplete="off"></div>
+              <div class="field"><label class="lbl micro" for="mqttPass">Пароль (опционально)</label><input id="mqttPass" type="password" autocomplete="new-password" placeholder="Пусто, если без пароля"></div>
+              <div class="field"><label class="lbl micro" for="mqttPrefix">Префикс топиков kLed</label><input id="mqttPrefix" type="text" value="kled"></div>
+              <div class="field"><label class="lbl micro" for="mqttDisc">Префикс HA Discovery</label><input id="mqttDisc" type="text" value="homeassistant"></div>
+              <div class="field"><label class="lbl micro" for="mqttDevName">Имя устройства в HA</label><input id="mqttDevName" type="text" value="kLed Panel"></div>
+              <div class="field"><label class="lbl micro" for="mqttApiToken">API‑токен для /api/notify (опц.)</label><input id="mqttApiToken" type="password" autocomplete="new-password" placeholder="Пусто = без токена в LAN"></div>
+            </div>
+            <div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap">
+              <label class="chk-row"><input type="checkbox" id="mqttTls"><span>TLS (8883)</span></label>
+              <span class="hint" id="mqttHint" style="flex:1;margin:0"></span>
+              <button class="btn primary" id="mqttSave" type="button">Сохранить и подключить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS -->
+        <div class="pane" id="pane-settings">
+          <div class="pane-head">
+            <div>
+              <div class="pane-title">Настройки</div>
+              <div class="pane-sub">Часовой пояс для часов и RTC панели</div>
+            </div>
+          </div>
+          <div class="settings-card">
+            <div class="field">
+              <label class="lbl micro" for="tzSel">Часовой пояс</label>
+              <select id="tzSel"></select>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <div class="hint" id="tzNow" style="margin:0;flex:1">Текущее время: —</div>
+              <button class="btn primary" id="saveTz">Применить</button>
+            </div>
+          </div>
+          <div class="hint callout">Пояс используется для серверных стилей часов и синхронизируется с RTC панели. На обратный отсчёт таймера он не влияет.</div>
+
+          <div class="settings-card gw-card">
+            <div class="gw-head">
+              <div class="lbl micro">Шлюз BLE (ESP32)</div>
+              <div class="gw-state" id="gwState"><span class="gw-dot" id="gwDot"></span><span id="gwStateText">Проверка…</span></div>
+            </div>
+            <div class="gw-iprow">
+              <div class="field grow">
+                <label class="lbl micro" for="gwIpInput">IP шлюза в сети</label>
+                <input id="gwIpInput" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="Введите IP адрес шлюза">
+              </div>
+              <button class="btn primary" id="gwSaveIp" type="button">Сохранить</button>
+              <button class="btn" id="gwScanBtn" type="button">Найти панель</button>
+              <button class="btn ghost" id="gwOtaBtn" type="button" title="Обновить прошивку ESP32 по Wi‑Fi (.bin)">OTA .bin</button>
+              <input id="gwOtaFile" type="file" accept=".bin" style="display:none">
+            </div>
+            <div class="gw-grid">
+              <div class="gw-item"><span class="gw-k">Привязка к kLed</span><span class="gw-v" id="gwAdopted">—</span></div>
+              <div class="gw-item"><span class="gw-k">IP шлюза</span><span class="gw-v" id="gwIp">—</span></div>
+              <div class="gw-item"><span class="gw-k">Wi‑Fi сигнал</span><span class="gw-v" id="gwRssi">—</span></div>
+              <div class="gw-item"><span class="gw-k">BLE сигнал</span><span class="gw-v" id="gwBleRssi">—</span></div>
+              <div class="gw-item"><span class="gw-k">BLE панели</span><span class="gw-v" id="gwBle">—</span></div>
+              <div class="gw-item"><span class="gw-k">Авто‑будильник</span><span class="gw-v" id="gwAutoAlarm">—</span></div>
+              <div class="gw-item"><span class="gw-k">Прошивка</span><span class="gw-v" id="gwFw">—</span></div>
+              <div class="gw-item"><span class="gw-k">MAC шлюза</span><span class="gw-v" id="gwMac">—</span></div>
+            </div>
+            <div class="gw-panels" id="gwDevices" style="display:none"></div>
+            <div class="field" style="margin-top:12px">
+              <label class="lbl micro">Соединение с панелью</label>
+              <div class="seg gw-seg" id="gwSeg" role="group" aria-label="Транспорт">
+                <button type="button" data-transport="local">Локальный BLE</button>
+                <button type="button" data-transport="gateway">ESP32-шлюз</button>
+              </div>
+            </div>
+            <div class="hint" id="gwHint" style="margin-top:10px"></div>
+          </div>
+
+          <div class="settings-card gw-card webflash-card">
+            <div class="gw-head">
+              <div class="lbl micro">Прошивка ESP32 по USB из браузера (1 клик · Web Serial)</div>
+              <span class="hint" id="wfVerBadge">v2.8.0 · Improv Wi‑Fi</span>
+            </div>
+            <div class="hint" style="margin:0 0 12px 0">Подключите любую плату ESP32 USB‑кабелем к этому компьютеру, выберите профиль и нажмите «Прошить по USB» (Chrome / Edge / Brave). Установка Python и PlatformIO не требуется.</div>
+            <div class="wf-row">
+              <div class="field grow">
+                <label class="lbl micro" for="wfBoardSelect">Модель платы ESP32</label>
+                <select id="wfBoardSelect"></select>
+              </div>
+              <button class="btn primary" id="wfFlashBtn" type="button">Прошить по USB</button>
+              <button class="btn" id="wfImprovBtn" type="button" title="Передать SSID и пароль Wi‑Fi подключённой по USB плате">Настроить Wi‑Fi по USB</button>
+              <a class="btn ghost" id="wfDownloadLink" href="/api/gateway/webflash/esp32-headless/factory.bin" download>Скачать .bin</a>
+            </div>
+            <div id="wfProgressWrap" style="display:none;margin-top:12px">
+              <div class="lbl-row"><span class="hint" id="wfStatusText">Подготовка…</span><span class="val" id="wfPct">0 %</span></div>
+              <div class="progress"><div class="progress-fill" id="wfBar" style="width:0%"></div></div>
+            </div>
+            <div id="wfImprovBox" class="wf-improv-box" style="display:none">
+              <div class="lbl micro" style="margin-bottom:8px">Настройка Wi‑Fi шлюза по USB (Improv Serial · 2.4 ГГц)</div>
+              <div class="wf-row">
+                <select id="wfSsidList" class="grow"><option value="">Выберите найденную сеть 2.4 ГГц или впишите ниже…</option></select>
+                <button class="btn ghost" id="wfRescanWifi" type="button">Сканировать</button>
+              </div>
+              <div class="wf-row" style="margin-top:8px">
+                <input id="wfWifiSsid" type="text" class="grow" placeholder="SSID сети Wi‑Fi (2.4 ГГц)" autocomplete="off">
+                <input id="wfWifiPass" type="password" class="grow" placeholder="Пароль Wi‑Fi" autocomplete="off">
+                <button class="btn primary" id="wfSendWifiBtn" type="button">Подключить Wi‑Fi</button>
+              </div>
+            </div>
+            <div class="hint" id="wfSupportNote" style="margin-top:10px"></div>
+          </div>
+
+          <div class="settings-card gw-card backup-card">
+            <div class="gw-head">
+              <div class="lbl micro">Резервная копия (Экспорт / Импорт)</div>
+              <span class="hint" id="backupStatus">JSON · в 1 клик</span>
+            </div>
+            <div class="hint" style="margin:0 0 12px 0">Сохраняет и восстанавливает одним файлом все рисунки из коллекции «Пиксели», события, будильники, напоминания, плейлист, пресеты, выбранный город погоды и настройки панели.</div>
+            <div class="row backup-actions">
+              <button class="btn primary" id="backupExportBtn" type="button">Скачать бэкап (.json)</button>
+              <button class="btn" id="backupImportBtn" type="button">Восстановить из файла…</button>
+              <input type="file" id="backupImportFile" accept=".json,application/json" style="display:none">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <section class="log-card card">
+        <div class="card-head"><span>Журнал команд</span><span class="legend dim">LIVE</span></div>
+        <div class="log" id="log"></div>
+      </section>
+    </main>
+
+    <!-- right inspector: LED preview + power -->
+    <aside class="inspector">
+      <div class="card preview-card">
+        <div class="card-head"><span>Превью</span><span class="badge" id="modeCap">—</span></div>
+        <div class="bezel">
+          <div class="screen"><canvas id="led" width="640" height="160"></canvas></div>
+        </div>
+        <div class="power-strip power-row">
+          <div class="grow">
+            <div class="lbl-row"><span class="lbl micro">Питание панели</span><span class="val" id="powerVal">Включена</span></div>
+            <div class="hint" style="font-size:11px;line-height:1.35">Выключает только экран; режимы и таймеры продолжают работать</div>
+          </div>
+          <button class="btn power on" id="powerBtn" type="button">Выключить</button>
+        </div>
+        <div class="power-strip">
+          <div class="grow">
+            <div class="lbl-row"><label class="lbl micro" for="bright">Яркость</label><span class="val" id="brightVal">80 %</span></div>
+            <input type="range" id="bright" min="1" max="100" value="80">
+          </div>
+        </div>
+        <div class="power-strip speed-strip">
+          <div class="grow">
+            <div class="lbl-row"><label class="lbl micro" for="globalSpeed">Скорость</label><span class="val" id="globalSpeedVal">25</span></div>
+            <input type="range" id="globalSpeed" min="0" max="100" value="25">
+          </div>
+        </div>
+        <div class="power-strip orient-strip">
+          <div class="grow">
+            <div class="lbl-row"><span class="lbl micro">Ориентация</span><span class="val" id="flipVal">Обычная</span></div>
+            <div class="seg orient-seg" id="flipSeg" role="group" aria-label="Ориентация панели">
+              <button type="button" data-flip="1" class="active">Обычная</button>
+              <button type="button" data-flip="0">180°</button>
+            </div>
+          </div>
+        </div>
+        <div class="hint">Скорость и яркость — общие для всех режимов: текста, сцен и пресетов. «Обычная» — штатное подключение панели (кабель справа), «180°» — переворачивает изображение, если панель закреплена иначе. Настройка сохраняется и применяется при подключении. Пока панель подключена к мосту, приложение на телефоне к ней не подключится.</div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="foot">
+    <span class="legend dim">kLed · сборка __ASSET_VERSION__</span>
+    <span class="legend dim">Docker :8080 → BLE-мост :8765 → панель 64×16</span>
+  </footer>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/static/app.js?version=__ASSET_VERSION__"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/service-worker.js?version=__ASSET_VERSION__', { scope: '/' }).catch(function () {});
+    });
+  }
+</script>
+</body>
+</html>

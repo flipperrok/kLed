@@ -1,0 +1,1526 @@
+"""Extra kLed modes: events/countdowns, reminders, finance, alarms/sunrise and playlist storage."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import math
+import os
+import random
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, date
+from pathlib import Path
+from typing import Optional
+
+from PIL import Image, ImageDraw, ImageFont
+
+from . import clocks, fonts as kfonts, presets as scene_presets
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+FONT_DIR = BASE_DIR / "fonts"
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+W, H = 64, 16
+
+BLACK = (0, 0, 0)
+WHITE = (255, 255, 255)
+AMBER = (255, 176, 32)
+AMBER_L = (255, 214, 130)
+GREEN = (0, 255, 136)
+RED = (255, 80, 80)
+CYAN = (76, 201, 255)
+BLUE = (120, 160, 255)
+GOLD = (255, 200, 60)
+PINK = (255, 120, 180)
+GREY = (150, 158, 172)
+NAVY = (10, 14, 36)
+PURPLE = (140, 80, 220)
+ORANGE = (255, 130, 40)
+YELLOW = (255, 220, 110)
+
+FONT_OPTIONS = kfonts.FONT_OPTIONS
+_FONT_SPEC = {
+    "pixel": ("TerminusPixel14-Bold.ttf", 14),
+    "pixel_thin": ("TerminusPixel14-Medium.ttf", 14),
+    "arcade": ("PressStart2P-Regular.ttf", 16),
+    "bold": ("DejaVuSans-Bold.ttf", 14),
+    "regular": ("DejaVuSans.ttf", 14),
+}
+_font_cache: dict[tuple, ImageFont.FreeTypeFont] = {}
+
+
+def font_for(key: str, size: Optional[int] = None) -> ImageFont.FreeTypeFont:
+    key = kfonts.normalize_font(key)
+    fn, sz = _FONT_SPEC[key]
+    if size is not None:
+        sz = size
+    k = (key, sz)
+    if k not in _font_cache:
+        _font_cache[k] = ImageFont.truetype(str(FONT_DIR / fn), sz)
+    return _font_cache[k]
+
+
+EVENT_TITLE_SIZE = {"pixel": 16, "pixel_thin": 16, "arcade": 16, "bold": 16, "regular": 16}
+
+
+def event_title_mask(cfg: dict, title: str) -> Image.Image:
+    key = kfonts.normalize_font(cfg.get("font"))
+    return kfonts.render_strip_mask(title, size=EVENT_TITLE_SIZE.get(key, 16), font_key=key, panel_h=H)
+
+
+def micro_font(size: int = 10) -> ImageFont.FreeTypeFont:
+    k = ("__micro12", size)
+    if k not in _font_cache:
+        _font_cache[k] = ImageFont.truetype(str(FONT_DIR / "TerminusPixel12-Bold.ttf"), size)
+    return _font_cache[k]
+
+
+def _rgb(h: str, fallback=(255, 176, 32)) -> tuple[int, int, int]:
+    h = (h or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def _mix(a, b, k):
+    k = max(0.0, min(1.0, k))
+    return tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3))
+
+
+def _encode_gif(frames: list[Image.Image], interval_ms: int, n_colors: int = 16) -> bytes:
+    delay_cs = max(2, int(round(interval_ms / 10.0)))
+    pal = scene_presets.make_palette(frames, n_colors)
+    return scene_presets._encode_gif_raw(frames, delay_cs, pal, use_delta=False)
+
+
+def _encode_png(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _sprite_png(frames: list[Image.Image]) -> bytes:
+    sp = Image.new("RGB", (W * len(frames), H), BLACK)
+    for i, fr in enumerate(frames):
+        sp.paste(fr.convert("RGB"), (i * W, 0))
+    return _encode_png(sp)
+
+
+def _state_load(path: Path, default: dict) -> dict:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            out = dict(default)
+            out.update(raw)
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    return dict(default)
+
+
+def _state_save(path: Path, st: dict) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# =========================================================================== icons
+
+def _icon_14(kind: str, accent: Optional[tuple[int, int, int]] = None) -> Image.Image:
+    s = 14
+    im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    acc = accent or RED
+    acc_hi = _mix(acc, WHITE, 0.40)
+    if kind == "gift":
+        d.rectangle((1, 6, 12, 12), fill=acc + (255,))
+        d.rectangle((1, 6, 12, 6), fill=acc_hi + (255,))
+        d.rectangle((6, 5, 7, 12), fill=GOLD + (255,))
+        d.rectangle((5, 5, 8, 5), fill=GOLD + (255,))
+        d.rectangle((2, 2, 4, 4), fill=GOLD + (255,))
+        d.rectangle((9, 2, 11, 4), fill=GOLD + (255,))
+        d.point([(5, 4), (6, 4), (7, 4), (8, 4)], fill=GOLD + (255,))
+    elif kind == "cake":
+        d.rectangle((1, 8, 12, 12), fill=acc + (255,))
+        d.rectangle((2, 4, 11, 8), fill=acc_hi + (255,))
+        d.rectangle((4, 4, 5, 8), fill=(255, 110, 140, 255))
+        d.rectangle((8, 4, 9, 8), fill=(255, 110, 140, 255))
+        d.rectangle((6, 1, 7, 3), fill=CYAN + (255,))
+        d.point([(6, 0), (7, 0)], fill=YELLOW + (255,))
+        d.rectangle((1, 12, 12, 12), fill=(200, 90, 120, 255))
+    elif kind == "case":
+        acc_sh = _mix(acc, BLACK, 0.35)
+        acc_ri = _mix(acc, BLACK, 0.48)
+        # Telescopic pull handle (y=0..2, x=5..8, hollow center)
+        d.rectangle((5, 0, 8, 0), fill=(220, 226, 236, 255))
+        d.line([(5, 1), (5, 2)], fill=(150, 158, 172, 255))
+        d.line([(8, 1), (8, 2)], fill=(150, 158, 172, 255))
+        # Upright hardshell suitcase body (x=3..10, y=3..11) with beveled corners & vertical ribs
+        d.rectangle((4, 3, 9, 11), fill=acc + (255,))
+        d.rectangle((3, 4, 10, 10), fill=acc + (255,))
+        d.line([(4, 3), (9, 3)], fill=acc_hi + (255,))
+        d.point((3, 4), fill=acc_hi + (255,))
+        d.line([(10, 4), (10, 10)], fill=acc_sh + (255,))
+        d.line([(4, 11), (9, 11)], fill=acc_sh + (255,))
+        d.line([(5, 5), (5, 9)], fill=acc_ri + (255,))
+        d.line([(8, 5), (8, 9)], fill=acc_ri + (255,))
+        d.line([(6, 5), (6, 9)], fill=acc_hi + (255,))
+        # Two caster wheels under corners (x=4 and x=9, y=12..13)
+        for wx in (4, 9):
+            d.point((wx, 12), fill=(120, 128, 142, 255))
+            d.point((wx, 13), fill=(205, 212, 225, 255))
+    elif kind == "tree":
+        # 14x14 Christmas tree: gold star, three green tiers, ornaments, trunk
+        d.polygon([(7, 1), (10, 5), (4, 5)], fill=(30, 170, 90, 255))
+        d.polygon([(7, 4), (12, 9), (2, 9)], fill=(20, 140, 76, 255))
+        d.polygon([(7, 7), (13, 12), (1, 12)], fill=(16, 120, 66, 255))
+        d.line([(7, 2), (5, 5)], fill=(80, 220, 140, 255))
+        d.line([(7, 5), (4, 9)], fill=(80, 220, 140, 255))
+        d.line([(7, 8), (3, 12)], fill=(80, 220, 140, 255))
+        d.rectangle((6, 12, 8, 13), fill=(150, 94, 46, 255))
+        for (x, y) in ((7, 0), (6, 1), (8, 1), (7, 2)):
+            d.point((x, y), fill=GOLD + (255,))
+        for (x, y) in ((6, 6), (9, 8), (5, 10), (8, 10), (4, 11), (10, 11)):
+            d.point((x, y), fill=acc + (255,))
+    elif kind == "heart":
+        rows = [
+            "..##...##..",
+            ".####.####.",
+            "###########",
+            "###########",
+            ".#########.",
+            "..#######..",
+            "...#####...",
+            "....###....",
+            ".....#.....",
+        ]
+        for j, row in enumerate(rows):
+            for i, ch in enumerate(row):
+                if ch == "#":
+                    d.point((1 + i, 3 + j), fill=acc + (255,))
+    elif kind == "star":
+        d.polygon([(7, 1), (9, 5), (13, 6), (10, 9), (11, 13), (7, 11), (3, 13), (4, 9), (1, 6), (5, 5)], fill=acc + (255,))
+    else:  # balloon
+        d.ellipse((3, 1, 10, 8), fill=acc + (255,))
+        d.rectangle((6, 8, 7, 11), fill=GREY + (255,))
+        d.point([(7, 12), (6, 13)], fill=GREY + (255,))
+    return im
+
+
+def _icon_12_bell(shake: bool = False) -> Image.Image:
+    im = Image.new("RGBA", (12, 12), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    ox = 1 if shake else 0
+    d.rectangle((4 + ox, 2, 7 + ox, 8), fill=GOLD + (255,))
+    d.rectangle((3 + ox, 4, 8 + ox, 8), fill=GOLD + (255,))
+    d.rectangle((2 + ox, 8, 9 + ox, 9), fill=AMBER + (255,))
+    d.rectangle((5 + ox, 1, 6 + ox, 1), fill=AMBER + (255,))
+    d.rectangle((5 + ox, 10, 6 + ox, 10), fill=AMBER + (255,))
+    return im
+
+
+# =========================================================================== events
+
+EVENTS_FILE = DATA_DIR / "events.json"
+EVENT_ICONS = ["gift", "tree", "cake", "case", "heart", "star", "balloon"]
+EVENTS_DEFAULT = {
+    "active": False, "font": "pixel", "color": "ffb020", "duration": 5, "items": [],
+    "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False,
+}
+
+
+EVENT_SCROLL_SPEED = 20.0  # px/s — comfortable reading speed for long event titles
+EVENT_FRAME_MS = 100
+EVENT_FIREWORK_MS = 80
+EVENT_MIN_SCREEN_S = 5      # every event screen stays at least 5 seconds
+EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after target moment
+
+
+def load_events() -> dict:
+    st = _state_load(EVENTS_FILE, EVENTS_DEFAULT)
+    items = []
+    raw_items = st.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = []
+    for it in raw_items:
+        if not isinstance(it, dict) or not str(it.get("name") or "").strip():
+            continue
+        dt = str(it.get("date") or "").strip()
+        if len(dt) != 10:
+            continue
+        try:
+            date.fromisoformat(dt)
+        except ValueError:
+            continue
+        icon = it.get("icon") if it.get("icon") in EVENT_ICONS else "gift"
+        hh, mm = _hm(str(it.get("time") or "00:00"), (0, 0))
+        items.append({
+            "id": str(it.get("id") or f"ev{len(items)+1}"),
+            "name": str(it.get("name")).strip()[:40],
+            "date": dt,
+            "time": f"{hh:02d}:{mm:02d}",
+            "icon": icon,
+            "color": str(it.get("color") or "").strip().lstrip("#")[:6],
+            "yearly": bool(it.get("yearly", False)),
+        })
+    st["items"] = items
+    st["font"] = kfonts.normalize_font(st.get("font"))
+    st["color"] = str(st.get("color") or "ffb020").lstrip("#")[:6]
+    try:
+        st["duration"] = max(EVENT_MIN_SCREEN_S, min(60, int(st.get("duration", EVENT_MIN_SCREEN_S))))
+    except (TypeError, ValueError):
+        st["duration"] = EVENT_MIN_SCREEN_S
+    st["active"] = bool(st.get("active", False))
+    # rotation runtime (no wall-clock assumption: each event may last differently long)
+    if "idx" not in st:
+        st["idx"] = 0
+    try:
+        st["idx"] = max(0, int(st.get("idx") or 0))
+    except (TypeError, ValueError):
+        st["idx"] = 0
+    for k in ("shown_at", "last_attempt", "last_push"):
+        try:
+            st[k] = float(st.get(k) or 0)
+        except (TypeError, ValueError):
+            st[k] = 0.0
+    return st
+
+
+def save_events(st: dict) -> None:
+    _state_save(EVENTS_FILE, st)
+
+
+def _date_for_year(yr: int, month: int, day: int) -> date:
+    try:
+        return date(yr, month, day)
+    except ValueError:
+        return date(yr, 2, 28)
+
+
+def event_target_datetime(event: dict, now: datetime) -> datetime:
+    """Target date+time; when ``yearly`` is enabled, rolls to the next year right after 24 h of celebration."""
+    if not isinstance(now, datetime):
+        now = datetime.combine(now, datetime.min.time())
+    d = date.fromisoformat(event["date"])
+    h, m = _hm(str(event.get("time") or "00:00"), (0, 0))
+    if not event.get("yearly"):
+        return datetime(d.year, d.month, d.day, h, m)
+    start_yr = max(d.year, now.year - 1)
+    for yr in range(start_yr, now.year + 3):
+        cd = _date_for_year(yr, d.month, d.day)
+        cand = datetime(cd.year, cd.month, cd.day, h, m)
+        if (cand - now).total_seconds() >= -float(EVENT_CELEBRATE_S):
+            return cand
+    cd = _date_for_year(now.year + 1, d.month, d.day)
+    return datetime(cd.year, cd.month, cd.day, h, m)
+
+
+def sync_yearly_event_dates(st: dict, now: Optional[datetime] = None) -> bool:
+    """Advance stored YYYY-MM-DD of yearly events once their 24 h celebration has ended."""
+    now = now or datetime.now()
+    changed = False
+    for it in st.get("items") or []:
+        if not isinstance(it, dict) or not it.get("yearly"):
+            continue
+        try:
+            d = date.fromisoformat(it["date"])
+            if d.month == 2 and d.day == 29:
+                continue  # keep 02-29 intact so future leap years hit Feb 29
+            tgt = event_target_datetime(it, now).date()
+            if tgt != d:
+                it["date"] = tgt.isoformat()
+                changed = True
+        except Exception:  # noqa: BLE001
+            continue
+    if changed:
+        save_events(st)
+    return changed
+
+
+def event_target_date(event: dict, today) -> date:
+    return event_target_datetime(event, today if isinstance(today, datetime) else datetime.combine(today, datetime.min.time())).date()
+
+
+def event_seconds_left(event: dict, now: Optional[datetime] = None) -> float:
+    if now is None:
+        now = datetime.now()
+    elif not isinstance(now, datetime):
+        now = datetime.combine(now, datetime.min.time())
+    return (event_target_datetime(event, now) - now).total_seconds()
+
+
+def event_phase(event: dict, now: Optional[datetime] = None) -> tuple[str, int]:
+    """Classify event into ('days', N) | ('countdown', sec_left) | ('celebrate', sec_elapsed) | ('past', -days)."""
+    ds = event_seconds_left(event, now)
+    if ds >= 86400.0:
+        return ("days", int(ds // 86400))
+    if ds > 0.0:
+        return ("countdown", max(1, min(86399, int(math.ceil(ds)))))
+    if ds >= -float(EVENT_CELEBRATE_S):
+        return ("celebrate", max(0, int(-ds)))
+    return ("past", int(ds // 86400))
+
+
+def event_days_left(event: dict, now) -> int:
+    """Whole days remaining to the exact date+time target (0 when < 24h or celebrating)."""
+    ds = event_seconds_left(event, now)
+    if 0.0 <= ds < 86400.0:
+        return 0
+    if -float(EVENT_CELEBRATE_S) <= ds < 0.0:
+        return 0
+    return int(ds // 86400)
+
+
+def sorted_events(items, now: Optional[datetime] = None) -> list[dict]:
+    """Climax/celebrating & upcoming events first; truly past events after them (most recent first)."""
+    now = now or datetime.now()
+    def key(ev: dict):
+        try:
+            dt_target = event_target_datetime(ev, now)
+            ts = dt_target.timestamp()
+            ds = (dt_target - now).total_seconds()
+        except Exception:  # noqa: BLE001
+            return (3, 0.0)
+        # Climax window: final 60s of countdown or first 3 min of celebration -> top priority
+        if -180.0 <= ds <= 60.0:
+            return (0, abs(ds))
+        # Active 24h celebration window or upcoming future events
+        if ds >= -float(EVENT_CELEBRATE_S):
+            return (1, ts if ds > 0 else (now.timestamp() - ds * 0.001 - 1.0))
+        return (2, -ts)
+    return sorted([dict(e) for e in (items or [])], key=key)
+
+
+def _draw_center(d, text, font, fill, x0=0, width=W, yoff=0):
+    bb = d.textbbox((0, 0), text, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    x = x0 + (width - tw) // 2 - bb[0]
+    y = (H - th) / 2.0 - bb[1] + yoff
+    d.text((x, y), text, font=font, fill=fill)
+
+
+def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False) -> Image.Image:
+    img = Image.new("RGB", (W, H), BLACK)
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    ic = _icon_14(event.get("icon") or "gift", accent)
+    img.paste(ic, (1, 1), ic)
+    if days < 0:
+        txt = "ПРОШЛО"
+    elif days == 0 and target_today:
+        txt = "СЕГОДНЯ!"
+    else:
+        txt = f"{days} дн." if days % 10 not in (1,) or days % 100 == 11 else f"{days} день"
+    fkey = kfonts.normalize_font(cfg.get("font"))
+    mask = kfonts.fit_strip_mask(txt, font_key=fkey, max_w=47, panel_h=H, max_size=14)
+    if mask.width > 47 and fkey != "pixel":
+        mask = kfonts.fit_strip_mask(txt, font_key="pixel", max_w=47, panel_h=H, max_size=12)
+    x = 17 + max(0, (47 - mask.width) // 2)
+    kfonts.paste_strip(img, mask, x, accent, clip_x0=16, clip_x1=W)
+    return img
+
+
+def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.Image:
+    """Отсчёт А (< 24 h): exact same 14x14 event icon on left + live tabular HH:MM:SS on right."""
+    rem_sec = max(0, min(86399, int(rem_sec)))
+    img = Image.new("RGB", (W, H), BLACK)
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    ic = _icon_14(event.get("icon") or "gift", accent)
+    img.paste(ic, (1, 1), ic)
+
+    hh = rem_sec // 3600
+    mm = (rem_sec % 3600) // 60
+    ss = rem_sec % 60
+    hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
+    col = (255, 85, 70) if (1 <= rem_sec <= 3) else accent
+
+    t_min, _b_max, dig_w = clocks._strike_metrics(12)
+    colon_pad = 1
+    items: list[tuple[str, int, tuple[Image.Image, int] | None]] = []
+    for ch in hms:
+        if ch == ":":
+            items.append(("colon", 1 + colon_pad * 2, None))
+        else:
+            m, gt, _ = clocks._glyph_mask(12, ch)
+            items.append(("digit", dig_w, (m, gt)))
+    total = 0
+    gaps: list[int] = []
+    for i, (kind, iw, _) in enumerate(items):
+        total += iw
+        if i + 1 < len(items):
+            nk = items[i + 1][0]
+            g = 0 if (kind == "colon" or nk == "colon") else 1
+            gaps.append(g)
+            total += g
+    x0_box, w_box, y_top = 16, 48, 4
+    x = x0_box + (w_box - total) // 2
+    y_base = y_top - t_min
+    px = img.load()
+    for i, (kind, iw, data) in enumerate(items):
+        if kind == "digit" and data is not None:
+            m, gt = data
+            dx = x + (iw - m.width) // 2
+            img.paste(col, (dx, y_base + gt), m)
+        elif kind == "colon":
+            cx = x + colon_pad
+            if 0 <= cx < W:
+                px[cx, y_top + 2] = col
+                px[cx, y_top + 5] = col
+        x += iw + (gaps[i] if i < len(gaps) else 0)
+    return img
+
+
+_FW_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (255, 75, 100),   # ruby pink-red
+    (255, 210, 50),   # bright gold
+    (45, 245, 155),   # emerald
+    (60, 205, 255),   # electric cyan
+    (225, 110, 255),  # neon violet
+    (255, 140, 35),   # tangerine
+)
+_FW_ROCKETS: tuple[tuple[float, float, int, int, int, int, float], ...] = (
+    # (period_s, offset_s, cx, cy, col_idx, rays, r_max)
+    (1.76, 0.00, 12, 5, 0, 14, 9.0),
+    (1.76, 0.44, 52, 5, 1, 14, 9.5),
+    (1.76, 0.88, 32, 4, 3, 16, 10.0),
+    (1.76, 1.32, 22, 6, 2, 12, 8.5),
+    (1.76, 0.22, 43, 6, 4, 12, 8.5),
+    (1.76, 1.10, 8,  6, 5, 12, 8.0),
+    (1.76, 1.54, 56, 6, 0, 12, 8.0),
+)
+_SPARKLE_PTS: tuple[tuple[int, int], ...] = (
+    (2, 2), (5, 13), (61, 2), (58, 13), (10, 1), (53, 1),
+    (1, 8), (62, 8), (20, 1), (44, 1), (15, 14), (48, 14),
+)
+
+
+def _add_px(px, x: int, y: int, r: float, g: float, b: float) -> None:
+    if 0 <= x < W and 0 <= y < H:
+        c = px[x, y]
+        px[x, y] = (
+            min(255, c[0] + int(r)),
+            min(255, c[1] + int(g)),
+            min(255, c[2] + int(b)),
+        )
+
+
+def _draw_fireworks_frame(t_sec: float) -> Image.Image:
+    im = Image.new("RGB", (W, H), BLACK)
+    px = im.load()
+    for i, (period, offset, cx, cy, cidx, rays, r_max) in enumerate(_FW_ROCKETS):
+        cycle_n = int((t_sec + offset) // period)
+        local = ((t_sec + offset) % period) / period
+        col = _FW_PALETTE[(cidx + cycle_n) % len(_FW_PALETTE)]
+        col2 = _FW_PALETTE[(cidx + 2 + cycle_n) % len(_FW_PALETTE)]
+        if local < 0.20:
+            p = local / 0.20
+            ry = int(round(15.0 - p * (15 - cy)))
+            if 0 <= ry < H:
+                px[cx, ry] = (255, 250, 210)
+            _add_px(px, cx, ry + 1, col[0] * 0.85, col[1] * 0.85, col[2] * 0.85)
+            _add_px(px, cx, ry + 2, col[0] * 0.40, col[1] * 0.40, col[2] * 0.40)
+        elif local < 0.95:
+            p = (local - 0.20) / 0.75
+            ease = 1.0 - (1.0 - p) ** 2.2
+            fade = max(0.0, 1.0 - (p ** 1.55))
+            grav = p * p * 3.2
+            if p < 0.18:
+                _add_px(px, cx, cy, 255, 255, 240)
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    _add_px(px, cx + dx, cy + dy, col[0], col[1], col[2])
+            for k in range(rays):
+                ang = (k / float(rays)) * math.pi * 2.0 + i * 0.5
+                ring = 1.0 if (k % 2 == 0) else 0.58
+                c = col if (k % 2 == 0) else col2
+                dist = ease * r_max * ring
+                sx = int(round(cx + math.cos(ang) * dist * 1.18))
+                sy = int(round(cy + math.sin(ang) * dist * 0.86 + grav))
+                twk = 0.30 if (p > 0.52 and ((k + int(t_sec * 20)) % 3 == 0)) else 1.0
+                f = fade * twk
+                cr = (255 if p < 0.18 else c[0]) * f
+                cg = (248 if p < 0.18 else c[1]) * f
+                cb = (215 if p < 0.18 else c[2]) * f
+                _add_px(px, sx, sy, cr, cg, cb)
+                if ring == 1.0 and p < 0.65:
+                    tx = int(round(cx + math.cos(ang) * (dist * 0.78) * 1.18))
+                    ty = int(round(cy + math.sin(ang) * (dist * 0.78) * 0.86 + grav * 0.75))
+                    _add_px(px, tx, ty, c[0] * f * 0.45, c[1] * f * 0.45, c[2] * f * 0.45)
+    return im
+
+
+def _draw_sparkles_around_text(im: Image.Image, t_sec: float, mask: Image.Image, x_text: int) -> None:
+    mpx = mask.load()
+    mw, mh = mask.size
+    px = im.load()
+    for idx, (sx, sy) in enumerate(_SPARKLE_PTS):
+        # Keep a 2 px clear halo around every lit character pixel so text stays 100% readable.
+        blocked = False
+        for dy in range(-2, 3):
+            yy = sy + dy
+            if 0 <= yy < mh:
+                for dx in range(-2, 3):
+                    xx = sx + dx - x_text
+                    if 0 <= xx < mw and mpx[xx, yy]:
+                        blocked = True
+                        break
+            if blocked:
+                break
+        if blocked:
+            continue
+        s = math.sin(t_sec * 7.0 + idx * 1.6)
+        if s > 0.15:
+            k = (s - 0.15) / 0.85
+            c = _FW_PALETTE[idx % len(_FW_PALETTE)]
+            _add_px(px, sx, sy, c[0] * k, c[1] * k, c[2] * k)
+
+
+def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True) -> dict:
+    """Title-only GIF used after the live per-second '< 24h' countdown interval."""
+    title_s = event_title_duration(event, cfg)
+    frames = _event_title_frames(event, cfg, title_s)
+    if hold_tail and frames:
+        # Hold the final frame (lit title for short names, empty after scroll for long names)
+        # so the panel never flashes black before the next 1-second frame arrives.
+        frames = frames + [frames[-1]] * 6
+    gif = _encode_gif(frames, EVENT_FRAME_MS)
+    iv = EVENT_FRAME_MS
+    if len(gif) > 25500 and len(frames) > 4:
+        frames = frames[::2]
+        iv = EVENT_FRAME_MS * 2
+        gif = _encode_gif(frames, iv)
+    total_s = len(frames) * iv / 1000.0
+    return {
+        "gif": gif,
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": iv,
+        "total_s": total_s,
+        "label": f"событие «{event.get('name') or ''}»",
+    }
+
+
+def build_event_celebrate_media(event: dict, cfg: dict) -> dict:
+    """Салют 1 (event arrived!): full-screen fireworks bursts <-> crisp event title with sparkles."""
+    accent = _rgb(event.get("color") or cfg.get("color"), (255, 210, 60))
+    title = (event.get("name") or "").strip() or "Праздник!"
+    iv = EVENT_FIREWORK_MS
+
+    # Part 1: 44 frames (3.52 s) of seamless full-screen multi-rocket fireworks (2 * 1.76 s period)
+    n_fw = 44
+    frames: list[Image.Image] = [_draw_fireworks_frame(i * iv / 1000.0) for i in range(n_fw)]
+
+    # Part 2: Event title with shimmering edge sparkles — ALWAYS use the exact same full-size
+    # event_title_mask (never shrink font size to squeeze onto 1 line: if > 64 px, scroll it!).
+    title_mask = event_title_mask(cfg, title)
+    tw = title_mask.width
+    if tw <= W:
+        x_txt = (W - tw) // 2
+        n_txt = 44
+        for i in range(n_txt):
+            im = Image.new("RGB", (W, H), BLACK)
+            kfonts.paste_strip(im, title_mask, x_txt, accent)
+            _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_txt)
+            frames.append(im)
+    else:
+        scroll_s = max(4.0, round((W + tw) / EVENT_SCROLL_SPEED, 1))
+        n_txt = max(20, int(round(scroll_s * 1000.0 / iv)))
+        total_travel = W + tw
+        for i in range(n_txt):
+            frac = i / float(max(1, n_txt - 1))
+            x_left = int(round(W - total_travel * frac))
+            im = Image.new("RGB", (W, H), BLACK)
+            kfonts.paste_strip(im, title_mask, x_left, accent)
+            _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_left)
+            frames.append(im)
+
+    gif = _encode_gif(frames, iv, n_colors=32)
+    if len(gif) > 25500 and len(frames) > 8:
+        frames = frames[::2]
+        iv = iv * 2
+        gif = _encode_gif(frames, iv, n_colors=32)
+    if len(gif) > 25500:
+        gif = _encode_gif(frames, iv, n_colors=16)
+    total_s = len(frames) * iv / 1000.0
+    return {
+        "gif": gif,
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": iv,
+        "total_s": total_s,
+        "phase": "celebrate",
+        "label": f"событие «{title}» · салют!",
+    }
+
+
+def event_title_duration(event: dict, cfg: dict) -> float:
+    """Seconds for the title screen: >= 5 s, and for long titles the full scroll by text width."""
+    title = event.get("name") or ""
+    tw = event_title_mask(cfg, title).width
+    if tw <= W:
+        return float(EVENT_MIN_SCREEN_S)
+    return float(max(EVENT_MIN_SCREEN_S, round((W + tw) / EVENT_SCROLL_SPEED, 1)))
+
+
+def render_event_title_frame(event: dict, cfg: dict) -> Image.Image:
+    """Single centered 64x16 frame for an event title that fits on one line."""
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    title = event.get("name") or ""
+    mask = event_title_mask(cfg, title)
+    im = Image.new("RGB", (W, H), BLACK)
+    kfonts.paste_strip(im, mask, (W - mask.width) // 2, accent)
+    return im
+
+
+def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Image]:
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    title = event.get("name") or ""
+    mask = event_title_mask(cfg, title)
+    tw = mask.width
+    n = max(1, int(round(title_s * 1000 / EVENT_FRAME_MS)))
+    if tw <= W:
+        im = Image.new("RGB", (W, H), BLACK)
+        kfonts.paste_strip(im, mask, (W - tw) // 2, accent)
+        return [im] * n
+    # Smooth right-to-left scroll: enters from the right edge, crosses fully and exits left.
+    frames: list[Image.Image] = []
+    total_travel = W + tw
+    steps = max(2, n)
+    for i in range(n):
+        frac = i / float(steps - 1)
+        x_left = int(round(W - total_travel * frac))
+        im = Image.new("RGB", (W, H), BLACK)
+        kfonts.paste_strip(im, mask, x_left, accent)
+        frames.append(im)
+    return frames
+
+
+def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False) -> dict:
+    now = now or datetime.now()
+    phase, val = event_phase(event, now)
+    if phase == "celebrate":
+        return build_event_celebrate_media(event, cfg)
+    count_s = float(max(EVENT_MIN_SCREEN_S, min(60, int(cfg.get("duration", EVENT_MIN_SCREEN_S)))))
+    title_s = event_title_duration(event, cfg)
+    title_scrolls = event_title_mask(cfg, event.get("name") or "").width > W
+    if phase == "countdown":
+        # Preview/sprite GIF showing real per-second HH:MM:SS ticks followed by the event title.
+        secs = max(3, min(10, int(round(count_s))))
+        frames: list[Image.Image] = []
+        per_sec = max(1, int(round(1000 / EVENT_FRAME_MS)))
+        for s in range(secs):
+            fr = render_event_countdown_frame(event, cfg, max(1, val - s))
+            frames.extend([fr] * per_sec)
+        bframes = _event_title_frames(event, cfg, title_s)
+        frames += bframes
+        if title_scrolls:
+            frames += [Image.new("RGB", (W, H), BLACK)] * 4
+        gif = _encode_gif(frames, EVENT_FRAME_MS)
+        iv = EVENT_FRAME_MS
+        if len(gif) > 25500 and len(frames) > 8:
+            frames = frames[::2]
+            iv = EVENT_FRAME_MS * 2
+            gif = _encode_gif(frames, iv)
+        hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
+        return {
+            "gif": gif,
+            "sprite": _sprite_png(frames),
+            "frames": len(frames),
+            "interval_ms": iv,
+            "total_s": len(frames) * iv / 1000.0,
+            "count_s": count_s,
+            "title_s": title_s,
+            "days": 0,
+            "phase": "countdown",
+            "label": f"событие «{event['name']}» · {hh:02d}:{mm:02d}:{ss:02d}",
+        }
+
+    days = val
+    a = _event_days_frame(event, cfg, days, False)
+    n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
+    frames = [a] * n_count
+    bframes = _event_title_frames(event, cfg, title_s)
+    frames += bframes
+    # Hold the last title frame briefly ONLY when rotating across multiple events so BLE upload
+    # of the next event never wraps back to frame 0 — and NEVER flash black on 1-line titles!
+    tail_frames: list[Image.Image] = []
+    if multi and bframes:
+        tail_frames = ([Image.new("RGB", (W, H), BLACK)] * 6) if title_scrolls else ([bframes[-1]] * 6)
+    elif title_scrolls:
+        tail_frames = [Image.new("RGB", (W, H), BLACK)] * 4
+    frames += tail_frames
+    gif = _encode_gif(frames, EVENT_FRAME_MS)
+    if len(gif) > 25500 and len(bframes) > 2:
+        frames2 = [a] * max(1, n_count // 2) + bframes[::2] + tail_frames[::2]
+        gif = _encode_gif(frames2, EVENT_FRAME_MS * 2)
+        frames = frames2
+        total_s = len(frames2) * EVENT_FRAME_MS * 2 / 1000.0
+    else:
+        total_s = len(frames) * EVENT_FRAME_MS / 1000.0
+    sprite = _sprite_png(frames)
+    day_label = "прошло" if days < 0 else f"{days} дн."
+    return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": EVENT_FRAME_MS,
+            "total_s": total_s, "count_s": count_s, "title_s": title_s, "days": days,
+            "phase": phase, "label": f"событие «{event['name']}» · {day_label}"}
+
+
+# =========================================================================== reminders
+
+REMINDERS_FILE = DATA_DIR / "reminders.json"
+REMINDERS_DEFAULT = {"font": kfonts.DEFAULT_FONT, "items": []}
+
+
+def load_reminders() -> dict:
+    st = _state_load(REMINDERS_FILE, REMINDERS_DEFAULT)
+    global_font = kfonts.normalize_font(st.get("font"))
+    items = []
+    for it in st.get("items") if isinstance(st.get("items"), list) else []:
+        if not isinstance(it, dict):
+            continue
+        text = str(it.get("text") or "").strip()
+        if not text:
+            continue
+        repeat = it.get("repeat") if it.get("repeat") in ("once", "daily", "weekdays", "interval") else "daily"
+        item = {
+            "id": str(it.get("id") or f"rem{len(items)+1}"),
+            "text": text[:80],
+            "time": str(it.get("time") or "12:00")[:5],
+            "repeat": repeat,
+            "interval_min": max(15, min(720, int(it.get("interval_min", 120) or 120))),
+            "window_start": str(it.get("window_start") or "09:00")[:5],
+            "window_end": str(it.get("window_end") or "21:00")[:5],
+            "date": str(it.get("date") or "")[:10],
+            "color": str(it.get("color") or "ffb020").lstrip("#")[:6],
+            "duration": max(5, min(300, int(it.get("duration", 45) or 45))),
+            "font": kfonts.normalize_font(it.get("font") or global_font),
+            "enabled": bool(it.get("enabled", True)),
+            "last_fired": str(it.get("last_fired") or ""),
+        }
+        items.append(item)
+    st["font"] = global_font
+    st["items"] = items
+    return st
+
+
+def save_reminders(st: dict) -> None:
+    _state_save(REMINDERS_FILE, st)
+
+
+def _hm(s: str, fallback=(12, 0)) -> tuple[int, int]:
+    try:
+        h, m = s.split(":")
+        return max(0, min(23, int(h))), max(0, min(59, int(m)))
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def reminder_slot(item: dict, now: datetime) -> Optional[datetime]:
+    """Start of the most recent scheduled slot for this reminder (today)."""
+    repeat = item.get("repeat", "daily")
+    if repeat == "interval":
+        ws = now.replace(hour=_hm(item.get("window_start", "09:00"), (9, 0))[0],
+                         minute=_hm(item.get("window_start", "09:00"), (9, 0))[1], second=0, microsecond=0)
+        we = now.replace(hour=_hm(item.get("window_end", "21:00"), (21, 0))[0],
+                         minute=_hm(item.get("window_end", "21:00"), (21, 0))[1], second=0, microsecond=0)
+        if now < ws or now > we:
+            return None
+        step = max(15, int(item.get("interval_min", 120))) * 60
+        k = int((now - ws).total_seconds() // step)
+        return ws + timedelta(seconds=k * step)
+    h, m = _hm(item.get("time", "12:00"))
+    slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if repeat == "weekdays" and slot.weekday() >= 5:
+        return None
+    if repeat == "once":
+        d = item.get("date") or ""
+        if d and d != now.strftime("%Y-%m-%d"):
+            return None
+    return slot if slot <= now else None
+
+
+def reminder_due(item: dict, now: datetime, grace_s: int = 300) -> bool:
+    if not item.get("enabled", True):
+        return False
+    slot = reminder_slot(item, now)
+    if slot is None:
+        return False
+    key = slot.strftime("%Y-%m-%d %H:%M")
+    if item.get("last_fired") == key:
+        return False
+    return 0 <= (now - slot).total_seconds() <= grace_s
+
+
+def _reminder_mask(item: dict, default_font: str = kfonts.DEFAULT_FONT) -> Image.Image:
+    fkey = kfonts.normalize_font(item.get("font") or default_font)
+    rsize = 8 if fkey == "arcade" else 12
+    return kfonts.render_strip_mask(item.get("text") or "", size=rsize, font_key=fkey, panel_h=H)
+
+
+def _reminder_frame(item: dict, offset: int, shake: bool, default_font: str = kfonts.DEFAULT_FONT) -> Image.Image:
+    img = Image.new("RGB", (W, H), BLACK)
+    bell = _icon_12_bell(shake)
+    img.paste(bell, (1, 2), bell)
+    color = _rgb(item.get("color"), AMBER)
+    mask = _reminder_mask(item, default_font=default_font)
+    tw = mask.width
+    x0, rw = 15, 49
+    tx = (x0 + (rw - tw) // 2) if tw <= rw else (x0 - offset)
+    kfonts.paste_strip(img, mask, tx, color, clip_x0=x0, clip_x1=W)
+    return img
+
+
+def build_reminder_media(item: dict, default_font: str = kfonts.DEFAULT_FONT) -> dict:
+    text = item.get("text") or ""
+    tw = _reminder_mask(item, default_font=default_font).width
+    frames: list[Image.Image] = []
+    if tw <= 49:
+        for i in range(12):
+            frames.append(_reminder_frame(item, 0, (i % 4) < 2, default_font=default_font))
+    else:
+        for i in range(10):
+            frames.append(_reminder_frame(item, 0, (i % 4) < 2, default_font=default_font))
+        max_off = tw - 49 + 4
+        off = 0
+        while off < max_off:
+            for _ in range(2):
+                frames.append(_reminder_frame(item, off, (len(frames) // 4) % 2 == 0, default_font=default_font))
+            off += 2
+        for _ in range(8):
+            frames.append(_reminder_frame(item, max_off, True, default_font=default_font))
+    gif = _encode_gif(frames, 120)
+    return {"gif": gif, "sprite": _sprite_png(frames), "frames": len(frames),
+            "interval_ms": 120, "duration": int(item.get("duration", 45)),
+            "label": f"напоминание «{text[:18]}»"}
+
+
+# =========================================================================== finance
+
+FINANCE_FILE = DATA_DIR / "finance.json"
+FINANCE_CATALOG = [
+    {"id": "usd", "type": "currency", "code": "USD", "name": "USD / RUB", "enabled": True},
+    {"id": "eur", "type": "currency", "code": "EUR", "name": "EUR / RUB", "enabled": True},
+    {"id": "cny", "type": "currency", "code": "CNY", "name": "CNY / RUB", "enabled": False},
+    {"id": "gbp", "type": "currency", "code": "GBP", "name": "GBP / RUB", "enabled": False},
+    {"id": "btc", "type": "crypto", "code": "BTC", "name": "BTC / USD", "enabled": True, "cg": "bitcoin"},
+    {"id": "eth", "type": "crypto", "code": "ETH", "name": "ETH / USD", "enabled": False, "cg": "ethereum"},
+    {"id": "ton", "type": "crypto", "code": "TON", "name": "TON / USD", "enabled": False, "cg": "the-open-network"},
+    {"id": "sol", "type": "crypto", "code": "SOL", "name": "SOL / USD", "enabled": False, "cg": "solana"},
+]
+FINANCE_DEFAULT = {
+    "active": False, "rotate_s": 5, "refresh_min": 10, "items": [], "cache": {},
+    "started_at": 0, "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False,
+}
+
+
+def load_finance() -> dict:
+    st = _state_load(FINANCE_FILE, FINANCE_DEFAULT)
+    raw = {str(it.get("id")): it for it in (st.get("items") or []) if isinstance(it, dict)}
+    items = []
+    for cat in FINANCE_CATALOG:
+        c = dict(cat)
+        if cat["id"] in raw:
+            c["enabled"] = bool(raw[cat["id"]].get("enabled", cat["enabled"]))
+        items.append(c)
+    st["items"] = items
+    try:
+        st["rotate_s"] = max(2, min(60, int(st.get("rotate_s", 5))))
+    except (TypeError, ValueError):
+        st["rotate_s"] = 5
+    try:
+        st["refresh_min"] = max(1, min(240, int(st.get("refresh_min", 10))))
+    except (TypeError, ValueError):
+        st["refresh_min"] = 10
+    st["active"] = bool(st.get("active", False))
+    if not isinstance(st.get("cache"), dict):
+        st["cache"] = {}
+    return st
+
+
+def save_finance(st: dict) -> None:
+    _state_save(FINANCE_FILE, st)
+
+
+def _http_json(url: str, timeout: float = 10.0) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "kLed/0.6 (+finance)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _http_bytes(url: str, timeout: float = 10.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "kLed/0.6 (+finance)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+        return r.read()
+
+
+def _cbr_rates(day: date) -> dict[str, float]:
+    url = "https://www.cbr.ru/scripts/XML_daily.asp?date_req=" + day.strftime("%d/%m/%Y")
+    root = ET.fromstring(_http_bytes(url))
+    out = {}
+    for v in root.findall("Valute"):
+        code = (v.findtext("CharCode") or "").strip().upper()
+        val = (v.findtext("Value") or "0").replace(",", ".")
+        nom = (v.findtext("Nominal") or "1").replace(",", ".")
+        try:
+            out[code] = float(val) / float(nom)
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+    return out
+
+
+def _fetch_finance_sync(items: list[dict], prev_cache: dict) -> dict:
+    out = dict(prev_cache or {})
+    cur_items = [it for it in items if it.get("enabled")]
+    # currencies
+    cur_codes = [it["code"] for it in cur_items if it.get("type") == "currency"]
+    if cur_codes:
+        try:
+            today = date.today()
+            rates_now = _cbr_rates(today)
+            rates_prev = {}
+            for back in range(1, 6):
+                try:
+                    rates_prev = _cbr_rates(today - timedelta(days=back))
+                    if rates_prev:
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            for code in cur_codes:
+                if code in rates_now:
+                    price = rates_now[code]
+                    chg = None
+                    if code in rates_prev and rates_prev[code]:
+                        chg = (price / rates_prev[code] - 1.0) * 100.0
+                    out[code] = {"price": price, "change": chg}
+        except Exception:  # noqa: BLE001
+            pass
+    # crypto
+    crypto_ids = {it["cg"]: it["code"] for it in cur_items if it.get("type") == "crypto"}
+    if crypto_ids:
+        try:
+            qs = urllib.parse.urlencode({"ids": ",".join(crypto_ids), "vs_currencies": "usd", "include_24hr_change": "true"})
+            raw = _http_json("https://api.coingecko.com/api/v3/simple/price?" + qs)
+            for cg, code in crypto_ids.items():
+                d = raw.get(cg) or {}
+                if d.get("usd") is not None:
+                    out[code] = {"price": float(d["usd"]), "change": d.get("usd_24h_change")}
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+_finance_fetch_lock = threading.Lock()
+
+
+async def finance_rates(st: Optional[dict] = None, force: bool = False) -> tuple[dict, bool]:
+    """Return ({code: {price, change}}, stale). Refreshes at most every refresh_min minutes."""
+    st = st or load_finance()
+    cache = dict(st.get("cache") or {})
+    fetched_at = float(cache.get("fetched_at") or 0)
+    ttl = max(60, int(st.get("refresh_min", 10)) * 60)
+    now = time.time()
+    if not force and fetched_at and now - fetched_at < ttl and cache.get("rates"):
+        return cache.get("rates") or {}, False
+    try:
+        rates = await asyncio.to_thread(_fetch_finance_sync, st.get("items") or [], cache.get("rates") or {})
+        if not rates:
+            raise RuntimeError("no rates")
+        cache = {"fetched_at": now, "rates": rates}
+        st["cache"] = cache
+        save_finance(st)
+        return rates, False
+    except Exception:  # noqa: BLE001
+        rates = cache.get("rates") or {}
+        return rates, bool(rates)
+
+
+def _price_candidates(item: dict, value: float) -> list[str]:
+    """Compact price strings, most precise first, that fit the 64 px panel."""
+    v = float(value)
+    a = abs(v)
+    if item.get("type") == "crypto":
+        if a >= 1_000_000:
+            return [f"{v/1_000_000:.1f}M", f"{v/1_000_000:.0f}M"]
+        if a >= 10_000:
+            return [f"{v/1000:.1f}K", f"{v/1000:.0f}K", f"{v:.0f}"]
+        if a >= 1000:
+            return [f"{v:.0f}", f"{v/1000:.1f}K"]
+        return [f"{v:.2f}", f"{v:.1f}", f"{v:.0f}"]
+    if a >= 1000:
+        return [f"{v/1000:.1f}K", f"{v/1000:.0f}K", f"{v:.0f}"]
+    return [f"{v:.2f}", f"{v:.1f}", f"{v:.0f}"]
+
+
+def render_finance_frame(item: dict, price: Optional[float], change: Optional[float],
+                         stale: bool = False) -> Image.Image:
+    img = Image.new("RGB", (W, H), BLACK)
+    px = img.load()
+    d = ImageDraw.Draw(img)
+    mid = micro_font(12)
+    ticker = str(item.get("code") or "?")[:4]
+    tcol = CYAN if item.get("type") == "currency" else GOLD
+    bbt = d.textbbox((0, 0), ticker, font=mid)
+    d.text((1, -bbt[1]), ticker, font=mid, fill=tcol)
+    up = change is None or change >= 0
+    col = GREEN if up else RED
+    if change is None:
+        col = GREY
+        pts = [(x0, 11) for x0 in range(6, 13)]
+    else:
+        rows_up = ["...#...", "..###..", ".#####.", "#######"]
+        rows = rows_up if up else list(reversed(rows_up))
+        pts = []
+        for j, row in enumerate(rows):
+            for i, ch in enumerate(row):
+                if ch == "#":
+                    pts.append((6 + i, 10 + j))
+    for (x0, y0) in pts:
+        if 0 <= x0 < W and 0 <= y0 < H:
+            px[x0, y0] = col
+    # big price on the right: x >= 22, max width 41 (5 chars at 14 px fit)
+    if price is None:
+        txt, font = "--", font_for("pixel")
+    else:
+        cands = _price_candidates(item, float(price))
+        txt, font = None, None
+        for f in (font_for("pixel", 14), mid, micro_font(10)):
+            for cand in cands:
+                bb = d.textbbox((0, 0), cand, font=f)
+                if bb[2] - bb[0] <= 41:
+                    txt, font = cand, f
+                    break
+            if txt is not None:
+                break
+        if txt is None:
+            txt, font = cands[-1], micro_font(10)
+    bb = d.textbbox((0, 0), txt, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    x = W - tw - bb[0] - 1
+    y = (H - th) / 2.0 - bb[1] - 0.5
+    d.text((x, y), txt, font=font, fill=WHITE if not stale else AMBER_L)
+    return img
+
+
+def finance_label(item: dict, price: Optional[float], change: Optional[float]) -> str:
+    if price is None:
+        return f"финансы · {item.get('code')} · нет данных"
+    s = f"финансы · {item.get('name') or item.get('code')} · {_price_candidates(item, price)[0]}"
+    if change is not None:
+        s += " ▲" if change >= 0 else " ▼"
+    return s
+
+
+
+# =========================================================================== alarm
+
+ALARMS_FILE = DATA_DIR / "alarms.json"
+ALARM_ANIMATIONS = [
+    {"id": "horizon", "name": "Горизонт"},
+    {"id": "stars", "name": "Звёзды → рассвет"},
+    {"id": "sun_digits", "name": "Солнце + цифры"},
+    {"id": "waves", "name": "Волны"},
+]
+ALARM_ANIM_IDS = [a["id"] for a in ALARM_ANIMATIONS]
+ALARMS_DEFAULT = {
+    "enabled": True, "night_off": True, "night_start": "00:30", "night_end": "07:00",
+    "alarms": [{"id": "a1", "time": "07:00", "days": [1, 2, 3, 4, 5], "enabled": False,
+                "sunrise_min": 20, "animation": "sun_digits", "brightness": 70}],
+    "runtime": {"active_id": None, "phase": None, "started_at": 0, "last_step": -1,
+                "night_applied": False, "ring_until": 0, "alarm_fired_key": ""},
+}
+
+
+def load_alarms() -> dict:
+    st = _state_load(ALARMS_FILE, ALARMS_DEFAULT)
+    st["alarms"] = [a for a in (st.get("alarms") or []) if isinstance(a, dict)]
+    st["night_off"] = bool(st.get("night_off", True))
+    st["enabled"] = bool(st.get("enabled", True))
+    if not isinstance(st.get("runtime"), dict):
+        st["runtime"] = dict(ALARMS_DEFAULT["runtime"])
+    return st
+
+
+def save_alarms(st: dict) -> None:
+    _state_save(ALARMS_FILE, st)
+
+
+ALARM_FRAME_MS = 140
+ALARM_LOOP_FRAMES = 20
+
+
+def _draw_sunrise_sun(
+    px,
+    cx: int,
+    cy: int,
+    p: float,
+    anim_phase: float = 0.0,
+    ring: bool = False,
+    with_rays: bool = True,
+) -> None:
+    """Crisp 4-way mirror-symmetric pixel sun with smoothly shimmering cardinal & diagonal rays."""
+    p = max(0.0, min(1.0, float(p)))
+    small = (p < 0.30) and not ring
+    r2 = 5 if small else 10          # 5x5 round disc (3-5-5-5-3) -> 7x7 round disc (3-5-7-7-7-5-3)
+    rim2 = 10 if small else 17
+    disc_k = 1.0 if ring else min(1.0, 0.42 + 0.58 * p)
+    core_col = (255, 248, 196)
+    body_col = (255, 206, 68)
+    rim_col = (34, 16, 44)
+
+    for dy in range(-5, 6):
+        y = cy + dy
+        if not (0 <= y < H):
+            continue
+        for dx in range(-5, 6):
+            x = cx + dx
+            if not (0 <= x < W):
+                continue
+            d2 = dx * dx + dy * dy
+            if d2 <= 2:
+                px[x, y] = _mix(px[x, y], core_col, disc_k)
+            elif d2 <= r2:
+                px[x, y] = _mix(px[x, y], body_col, disc_k)
+            elif d2 <= rim2:
+                px[x, y] = _mix(px[x, y], rim_col, 0.55 * disc_k)
+
+    if not with_rays or (p < 0.32 and not ring):
+        return
+
+    rk = 1.0 if ring else min(1.0, (p - 0.32) / 0.52)
+    ang = anim_phase * math.pi * 2.0
+    w_card = 0.55 + 0.45 * math.sin(ang)
+    w_diag = 0.55 + 0.45 * math.sin(ang + math.pi)
+    ray_col = (255, 232, 130) if ring else (255, 205, 82)
+    d_inner = 4 if small else 5
+    d_outer = 5 if small else 6
+
+    # 4 cardinal rays (N, S, W, E) — exact integer mirror symmetry
+    for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+        x1, y1 = cx + dx * d_inner, cy + dy * d_inner
+        if 0 <= x1 < W and 0 <= y1 < H:
+            px[x1, y1] = _mix(px[x1, y1], ray_col, rk * (0.58 + 0.42 * w_card))
+        if (p >= 0.55 or ring) and w_card > 0.36:
+            x2, y2 = cx + dx * d_outer, cy + dy * d_outer
+            if 0 <= x2 < W and 0 <= y2 < H:
+                px[x2, y2] = _mix(px[x2, y2], ray_col, rk * w_card * (0.95 if ring else 0.78))
+
+    # 4 diagonal rays (NW, NE, SW, SE) — scaled by 1/sqrt(2) -> (±4, ±4) matches r=5..6 circle!
+    d_diag = 3 if small else 4
+    for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+        xd, yd = cx + dx * d_diag, cy + dy * d_diag
+        if 0 <= xd < W and 0 <= yd < H:
+            px[xd, yd] = _mix(px[xd, yd], ray_col, rk * (0.45 + 0.55 * w_diag))
+        if ring and w_diag > 0.72:
+            xd2, yd2 = cx + dx * (d_diag + 1), cy + dy * (d_diag + 1)
+            if 0 <= xd2 < W and 0 <= yd2 < H:
+                px[xd2, yd2] = _mix(px[xd2, yd2], (255, 245, 175), 0.72 * w_diag)
+
+
+def _draw_alarm_digits_14(
+    im: Image.Image,
+    time_text: str,
+    col: tuple[int, int, int],
+    colon_k: float = 1.0,
+    x0: int = 3,
+) -> None:
+    """Crisp 1-bit tabular TerminusPixel14-Bold HH:MM with subtle dark halo for sky contrast."""
+    s = (time_text or "07:00").strip()[:5]
+    t_min, _b_max, dig_w = clocks._strike_metrics(14)
+    y_top = 3
+    y_base = y_top - t_min
+    mask_full = Image.new("L", (W, H), 0)
+    colon_pts: list[tuple[int, int]] = []
+    x = x0
+    for idx, ch in enumerate(s):
+        if ch == ":":
+            cx = x + 1
+            for cy_dot in (y_top + 2, y_top + 3, y_top + 6, y_top + 7):
+                if 0 <= cx < W and 0 <= cy_dot < H:
+                    colon_pts.append((cx, cy_dot))
+            x += 3
+        else:
+            m, gt, _ = clocks._glyph_mask(14, ch)
+            dx = x + (dig_w - m.width) // 2
+            mask_full.paste(255, (dx, y_base + gt), m)
+            nxt = s[idx + 1] if (idx + 1) < len(s) else ""
+            x += dig_w + (0 if nxt == ":" else 1)
+
+    mpx = mask_full.load()
+    px = im.load()
+    colon_set = set(colon_pts)
+    # 4-connected dark contrast rim so warm digits stay crystal-clear over bright sunrise sky
+    for y in range(H):
+        for xx in range(min(W, x + 2)):
+            if mpx[xx, y] or (xx, y) in colon_set:
+                continue
+            near = False
+            for ddx, ddy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nx, ny = xx + ddx, y + ddy
+                if 0 <= nx < W and 0 <= ny < H and (mpx[nx, ny] or (nx, ny) in colon_set):
+                    near = True
+                    break
+            if near:
+                px[xx, y] = _mix(px[xx, y], (16, 8, 24), 0.62)
+
+    for y in range(H):
+        for xx in range(min(W, x + 2)):
+            if mpx[xx, y]:
+                px[xx, y] = col
+    ccol = _mix(px[colon_pts[0][0], colon_pts[0][1]] if colon_pts else BLACK, col, max(0.28, min(1.0, colon_k)))
+    for cx_dot, cy_dot in colon_pts:
+        px[cx_dot, cy_dot] = ccol
+
+
+def alarm_frame(
+    variant: str,
+    p: float,
+    time_text: str = "07:00",
+    anim_phase: float = 0.0,
+    ring: bool = False,
+) -> Image.Image:
+    p = 1.0 if ring else max(0.0, min(1.0, float(p)))
+    ang = anim_phase * math.pi * 2.0
+    im = Image.new("RGB", (W, H), BLACK)
+    px = im.load()
+    if variant == "horizon":
+        shimmer = 0.5 + 0.5 * math.sin(ang)
+        for y in range(H):
+            t = y / (H - 1)
+            base = _mix((6, 8, 24), (28, 18, 60), t)
+            warm = _mix((120, 28, 80), (255, 175, 64), t)
+            k = min(1.0, max(0.0, (p - 0.10) * 1.08) * (t ** 1.15) + (0.24 * p if t > 0.72 else 0.0))
+            col = _mix(base, warm, k)
+            for x in range(W):
+                px[x, y] = col
+        sy = int(round(14.0 - 6.0 * p))
+        _draw_sunrise_sun(px, 32, sy, p, anim_phase=anim_phase, ring=ring, with_rays=True)
+        for y in range(13, 16):
+            for x in range(W):
+                wave = 0.65 + 0.35 * math.sin(x * 0.24 - ang + (y - 13) * 1.1)
+                boost = p * wave * (0.85 + 0.15 * shimmer)
+                c = px[x, y]
+                px[x, y] = (
+                    min(255, int(c[0] + 115 * boost)),
+                    min(255, int(c[1] + 68 * boost)),
+                    min(255, int(c[2] + 22 * boost)),
+                )
+    elif variant == "sun_digits":
+        breath = 0.5 + 0.5 * math.sin(ang)
+        for y in range(H):
+            t = y / (H - 1)
+            night = _mix((6, 7, 22), (24, 15, 50), t)
+            warm = _mix((92, 24, 76), (255, 140, 52), t)
+            k = min(1.0, max(0.0, (p - 0.06) * 1.04) * (0.32 + 0.68 * t) * (0.93 + 0.07 * breath))
+            col = _mix(night, warm, k)
+            for x in range(W):
+                px[x, y] = col
+        # Crisp 4-way symmetric sun centered at x=51 (clear of HH:MM at x=3..35 and right edge x=63)
+        cy = int(round(14.0 - 6.0 * p))
+        _draw_sunrise_sun(px, 51, cy, p, anim_phase=anim_phase, ring=ring, with_rays=True)
+        if ring:
+            dcol = _mix((255, 200, 85), (255, 250, 210), breath)
+            colon_k = 0.45 + 0.55 * breath
+        else:
+            dcol = _mix((130, 78, 38), (255, 224, 125), p)
+            colon_k = 0.42 + 0.58 * breath
+        _draw_alarm_digits_14(im, time_text, dcol, colon_k=colon_k, x0=3)
+    elif variant == "waves":
+        for y in range(H):
+            t = y / (H - 1)
+            sky = _mix(
+                _mix((5, 7, 24), (30, 14, 52), t),
+                _mix((120, 40, 90), (255, 150, 70), t),
+                min(1.0, max(0.0, (p - 0.10)) * 0.98 * (0.4 + 0.6 * t)),
+            )
+            for x in range(W):
+                px[x, y] = sky
+        cy = int(round(13.0 - 6.0 * p))
+        _draw_sunrise_sun(px, 46, cy, p, anim_phase=anim_phase, ring=ring, with_rays=(p >= 0.45 or ring))
+        # Seamless rolling ocean waves (integer harmonic speeds 1, -1, 2 over 0..2pi loop)
+        for layer, (base, amp, harmonic, col_d, col_l) in enumerate((
+            (10.2, 1.25, 1, (10, 30, 70), (36, 102, 155)),
+            (12.1, 1.10, -1, (14, 24, 58), (160, 66, 96)),
+            (13.9, 0.85, 2, (8, 14, 40), (255, 148, 64)),
+        )):
+            for x in range(W):
+                yy = base + amp * math.sin(x * 0.26 + ang * harmonic + layer * 1.4)
+                iy = int(round(yy))
+                for y in range(max(0, iy), H):
+                    k = min(1.0, 0.18 + 0.82 * p)
+                    glint = 0.22 * p if (y == iy and abs(x - 46) <= 7 and ((x + int(anim_phase * 20)) % 3 == 0)) else 0.0
+                    c = _mix(col_d, col_l, min(1.0, (k if y == iy else k * 0.55) + glint))
+                    px[x, y] = _mix(px[x, y], c, 0.80 if layer < 2 else 0.65)
+    else:  # stars -> dawn
+        rnd = random.Random(7)
+        for y in range(H):
+            t = y / (H - 1)
+            night = _mix((4, 6, 22), (16, 18, 50), t)
+            dawn = _mix((40, 20, 80), (255, 124, 60), t)
+            k = max(0.0, (p - 0.22) / 0.78)
+            col = _mix(night, dawn, min(1.0, k * (0.35 + 0.65 * t)))
+            for x in range(W):
+                px[x, y] = col
+        stars = [(rnd.randrange(W), rnd.randrange(0, 10), rnd.random()) for _ in range(20)]
+        if p < 0.85:
+            fade = max(0.0, 1.0 - p * 1.18)
+            for idx, (sx, sy, ph0) in enumerate(stars):
+                if (sx + sy) % 2 == 0:
+                    twk = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(ang + idx * 1.3 + ph0 * 6.0))
+                    px[sx, sy] = _mix(px[sx, sy], (225, 235, 255), fade * twk)
+        if p < 0.68:
+            mf = max(0.0, (0.68 - p) / 0.68)
+            for y in range(8):
+                for x in range(7):
+                    if (x - 3) ** 2 + (y - 3) ** 2 <= 3.3 ** 2 and (x - 4.5) ** 2 + (y - 2.3) ** 2 > 2.7 ** 2:
+                        px[56 + x, 1 + y] = _mix(px[56 + x, 1 + y], (220, 228, 255), mf)
+        if p > 0.28 or ring:
+            q = 1.0 if ring else (p - 0.28) / 0.72
+            cy = int(round(14.0 - 6.0 * q))
+            _draw_sunrise_sun(px, 30, cy, q, anim_phase=anim_phase, ring=ring, with_rays=True)
+    return im
+
+
+def build_alarm_loop_media(
+    variant: str,
+    p: float,
+    time_text: str = "07:00",
+    ring: bool = False,
+) -> dict:
+    """Seamless 20-frame animated GIF + sprite for physical panel & web preview."""
+    if variant not in ALARM_ANIM_IDS:
+        variant = "sun_digits"
+    n = ALARM_LOOP_FRAMES
+    iv = ALARM_FRAME_MS
+    frames = [
+        alarm_frame(variant, p, time_text=time_text, anim_phase=(i / float(n)), ring=ring)
+        for i in range(n)
+    ]
+    gif = _encode_gif(frames, iv, n_colors=32)
+    if len(gif) > 25500:
+        gif = _encode_gif(frames, iv, n_colors=16)
+    return {
+        "gif": gif,
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": iv,
+        "variant": variant,
+    }
+
+
+def alarm_media(variant: str, time_text: str, sunrise_min: int, target_brightness: int) -> dict:
+    """Return 4 preview phases + final ring frame."""
+    if variant not in ALARM_ANIM_IDS:
+        variant = "sun_digits"
+    phases = [0.05, 0.35, 0.7, 1.0]
+    frames = [alarm_frame(variant, p, time_text) for p in phases]
+    return {"phases": frames, "final": frames[-1], "variant": variant,
+            "sunrise_min": sunrise_min, "brightness": target_brightness}
+
+
+# =========================================================================== playlist
+
+PLAYLIST_FILE = DATA_DIR / "playlist.json"
+PLAYLIST_STEP_TYPES = [
+    {"id": "clock", "name": "Часы"},
+    {"id": "weather", "name": "Погода"},
+    {"id": "astro", "name": "Астрономия"},
+    {"id": "eco", "name": "Экология"},
+    {"id": "sensors", "name": "Датчики дома"},
+    {"id": "events", "name": "События"},
+    {"id": "finance", "name": "Финансы"},
+    {"id": "scene", "name": "Сцена"},
+    {"id": "preset", "name": "Статус"},
+    {"id": "pixels", "name": "Рисунок"},
+]
+PLAYLIST_DEFAULT = {"active": False, "current": 0, "step_started_at": 0, "steps": [], "resume": None,
+                    "last_attempt": 0}
+
+
+def load_playlist() -> dict:
+    st = _state_load(PLAYLIST_FILE, PLAYLIST_DEFAULT)
+    steps = []
+    for s in st.get("steps") if isinstance(st.get("steps"), list) else []:
+        if not isinstance(s, dict):
+            continue
+        typ = s.get("type")
+        if typ not in [t["id"] for t in PLAYLIST_STEP_TYPES]:
+            continue
+        try:
+            dur = max(0, min(3600, int(s.get("duration", 10))))
+        except (TypeError, ValueError):
+            dur = 10
+        step = {"type": typ, "duration": dur}
+        if typ == "scene":
+            step["id"] = str(s.get("id") or "storm")
+        if typ == "preset":
+            step["id"] = s.get("id") if s.get("id") in ("busy", "call", "free") else "busy"
+        if typ == "pixels":
+            step["id"] = str(s.get("id") or "")
+        steps.append(step)
+    st["steps"] = steps
+    st["active"] = bool(st.get("active", False))
+    try:
+        st["current"] = max(0, int(st.get("current", 0)))
+    except (TypeError, ValueError):
+        st["current"] = 0
+    return st
+
+
+def save_playlist(st: dict) -> None:
+    _state_save(PLAYLIST_FILE, st)
+
+
+# =========================================================================== pixel art gallery
+
+PIXEL_GALLERY_FILE = DATA_DIR / "pixel_gallery.json"
+
+
+def _clean_pixels_map(raw_px) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(raw_px, dict):
+        return out
+    for k, v in raw_px.items():
+        if not isinstance(k, str) or "," not in k:
+            continue
+        parts = k.split(",", 1)
+        try:
+            x, y = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if not (0 <= x < W and 0 <= y < H):
+            continue
+        col = str(v or "").strip().lstrip("#").lower()
+        if len(col) == 3:
+            col = "".join(c * 2 for c in col)
+        if len(col) == 6 and all(c in "0123456789abcdef" for c in col):
+            out[f"{x},{y}"] = "#" + col
+    return out
+
+
+def load_pixel_gallery() -> dict:
+    st = _state_load(PIXEL_GALLERY_FILE, {"items": []})
+    items = []
+    for i, it in enumerate(st.get("items") if isinstance(st.get("items"), list) else []):
+        if not isinstance(it, dict):
+            continue
+        px = _clean_pixels_map(it.get("pixels"))
+        if not px:
+            continue
+        nm = str(it.get("name") or "").strip()[:36] or f"Рисунок {i + 1}"
+        items.append({
+            "id": str(it.get("id") or f"px_{i + 1}"),
+            "name": nm,
+            "pixels": px,
+            "count": len(px),
+            "updated_at": float(it.get("updated_at") or 0.0),
+        })
+    return {"items": items}
+
+
+def save_pixel_gallery(st: dict) -> None:
+    _state_save(PIXEL_GALLERY_FILE, {"items": st.get("items") or []})

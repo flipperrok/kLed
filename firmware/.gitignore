@@ -1,0 +1,3 @@
+.venv/
+kled_gateway/.pio/
+kled_gateway/include/secrets.h

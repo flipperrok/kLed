@@ -1,0 +1,79 @@
+{
+  "id": "/",
+  "name": "kLed — панель PixelJoy",
+  "short_name": "kLed",
+  "description": "Управление LED-панелью PixelJoy 64×16",
+  "lang": "ru",
+  "dir": "ltr",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "version": "__APP_VERSION__",
+  "asset_version": "__ASSET_VERSION__",
+  "categories": ["utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/static/icons/icon-192.png?version=__ASSET_VERSION__",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/icons/icon-512.png?version=__ASSET_VERSION__",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/icons/icon-maskable-512.png?version=__ASSET_VERSION__",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Сцены",
+      "short_name": "Сцены",
+      "description": "Анимации панели",
+      "url": "/#scenes",
+      "icons": [
+        {
+          "src": "/static/icons/icon-192.png?version=__ASSET_VERSION__",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Пресеты",
+      "short_name": "Пресеты",
+      "description": "ЗАНЯТ / ЗВОНОК / СВОБОДЕН / ПОМОДОРО",
+      "url": "/#presets",
+      "icons": [
+        {
+          "src": "/static/icons/icon-192.png?version=__ASSET_VERSION__",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Погода",
+      "short_name": "Погода",
+      "description": "Прогноз на текущий день по городу",
+      "url": "/#weather",
+      "icons": [
+        {
+          "src": "/static/icons/icon-192.png?version=__ASSET_VERSION__",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

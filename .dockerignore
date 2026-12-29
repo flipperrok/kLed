@@ -1,0 +1,15 @@
+.git
+.github
+data
+firmware
+flasher
+bridge/.venv
+bridge/__pycache__
+bridge/*.log
+bridge/bridge_state.json
+__pycache__
+**/__pycache__
+*.pyc
+.DS_Store
+README.md
+LICENSE

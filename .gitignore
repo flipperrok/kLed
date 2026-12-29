@@ -1,0 +1,8 @@
+data/
+__pycache__/
+*.pyc
+.DS_Store
+bridge/.venv/
+bridge/bridge.log
+bridge/bridge_state.json
+bridge/__pycache__/

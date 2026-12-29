@@ -1,0 +1,15 @@
+name: kled
+services:
+  web:
+    build: .
+    container_name: kled
+    restart: unless-stopped
+    ports:
+      - "${KLED_PORT:-8088}:8080"
+    environment:
+      BLE_BRIDGE_URL: embedded
+      DATA_DIR: /data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
