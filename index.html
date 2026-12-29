@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>kLed · Web‑прошивка ESP32 BLE‑шлюза</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12;
+      --card: #131720;
+      --recess: #0d1017;
+      --line: #232938;
+      --txt: #f2f4f8;
+      --sub: #98a2b3;
+      --acc: #0a84ff;
+      --ok: #30d158;
+      --err: #ff453a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 16px;
+      background: var(--bg);
+      color: var(--txt);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      justify-content: center;
+    }
+    .wrap { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 16px; }
+    .head { display: flex; justify-content: space-between; align-items: center; }
+    h1 { font-size: 22px; margin: 0; letter-spacing: -.015em; }
+    .ver { font-family: ui-monospace, monospace; font-size: 12px; color: var(--sub); background: var(--card); border: 1px solid var(--line); padding: 4px 10px; border-radius: 99px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .lbl { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--sub); font-weight: 600; }
+    select, input {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--recess);
+      color: var(--txt);
+      font-size: 14.5px;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: var(--acc); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button, a.btn {
+      cursor: pointer;
+      border: 1px solid var(--line);
+      background: #1b2130;
+      color: var(--txt);
+      font-size: 14px;
+      font-weight: 600;
+      padding: 11px 16px;
+      border-radius: 10px;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    button.pri { background: var(--acc); border-color: var(--acc); color: #fff; flex: 1; }
+    button:disabled { opacity: .55; cursor: default; }
+    .bar { height: 8px; border-radius: 99px; background: var(--recess); border: 1px solid var(--line); overflow: hidden; }
+    .fill { height: 100%; width: 0%; background: var(--acc); transition: width .15s; }
+    .hint { font-size: 13px; color: var(--sub); line-height: 1.48; }
+    .ok-box { padding: 12px; border-radius: 10px; background: rgba(48,209,88,.14); border: 1px solid rgba(48,209,88,.4); color: #8af7a5; font-size: 13.5px; display: none; }
+    code { font-family: ui-monospace, monospace; font-size: 12.5px; color: #d8e2ff; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <h1>kLed · Web‑прошивка ESP32</h1>
+      <span class="ver" id="verTag">v2.8.0 · Improv Wi‑Fi</span>
+    </div>
+
+    <div class="card">
+      <div class="hint">Подключите любую плату ESP32 / ESP32‑S3 / ESP32‑C3 USB‑кабелем к компьютеру, выберите профиль и нажмите <b>«Прошить по USB»</b> (Google Chrome, Edge, Brave или Opera).</div>
+      <div>
+        <div class="lbl" style="margin-bottom:6px">Модель платы</div>
+        <select id="boardSel"></select>
+      </div>
+      <div class="row">
+        <button class="pri" id="flashBtn" type="button">Прошить по USB</button>
+        <button id="wifiOnlyBtn" type="button">Настроить Wi‑Fi по USB</button>
+      </div>
+      <div id="progWrap" style="display:none">
+        <div class="row" style="justify-content:space-between;margin-bottom:6px">
+          <span class="hint" id="progTxt">Подготовка…</span>
+          <code id="progPct">0 %</code>
+        </div>
+        <div class="bar"><div class="fill" id="progBar"></div></div>
+      </div>
+    </div>
+
+    <div class="card" id="improvCard" style="display:none">
+      <div class="lbl">Подключение к домашнему Wi‑Fi (2.4 ГГц · Improv Serial)</div>
+      <div class="row">
+        <select id="ssidSel" style="flex:1"><option value="">Выберите найденную сеть 2.4 ГГц…</option></select>
+        <button id="scanBtn" type="button">Обновить</button>
+      </div>
+      <input id="ssidIn" type="text" placeholder="Название сети (SSID · 2.4 ГГц)" autocomplete="off">
+      <input id="passIn" type="password" placeholder="Пароль Wi‑Fi" autocomplete="off">
+      <button class="pri" id="saveWifiBtn" type="button">Подключить шлюз к Wi‑Fi</button>
+      <div class="ok-box" id="ipBox"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    let webBase = './web';
+    let catResp = await fetch('./web/firmware/catalog.json').catch(() => null);
+    if (!catResp || !catResp.ok) {
+      webBase = '../web';
+      catResp = await fetch('../web/firmware/catalog.json');
+    }
+    const cat = await catResp.json();
+    $('verTag').textContent = 'v' + (cat.fw_version || '2.8.0') + ' · Improv Wi‑Fi';
+    $('boardSel').innerHTML = (cat.boards || []).map((b) => `<option value="${b.file}">${b.name}</option>`).join('');
+
+    let activePort = null;
+    function setProg(txt, pct) {
+      $('progWrap').style.display = '';
+      if (txt != null) $('progTxt').textContent = txt;
+      if (pct != null) {
+        const p = Math.max(0, Math.min(100, Math.round(pct)));
+        $('progPct').textContent = p + ' %';
+        $('progBar').style.width = p + '%';
+      }
+    }
+    async function decompressGz(url) {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('Файл прошивки не найден: ' + url);
+      const ds = new DecompressionStream('gzip');
+      const stream = resp.body.pipeThrough(ds);
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    function buildImprov(cmd, pl) {
+      const data = new Uint8Array(2 + pl.length);
+      data[0] = cmd; data[1] = pl.length; data.set(pl, 2);
+      const out = new Uint8Array(9 + data.length + 2);
+      out.set([0x49, 0x4d, 0x50, 0x52, 0x4f, 0x56, 0x01, 0x03, data.length], 0);
+      out.set(data, 9);
+      let c = 0; for (let i = 0; i < 9 + data.length; i++) c = (c + out[i]) & 0xff;
+      out[9 + data.length] = c; out[9 + data.length + 1] = 0x0a;
+      return out;
+    }
+    async function improvCall(port, pkt, waitCmd, ms) {
+      const w = port.writable.getWriter(); await w.write(pkt); w.releaseLock();
+      const r = port.readable.getReader();
+      const dec = new TextDecoder();
+      let buf = new Uint8Array(0);
+      const out = [];
+      const end = Date.now() + (ms || 8000);
+      try {
+        while (Date.now() < end) {
+          const step = await Promise.race([r.read(), new Promise((res) => setTimeout(() => res({ t: 1 }), end - Date.now()))]);
+          if (step.t || step.done) break;
+          if (step.value) {
+            const m = new Uint8Array(buf.length + step.value.length);
+            m.set(buf, 0); m.set(step.value, buf.length); buf = m;
+          }
+          let i = 0;
+          while (i + 10 <= buf.length) {
+            if (buf[i] !== 0x49 || buf[i+1] !== 0x4d || buf[i+2] !== 0x50 || buf[i+6] !== 0x01) { i++; continue; }
+            const pt = buf[i+7], dl = buf[i+8];
+            if (i + 10 + dl > buf.length) break;
+            const pd = buf.slice(i + 9, i + 9 + dl);
+            i += 10 + dl;
+            if (pt === 0x02 && pd[0] !== 0 && waitCmd === 0x01) return { err: pd[0], out };
+            if (pt === 0x04 && pd[0] === waitCmd) {
+              const strs = []; let p = 2;
+              while (p < 2 + pd[1] && p < pd.length) { const l = pd[p++]; strs.push(dec.decode(pd.slice(p, p + l))); p += l; }
+              if (waitCmd === 0x05) { if (!strs.length) return { err: 0, out }; out.push(strs); }
+              else return { err: 0, out: [strs] };
+            }
+          }
+          if (i > 0) buf = buf.slice(i);
+        }
+      } finally { r.releaseLock(); }
+      return { err: 0, out };
+    }
+    async function openImprov(p) {
+      if (activePort) { try { await activePort.close(); } catch (e) {} }
+      activePort = p || await navigator.serial.requestPort();
+      await activePort.open({ baudRate: 115200 });
+      $('improvCard').style.display = '';
+      await scanWifi();
+    }
+    async function scanWifi() {
+      if (!activePort) return;
+      setProg('Сканирую сети Wi‑Fi 2.4 ГГц…', 100);
+      const r = await improvCall(activePort, buildImprov(0x05, new Uint8Array(0)), 0x05, 7500);
+      $('ssidSel').innerHTML = '<option value="">Выберите сеть 2.4 ГГц…</option>' +
+        r.out.map((s) => `<option value="${s[0]}">${s[0]} (${s[1]} дБм)</option>`).join('');
+      $('ssidSel').onchange = () => { if ($('ssidSel').value) $('ssidIn').value = $('ssidSel').value; };
+      setProg('Готово к подключению Wi‑Fi', 100);
+    }
+    $('scanBtn').onclick = scanWifi;
+    $('wifiOnlyBtn').onclick = () => openImprov(null);
+    $('saveWifiBtn').onclick = async () => {
+      const ssid = $('ssidIn').value.trim(), pass = $('passIn').value;
+      if (!ssid || !activePort) return;
+      const enc = new TextEncoder(), sb = enc.encode(ssid), pb = enc.encode(pass);
+      const pl = new Uint8Array(2 + sb.length + pb.length);
+      pl[0] = sb.length; pl.set(sb, 1); pl[1 + sb.length] = pb.length; pl.set(pb, 2 + sb.length);
+      setProg('Подключаю ESP32 к ' + ssid + '…', 100);
+      const res = await improvCall(activePort, buildImprov(0x01, pl), 0x01, 15000);
+      if (!res.err && res.out.length && res.out[0][0]) {
+        $('ipBox').style.display = 'block';
+        $('ipBox').innerHTML = `Готово! Шлюз в сети: <b>${res.out[0][0]}</b> — укажите этот IP в <b>kLed → Настройки → Шлюз BLE</b>.`;
+      } else {
+        alert('Не удалось подключиться к Wi‑Fi — проверьте пароль и диапазон 2.4 ГГц.');
+      }
+    };
+    $('flashBtn').onclick = async () => {
+      if (!('serial' in navigator)) { alert('Откройте страницу в Chrome или Edge по HTTPS / localhost.'); return; }
+      $('flashBtn').disabled = true;
+      let tr = null, port = null;
+      try {
+        setProg('Распаковываю образ прошивки…', 4);
+        const fw = await decompressGz(webBase + '/firmware/' + $('boardSel').value);
+        const mod = await import(webBase + '/vendor/esptool-js.js');
+        port = await navigator.serial.requestPort();
+        tr = new mod.Transport(port, false);
+        const loader = new mod.ESPLoader({ transport: tr, baudrate: 460800, romBaudrate: 115200, terminal: { clean(){}, writeLine(){}, write(){} } });
+        setProg('Подключаюсь к загрузчику ESP32…', 10);
+        const chip = await loader.main();
+        await loader.writeFlash({
+          fileArray: [{ data: loader.ui8ToBstr(fw), address: 0x0 }],
+          flashSize: 'keep', flashMode: 'keep', flashFreq: 'keep', eraseAll: false, compress: true,
+          reportProgress: (_i, w, t) => setProg('Запись прошивки (' + chip + ')…', 14 + (w / Math.max(1, t)) * 84),
+        });
+        await loader.hardReset();
+        await tr.disconnect(); tr = null;
+        setProg('Прошито! Открываю настройку Wi‑Fi…', 100);
+        await new Promise((r) => setTimeout(r, 1500));
+        await openImprov(port);
+      } catch (e) {
+        if (tr) try { await tr.disconnect(); } catch (_e) {}
+        setProg('Ошибка: ' + e.message, 0);
+      } finally {
+        $('flashBtn').disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>
