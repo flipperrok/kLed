@@ -728,10 +728,10 @@ def _lava(w: int, h: int, seed: int):
                 else:
                     col = (255, 250, 186)
                 px[x, y] = col
-        # tiny rising embers
+        # tiny rising embers (periodic over t=0..N-1: 24*2//3 == 16 == H wrap, x is pure sin(ph))
         for i in range(5):
-            x = (8 + i * 12 + t) % W
-            y = H - 1 - ((i * 4 + t) % H)
+            x = int(round(8 + i * 11 + 2.5 * math.sin(ph + i * 1.1))) % W
+            y = H - 1 - ((i * 3 + (t * 2) // 3) % H)
             if 0 <= x < W and 0 <= y < H and px[x, y][0] < 120:
                 px[x, y] = (150, 80, 40)
         frames.append(img)
@@ -739,7 +739,11 @@ def _lava(w: int, h: int, seed: int):
 
 
 def _nebula(w: int, h: int, seed: int):
-    """Seamless deep-space nebula: slowly flowing coloured gas clouds and twinkling stars."""
+    """Seamless deep-space nebula: slowly flowing coloured gas clouds and twinkling stars.
+
+    Every multiplier of ``ph`` is an exact integer (1, -1, 2) so frame N == frame 0
+    with zero discontinuity at the loop seam.
+    """
     W, H, N, TAU = w, h, 24, 2 * math.pi
     rnd = random.Random(seed + 99)
     stars = [(rnd.randrange(W), rnd.randrange(H), rnd.random() * TAU, rnd.choice((1, 2))) for _ in range(22)]
@@ -749,9 +753,9 @@ def _nebula(w: int, h: int, seed: int):
         img, px = _frame(W, H)
         for y in range(H):
             for x in range(W):
-                a = math.sin(x * 0.17 + ph + 1.7 * math.sin(y * 0.31 + ph * 0.5))
-                b = math.sin(y * 0.42 - ph * 0.7 + 1.4 * math.sin(x * 0.13 - ph * 0.3))
-                c = math.sin((x * 0.09 + y * 0.23) * 1.3 + ph * 0.6)
+                a = math.sin(x * 0.17 + ph + 1.7 * math.sin(y * 0.31 + ph))
+                b = math.sin(y * 0.42 - ph + 1.4 * math.sin(x * 0.13 - ph))
+                c = math.sin((x * 0.09 + y * 0.23) * 1.3 + 2.0 * ph)
                 f = max(0.0, min(1.0, (a * b * 0.55 + c * 0.35 + 1.0) / 2.0)) ** 1.75
                 if f < 0.18:
                     col = _mix3((3, 3, 12), (18, 8, 42), f / 0.18)
