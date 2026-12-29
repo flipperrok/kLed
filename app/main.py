@@ -45,7 +45,7 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.16.0"
 _ASSET_FILES = (
     "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
@@ -2699,6 +2699,7 @@ async def _push_weather(force: bool = False, fc: dict | None = None) -> bool:
         return False
     now = time.time()
     city = st["city"]
+    screen_sec = weather.clamp_screen_sec(st.get("screen_sec"))
     if fc is None:
         try:
             fc = await weather.get_forecast(city)
@@ -2708,7 +2709,7 @@ async def _push_weather(force: bool = False, fc: dict | None = None) -> bool:
             st["last_attempt"] = now
             weather.save_state(st)
             return False
-    key = weather.forecast_key(fc)
+    key = weather.forecast_key(fc) + "|" + str(round(screen_sec, 2))
     if not force and key == st.get("last_key"):
         return False
     if not force and now - float(st.get("last_attempt", 0)) < 0.8:
@@ -2717,13 +2718,14 @@ async def _push_weather(force: bool = False, fc: dict | None = None) -> bool:
         st = weather.load_state()
         if not st.get("active"):
             return False
-        key = weather.forecast_key(fc)
+        screen_sec = weather.clamp_screen_sec(st.get("screen_sec"))
+        key = weather.forecast_key(fc) + "|" + str(round(screen_sec, 2))
         if not force and key == st.get("last_key"):
             return False
         st["last_attempt"] = time.time()
         weather.save_state(st)
         try:
-            media = await asyncio.to_thread(weather.build_media, fc)
+            media = await asyncio.to_thread(weather.build_media, fc, screen_sec)
             await bridge.call("POST", "/gif",
                               files={"file": ("weather.gif", media["gif"], "image/gif")},
                               data={"speed": "600", "raw": "true"})
@@ -2761,7 +2763,8 @@ async def weather_search(q: str = ""):
 @app.get("/api/weather")
 async def weather_info():
     st = weather.load_state()
-    out = {"city": st["city"], "active": bool(st.get("active")), "forecast": None, "error": None}
+    out = {"city": st["city"], "active": bool(st.get("active")),
+           "screen_sec": weather.clamp_screen_sec(st.get("screen_sec")), "forecast": None, "error": None}
     try:
         out["forecast"] = await weather.get_forecast(st["city"])
     except weather.WeatherError as e:
@@ -2783,6 +2786,21 @@ async def weather_set_city(req: WeatherSettingsReq):
     if st.get("active"):
         pushed = await _push_weather(force=True)
     return {"ok": True, "city": city, "pushed": bool(pushed)}
+
+
+class ScreenSecReq(BaseModel):
+    screen_sec: float = Field(ge=2, le=120)
+
+
+@app.put("/api/weather/prefs")
+async def weather_set_prefs(req: ScreenSecReq):
+    st = weather.load_state()
+    st["screen_sec"] = weather.clamp_screen_sec(req.screen_sec)
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    weather.save_state(st)
+    pushed = await _push_weather(force=True) if st.get("active") else False
+    return {"ok": True, "screen_sec": st["screen_sec"], "pushed": bool(pushed)}
 
 
 @app.post("/api/weather/show")
@@ -2830,7 +2848,7 @@ async def weather_preview():
         fc = await weather.get_forecast(st["city"])
     except weather.WeatherError as e:
         raise HTTPException(502, f"weather unavailable: {e}")
-    media = await asyncio.to_thread(weather.build_media, fc)
+    media = await asyncio.to_thread(weather.build_media, fc, weather.clamp_screen_sec(st.get("screen_sec")))
     return Response(content=media["gif"], media_type="image/gif",
                     headers={"Cache-Control": "no-cache"})
 
@@ -2842,7 +2860,7 @@ async def weather_sprite():
         fc = await weather.get_forecast(st["city"])
     except weather.WeatherError as e:
         raise HTTPException(502, f"weather unavailable: {e}")
-    media = await asyncio.to_thread(weather.build_media, fc)
+    media = await asyncio.to_thread(weather.build_media, fc, weather.clamp_screen_sec(st.get("screen_sec")))
     return Response(content=media["sprite"], media_type="image/png",
                     headers={"X-Frames": str(media["frames"]),
                              "X-Interval": str(media["interval_ms"]),
@@ -2881,10 +2899,11 @@ async def _push_astro(force: bool = False) -> bool:
         return False
     city, tz_name = _astro_city_and_tz()
     now_dt = _now_local()
-    # Refresh key every 30 minutes (or whenever city / timezone / date changes)
+    # Refresh key every 30 minutes (or whenever city / timezone / date / screen interval changes)
     now = time.time()
     slot = int(now // 1800)
-    key = f"{city.get('lat')},{city.get('lon')}|{tz_name}|{now_dt.strftime('%Y-%m-%d')}|{slot}|{_ui_lang()}"
+    screen_sec = astro.clamp_screen_sec(st.get("screen_sec"))
+    key = f"{city.get('lat')},{city.get('lon')}|{tz_name}|{now_dt.strftime('%Y-%m-%d')}|{slot}|{_ui_lang()}|{screen_sec:.1f}"
     if not force and key == st.get("last_key"):
         return False
     if not force and (now - float(st.get("last_attempt") or 0)) < 1.0:
@@ -2893,7 +2912,7 @@ async def _push_astro(force: bool = False) -> bool:
     astro.save_state(st)
     async with _astro_lock:
         try:
-            media = await asyncio.to_thread(astro.build_media, city, tz_name, now_dt, _ui_lang())
+            media = await asyncio.to_thread(astro.build_media, city, tz_name, now_dt, _ui_lang(), screen_sec)
             await bridge.call("POST", "/gif",
                               files={"file": ("astro.gif", media["gif"], "image/gif")},
                               data={"speed": "600", "raw": "true"})
@@ -2913,7 +2932,19 @@ async def astro_get():
     city, tz_name = _astro_city_and_tz()
     st = astro.load_state()
     summary = await asyncio.to_thread(astro.get_summary, city, tz_name, _now_local(), _ui_lang())
-    return {"active": bool(st.get("active")), "tz": tz_name, "summary": summary}
+    return {"active": bool(st.get("active")), "tz": tz_name,
+            "screen_sec": astro.clamp_screen_sec(st.get("screen_sec")), "summary": summary}
+
+
+@app.put("/api/astro/prefs")
+async def astro_set_prefs(req: ScreenSecReq):
+    st = astro.load_state()
+    st["screen_sec"] = astro.clamp_screen_sec(req.screen_sec)
+    st["last_key"] = ""
+    st["last_attempt"] = 0
+    astro.save_state(st)
+    pushed = await _push_astro(force=True) if st.get("active") else False
+    return {"ok": True, "screen_sec": st["screen_sec"], "pushed": bool(pushed)}
 
 
 @app.post("/api/astro/show")
@@ -2946,14 +2977,16 @@ async def astro_moon_png():
 @app.get("/api/astro/preview")
 async def astro_preview():
     city, tz_name = _astro_city_and_tz()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang())
+    st = astro.load_state()
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(), astro.clamp_screen_sec(st.get("screen_sec")))
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/astro/sprite")
 async def astro_sprite():
     city, tz_name = _astro_city_and_tz()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang())
+    st = astro.load_state()
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(), astro.clamp_screen_sec(st.get("screen_sec")))
     return Response(
         content=media["sprite"],
         media_type="image/png",
@@ -5242,7 +5275,7 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
     if wst.get("active"):
         try:
             fc = await weather.get_forecast(wst["city"])
-            media = await asyncio.to_thread(weather.build_media, fc)
+            media = await asyncio.to_thread(weather.build_media, fc, weather.clamp_screen_sec(wst.get("screen_sec")))
             cur = fc.get("current") or {}
             label = f"погода · {wst['city'].get('name', '')} · {cur.get('condition', '')} {weather.fmt_temp(cur.get('temp'))}"
             return media["sprite"], media["frames"], media["interval_ms"], label
@@ -5251,7 +5284,7 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
     ast_mode = astro.load_state()
     if ast_mode.get("active"):
         city, tz_name = _astro_city_and_tz()
-        media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local())
+        media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(), astro.clamp_screen_sec(ast_mode.get("screen_sec")))
         return media["sprite"], media["frames"], media["interval_ms"], media["label"]
     eco_mode = eco.load_state()
     if eco_mode.get("active"):
@@ -5390,8 +5423,10 @@ async def backup_export():
         "data": {
             "settings": {k: sst.get(k) for k in ("tz", "brightness", "power", "speed", "flip", "lang")},
             "clock": {k: clk.get(k) for k in ("enabled", "style", "color", "h24")},
-            "weather": {"city": wst.get("city"), "active": bool(wst.get("active"))},
-            "astro": {"active": bool(ast_m.get("active"))},
+            "weather": {"city": wst.get("city"), "active": bool(wst.get("active")),
+                        "screen_sec": weather.clamp_screen_sec(wst.get("screen_sec"))},
+            "astro": {"active": bool(ast_m.get("active")),
+                      "screen_sec": astro.clamp_screen_sec(ast_m.get("screen_sec"))},
             "eco": {"active": bool(eco.load_state().get("active"))},
             "sensors": ha_mqtt.load_sensors(),
             "mqtt": ha_mqtt.load_mqtt_config(),
@@ -5484,6 +5519,8 @@ async def backup_import(file: UploadFile = File(...)):
             wst["city"] = data["weather"]["city"]
         if "active" in data["weather"]:
             wst["active"] = bool(data["weather"]["active"])
+        if data["weather"].get("screen_sec") is not None:
+            wst["screen_sec"] = weather.clamp_screen_sec(data["weather"].get("screen_sec"))
         wst["last_key"] = ""
         wst["last_attempt"] = 0
         weather.save_state(wst)
@@ -5492,6 +5529,8 @@ async def backup_import(file: UploadFile = File(...)):
         ast_m = astro.load_state()
         if "active" in data["astro"]:
             ast_m["active"] = bool(data["astro"]["active"])
+        if data["astro"].get("screen_sec") is not None:
+            ast_m["screen_sec"] = astro.clamp_screen_sec(data["astro"].get("screen_sec"))
         ast_m["last_key"] = ""
         ast_m["last_attempt"] = 0
         astro.save_state(ast_m)

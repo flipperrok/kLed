@@ -2089,7 +2089,29 @@
   // ---------------------------------------------------------------- weather
   let weatherCitiesLoaded = false;
   let weatherPreviewSeq = 0;
-  const weatherState = { cities: [], results: [], cityMap: {}, active: false, forecast: null, error: null, city: null, loadingSeq: 0 };
+  const weatherState = { cities: [], results: [], cityMap: {}, active: false, forecast: null, error: null, city: null, screen_sec: 8, loadingSeq: 0 };
+
+  function renderWeatherTiming() {
+    const val = Math.round((+weatherState.screen_sec || 8) * 10) / 10;
+    const inp = $('weatherScreenSec');
+    if (inp && document.activeElement !== inp) inp.value = String(val);
+    document.querySelectorAll('.timing-quick[data-timing="weather"] .al-day').forEach((b) => {
+      b.classList.toggle('on', Math.abs((+b.dataset.sec || 0) - val) < 0.05);
+    });
+  }
+  async function saveWeatherTiming(secRaw) {
+    const sec = Math.max(2, Math.min(120, Math.round((+secRaw || 8) * 10) / 10));
+    try {
+      const r = await api('/api/weather/prefs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ screen_sec: sec }) });
+      weatherState.screen_sec = (r && r.screen_sec != null) ? +r.screen_sec : sec;
+      renderWeatherTiming();
+      if ($('weatherIcon')) $('weatherIcon').src = '/api/weather/preview?t=' + Date.now();
+      const activeTab = document.querySelector('#tabs .tab.active');
+      if (activeTab && activeTab.dataset.t === 'weather') loadWeatherMainPreview();
+      toast('Интервал смены экранов сохранён');
+      addLog('weather screen ' + weatherState.screen_sec + ' s');
+    } catch (e) { toast(e.message, true); renderWeatherTiming(); }
+  }
 
   function fmtWeatherTemp(v) {
     if (v === null || v === undefined || isNaN(+v)) return '—';
@@ -2200,6 +2222,8 @@
       weatherState.forecast = info.forecast || null;
       weatherState.error = info.error || null;
       weatherState.city = info.city || null;
+      weatherState.screen_sec = info.screen_sec != null ? +info.screen_sec : 8;
+      renderWeatherTiming();
       weatherPopulateSelect(info.city);
       renderWeather();
       if (opts.loadMain !== false) {
@@ -2279,6 +2303,16 @@
       refreshModeStatus();
     } catch (e) { toast(e.message, true); }
   });
+  if ($('weatherScreenSec')) {
+    document.querySelectorAll('.timing-quick[data-timing="weather"] .al-day').forEach((b) => {
+      b.addEventListener('click', () => {
+        const sec = +b.dataset.sec || 8;
+        if ($('weatherScreenSec')) $('weatherScreenSec').value = String(sec);
+        saveWeatherTiming(sec);
+      });
+    });
+    $('weatherScreenSec').addEventListener('change', () => saveWeatherTiming($('weatherScreenSec').value));
+  }
   $('weatherRefresh').addEventListener('click', async () => {
     $('weatherRefresh').disabled = true;
     try {
@@ -2296,6 +2330,28 @@
   });
 
   // ---------------------------------------------------------------- astronomy & backup
+  const ASTRO_UI = { screen_sec: 8 };
+  function renderAstroTiming() {
+    const val = Math.round((+ASTRO_UI.screen_sec || 8) * 10) / 10;
+    const inp = $('astroScreenSec');
+    if (inp && document.activeElement !== inp) inp.value = String(val);
+    document.querySelectorAll('.timing-quick[data-timing="astro"] .al-day').forEach((b) => {
+      b.classList.toggle('on', Math.abs((+b.dataset.sec || 0) - val) < 0.05);
+    });
+  }
+  async function saveAstroTiming(secRaw) {
+    const sec = Math.max(2, Math.min(120, Math.round((+secRaw || 8) * 10) / 10));
+    try {
+      const r = await api('/api/astro/prefs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ screen_sec: sec }) });
+      ASTRO_UI.screen_sec = (r && r.screen_sec != null) ? +r.screen_sec : sec;
+      renderAstroTiming();
+      if ($('astroPreviewImg')) $('astroPreviewImg').src = '/api/astro/preview?t=' + Date.now();
+      const activeTab = document.querySelector('#tabs .tab.active');
+      if (activeTab && activeTab.dataset.t === 'astro') loadAstroMainPreview();
+      toast('Интервал смены экранов сохранён');
+      addLog('astro screen ' + ASTRO_UI.screen_sec + ' s');
+    } catch (e) { toast(e.message, true); renderAstroTiming(); }
+  }
   async function loadAstroMainPreview() {
     try {
       const r = await fetch('/api/astro/sprite?t=' + Date.now());
@@ -2325,6 +2381,8 @@
       const s = (r && r.summary) || {};
       const m = s.moon || {};
       const city = s.city || {};
+      ASTRO_UI.screen_sec = (r && r.screen_sec != null) ? +r.screen_sec : 8;
+      renderAstroTiming();
       if ($('astroCity')) $('astroCity').textContent = (city.name || 'Москва') + (city.country ? (' · ' + city.country) : '');
       if ($('astroMoonTitle')) $('astroMoonTitle').textContent = (m.name || 'Луна') + ' · ' + (m.illum != null ? m.illum : '—') + ' %';
       if ($('astroMoonSub')) $('astroMoonSub').textContent = 'Возраст Луны: ' + (m.age_days != null ? m.age_days : '—') + ' дн. из 29.5';
@@ -2353,6 +2411,16 @@
         refreshModeStatus();
       } catch (e) { toast(e.message, true); }
     });
+  }
+  if ($('astroScreenSec')) {
+    document.querySelectorAll('.timing-quick[data-timing="astro"] .al-day').forEach((b) => {
+      b.addEventListener('click', () => {
+        const sec = +b.dataset.sec || 8;
+        if ($('astroScreenSec')) $('astroScreenSec').value = String(sec);
+        saveAstroTiming(sec);
+      });
+    });
+    $('astroScreenSec').addEventListener('change', () => saveAstroTiming($('astroScreenSec').value));
   }
   if ($('astroStop')) {
     $('astroStop').addEventListener('click', async () => {

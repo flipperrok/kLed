@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.15.0
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.16.0
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,14 +168,14 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.15.0` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.16.0` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).
 - **Text** — up to 600 characters, auto mode (short text is centered, long text scrolls smoothly), rainbow, loop / once, and 10 server-side effects (blink, typewriter, slide, decode, scanline, wave, pulse, glitch, hue, reveal).
 - **Clocks** — 6 pixel styles with tabular `Terminus Pixel Bold` digits: *Minimal*, *With seconds*, *Day of week*, *Seconds + day*, *Analog*, *Day progress*.
-- **Weather** — Open‑Meteo forecast (90+ built-in cities plus search for any city worldwide, localized results), alternating current temperature and daily max/min screens with the same animated current-weather icon.
-- **Astronomy & daylight** — fully offline NOAA solar math for the city coordinates from Weather: sunrise/sunset (`↑ HH:MM / ↓ HH:MM`), daylight duration with daily gain/loss and a spherical `12×12` pixel Moon phase with illumination percentage.
+- **Weather** — Open‑Meteo forecast (90+ built-in cities plus search for any city worldwide, localized results), alternating current temperature and daily max/min screens with the same animated current-weather icon. **Screen interval is configurable in seconds** (quick presets 5 / 8 / 12 / 20 s + custom 2–120 s, default 8 s) and applies to both the preview and the panel GIF.
+- **Astronomy & daylight** — fully offline NOAA solar math for the city coordinates from Weather: sunrise/sunset (`↑ HH:MM / ↓ HH:MM`), daylight duration with daily gain/loss and a spherical `12×12` pixel Moon phase with illumination percentage. **Screen interval is configurable in seconds** (5 / 8 / 12 / 20 s quick presets + custom 2–120 s, default 8 s).
 - **Ecology, UV & magnetic field (`app/eco.py`)** — 3 rotating screens with no API keys (Open‑Meteo Air Quality + NOAA SWPC): `EAQI` air quality and `PM2.5`, UV index (`0..11+`) and planetary `Kp` index with a 9-segment geomagnetic storm bar (`G1–G5`).
 - **Home Assistant / MQTT Auto‑Discovery, webhooks & Home Sensors (`app/ha_mqtt.py`)** — a built-in async MQTT 3.1.1 client (no external libraries) registers the `kLed Panel` device in Home Assistant (power, brightness, active mode select, Wi‑Fi and BLE RSSI), accepts pop-up notifications over any active screen (`POST /api/notify` and MQTT topic `<prefix>/notify`) and shows up to 4 configurable room/outdoor sensor cards (also available as a Playlist step).
 - **One-click ESP32 flashing from the browser (`Web Serial` + `Improv Wi‑Fi Serial`)** — clean firmware `v2.8.2` images for all 5 board profiles are bundled into the container and flashed from the Settings tab with instant USB Wi‑Fi provisioning.

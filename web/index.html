@@ -276,6 +276,16 @@
             <select id="weatherCity"></select>
             <div class="hint" id="weatherSearchNote" style="margin-top:6px"></div>
           </div>
+          <div class="timing-row">
+            <span class="lbl micro">Смена экранов, сек</span>
+            <div class="timing-quick" data-timing="weather">
+              <button type="button" class="al-day" data-sec="5">5 с</button>
+              <button type="button" class="al-day" data-sec="8">8 с</button>
+              <button type="button" class="al-day" data-sec="12">12 с</button>
+              <button type="button" class="al-day" data-sec="20">20 с</button>
+            </div>
+            <label class="timing-custom"><input type="number" id="weatherScreenSec" min="2" max="120" step="1" value="8" inputmode="numeric"><span>сек</span></label>
+          </div>
           <div class="weather-today">
             <div class="weather-icon"><img id="weatherIcon" alt=""></div>
             <div class="weather-info">
@@ -291,7 +301,7 @@
             <button class="btn danger" id="weatherStop" type="button" style="display:none">Стоп</button>
             <button class="btn primary" id="weatherShow" type="button">Старт</button>
           </div>
-          <div class="hint callout">На панели два экрана чередуются каждые ~6.7 с: текущая температура и максимум/минимум на день. Иконки анимированные, прогноз обновляется автоматически раз в 30 минут; при отключении панели показывается «ОФФЛАЙН» на 1 %, при следующем подключении погода возвращается.</div>
+          <div class="hint callout">На панели два экрана чередуются с выбранным интервалом в секундах (по умолчанию 8 с): текущая температура и максимум/минимум на день. Иконки анимированные, прогноз обновляется автоматически раз в 30 минут; при отключении панели показывается «ОФФЛАЙН» на 1 %, при следующем подключении погода возвращается.</div>
         </div>
 
         <!-- ASTRO -->
@@ -319,13 +329,23 @@
               <div class="astro-stat"><span class="gw-k">Изменение за сутки</span><span class="astro-val" id="astroDelta">—</span></div>
             </div>
           </div>
+          <div class="timing-row">
+            <span class="lbl micro">Смена экранов, сек</span>
+            <div class="timing-quick" data-timing="astro">
+              <button type="button" class="al-day" data-sec="5">5 с</button>
+              <button type="button" class="al-day" data-sec="8">8 с</button>
+              <button type="button" class="al-day" data-sec="12">12 с</button>
+              <button type="button" class="al-day" data-sec="20">20 с</button>
+            </div>
+            <label class="timing-custom"><input type="number" id="astroScreenSec" min="2" max="120" step="1" value="8" inputmode="numeric"><span>сек</span></label>
+          </div>
           <div class="row weather-actions">
             <span class="weather-updated" id="astroNote">Рассчитывается автономно по координатам города без внешних API</span>
             <span class="spacer"></span>
             <button class="btn danger" id="astroStop" type="button" style="display:none">Стоп</button>
             <button class="btn primary" id="astroShow" type="button">Старт</button>
           </div>
-          <div class="hint callout">На панели три экрана плавно сменяются каждые ~4.5 с: <b>восход и закат</b> (<code>↑ ЧЧ:ММ / ↓ ЧЧ:ММ</code>), <b>длина светового дня и суточная прибавка</b> (<code>07ч01м / +3 мин</code>) и <b>пиксельная фаза Луны 12×12</b> с процентом освещённости. Также доступна шагом «Астрономия» во вкладке <b>«Плейлист»</b>.</div>
+          <div class="hint callout">На панели три экрана плавно сменяются с выбранным интервалом в секундах (по умолчанию 8 с): <b>восход и закат</b> (<code>↑ ЧЧ:ММ / ↓ ЧЧ:ММ</code>), <b>длина светового дня и суточная прибавка</b> (<code>07ч01м / +3 мин</code>) и <b>пиксельная фаза Луны 12×12</b> с процентом освещённости. Также доступна шагом «Астрономия» во вкладке <b>«Плейлист»</b>.</div>
         </div>
 
         <!-- ECO (AQI / UV / KP) -->

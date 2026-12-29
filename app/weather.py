@@ -30,10 +30,13 @@ FONT_RANGE_PATH = BASE_DIR / "fonts" / "TerminusPixel12-Bold.ttf"
 W, H = 64, 16
 FRAME_MS = 140
 ICON_PHASES = 16
-SCREEN_CYCLES = 3                       # 3 icon loops per screen = 6.72 s (fits "every 6-8 s")
+SCREEN_CYCLES = 3
 SCREEN_FRAMES = ICON_PHASES * SCREEN_CYCLES
 TOTAL_FRAMES = SCREEN_FRAMES * 2
 DURATION_S = TOTAL_FRAMES * FRAME_MS / 1000.0
+DEFAULT_SCREEN_SEC = 8.0
+MIN_SCREEN_SEC = 2.0
+MAX_SCREEN_SEC = 120.0
 CACHE_TTL = 30 * 60
 ERROR_RETRY_S = 60
 
@@ -183,9 +186,19 @@ def make_city(city_id: Optional[str] = None, name: Optional[str] = None,
 
 # --------------------------------------------------------------------------- state
 
+def clamp_screen_sec(v) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return DEFAULT_SCREEN_SEC
+    if x <= 0:
+        return DEFAULT_SCREEN_SEC
+    return round(max(MIN_SCREEN_SEC, min(MAX_SCREEN_SEC, x)), 1)
+
+
 def _default_state() -> dict:
-    return {"city": dict(DEFAULT_CITY), "active": False, "last_key": "", "last_attempt": 0,
-            "last_push": 0, "was_connected": False}
+    return {"city": dict(DEFAULT_CITY), "active": False, "screen_sec": DEFAULT_SCREEN_SEC,
+            "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False}
 
 
 def load_state() -> dict:
@@ -208,6 +221,7 @@ def load_state() -> dict:
         if city.get("admin1"):
             st["city"]["admin1"] = str(city["admin1"])
     st["active"] = bool(raw.get("active", False))
+    st["screen_sec"] = clamp_screen_sec(raw.get("screen_sec"))
     st["last_key"] = str(raw.get("last_key") or "")
     for k in ("last_attempt", "last_push"):
         try:
@@ -836,8 +850,8 @@ _media_cache: dict[tuple, dict] = {}
 _media_lock = threading.Lock()
 
 
-def build_media(fc: Optional[dict]) -> dict:
-    """Build the alternating GIF + preview sprite for a forecast (cached by its key)."""
+def build_media(fc: Optional[dict], screen_sec: Optional[float] = None) -> dict:
+    """Build the alternating GIF + preview sprite for a forecast (cached by forecast + screen interval)."""
     cur = (fc or {}).get("current") or {}
     day = (fc or {}).get("daily") or {}
     # Both Screen A (current temp) and Screen B (today's max/min) show the exact same
@@ -845,16 +859,18 @@ def build_media(fc: Optional[dict]) -> dict:
     icon = cur.get("icon") or day.get("icon") or "unknown"
     temp_text = fmt_temp(cur.get("temp"))
     segs = _range_segs(day.get("tmax"), day.get("tmin"))
-    key = (icon, temp_text, tuple(segs))
+    sec = clamp_screen_sec(screen_sec)
+    per_screen = max(4, int(round(sec * 1000.0 / FRAME_MS)))
+    key = (icon, temp_text, tuple(segs), per_screen)
     with _media_lock:
         hit = _media_cache.get(key)
         if hit is not None:
             return hit
     frames: list[Image.Image] = []
-    for i in range(SCREEN_FRAMES):
+    for i in range(per_screen):
         frames.append(_render_frame(icon, i % ICON_PHASES, temp_text=temp_text))
-    for i in range(SCREEN_FRAMES):
-        frames.append(_render_frame(icon, (SCREEN_FRAMES + i) % ICON_PHASES, range_segs=segs))
+    for i in range(per_screen):
+        frames.append(_render_frame(icon, (per_screen + i) % ICON_PHASES, range_segs=segs))
     delay_cs = max(2, int(round(FRAME_MS / 10.0)))
     gif = scene_presets._encode_gif_raw(frames, delay_cs, PALETTE, use_delta=False)
     sprite = Image.new("RGB", (W * len(frames), H), BLACK)
@@ -862,9 +878,10 @@ def build_media(fc: Optional[dict]) -> dict:
         sprite.paste(fr, (i * W, 0))
     buf = io.BytesIO()
     sprite.save(buf, "PNG")
+    screen_s = per_screen * FRAME_MS / 1000.0
     media = {"gif": gif, "sprite": buf.getvalue(), "frames": len(frames),
-             "interval_ms": FRAME_MS, "frame_ms": FRAME_MS, "duration_s": DURATION_S,
-             "screen_s": SCREEN_FRAMES * FRAME_MS / 1000.0,
+             "interval_ms": FRAME_MS, "frame_ms": FRAME_MS, "duration_s": screen_s * 2,
+             "screen_s": screen_s, "screen_sec": sec,
              "temp": temp_text, "range": [s for s, _ in segs]}
     with _media_lock:
         if len(_media_cache) > 24:

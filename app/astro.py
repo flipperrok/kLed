@@ -25,7 +25,20 @@ from . import presets as scene_presets
 
 W, H = 64, 16
 FRAME_MS = 140
-SCREEN_FRAMES = 32  # 32 * 140 ms = 4.48 s per screen (3 screens = 13.44 s loop)
+SCREEN_FRAMES = 32  # legacy default (4.48 s per screen)
+DEFAULT_SCREEN_SEC = 8.0
+MIN_SCREEN_SEC = 2.0
+MAX_SCREEN_SEC = 120.0
+
+
+def clamp_screen_sec(v) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return DEFAULT_SCREEN_SEC
+    if x <= 0:
+        return DEFAULT_SCREEN_SEC
+    return round(max(MIN_SCREEN_SEC, min(MAX_SCREEN_SEC, x)), 1)
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 STATE_FILE = DATA_DIR / "astro.json"
 
@@ -121,7 +134,8 @@ def load_state() -> dict:
             raw = {}
     except Exception:  # noqa: BLE001
         raw = {}
-    out = {"active": bool(raw.get("active", False)), "last_key": str(raw.get("last_key") or "")}
+    out = {"active": bool(raw.get("active", False)), "screen_sec": clamp_screen_sec(raw.get("screen_sec")),
+           "last_key": str(raw.get("last_key") or "")}
     for k in ("last_attempt", "last_push"):
         try:
             out[k] = float(raw.get(k) or 0.0)
@@ -425,14 +439,17 @@ def _screen_moon(summary: dict, step: int) -> Image.Image:
     return im
 
 
-def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None, lang: str = "en") -> dict:
+def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None, lang: str = "en",
+                screen_sec: Optional[float] = None) -> dict:
     summary = get_summary(city, tz_name, now, lang)
+    sec = clamp_screen_sec(screen_sec)
+    per_screen = max(4, int(round(sec * 1000.0 / FRAME_MS)))
     frames: list[Image.Image] = []
-    for k in range(SCREEN_FRAMES):
+    for k in range(per_screen):
         frames.append(_screen_sun_times(summary, k))
-    for k in range(SCREEN_FRAMES):
+    for k in range(per_screen):
         frames.append(_screen_daylight(summary, k))
-    for k in range(SCREEN_FRAMES):
+    for k in range(per_screen):
         frames.append(_screen_moon(summary, k))
 
     delay_cs = max(2, int(round(FRAME_MS / 10.0)))
@@ -454,6 +471,8 @@ def build_media(city: dict, tz_name: str = "Europe/Moscow", now: Optional[dateti
         "sprite": buf.getvalue(),
         "frames": len(frames),
         "interval_ms": FRAME_MS,
+        "screen_s": per_screen * FRAME_MS / 1000.0,
+        "screen_sec": sec,
         "summary": summary,
         "label": label,
     }
