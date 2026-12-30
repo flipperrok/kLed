@@ -173,6 +173,8 @@ def load_sensors() -> dict[str, Any]:
         "last_attempt": float(raw.get("last_attempt") or 0.0),
         "last_push": float(raw.get("last_push") or 0.0),
     }
+    # Only use demo defaults when the file has no "cards" field at all (first run / old config).
+    # An explicitly saved empty list must stay empty — deleting all sensor cards must persist.
     raw_cards = raw.get("cards") if isinstance(raw.get("cards"), list) else SENSORS_DEFAULT["cards"]
     cards = []
     for idx, c in enumerate(raw_cards[:4]):
@@ -197,8 +199,6 @@ def load_sensors() -> dict[str, Any]:
             "line2_color": str(c.get("line2_color") or "37eb91").lstrip("#")[:6],
             "line2_value": str(c.get("line2_value") or "")[:16],
         })
-    if not cards:
-        cards = [dict(x) for x in SENSORS_DEFAULT["cards"]]
     out["cards"] = cards
     return out
 

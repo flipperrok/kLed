@@ -45,7 +45,7 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.16.1"
+APP_VERSION = "0.16.2"
 _ASSET_FILES = (
     "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
@@ -3334,6 +3334,8 @@ async def sensors_put(payload: dict):
             pass
     if isinstance(payload.get("cards"), list):
         st["cards"] = payload["cards"]
+    if not st.get("cards"):
+        st["active"] = False  # no cards left -> stop sensor rotation
     st["last_key"] = ""
     ha_mqtt.save_sensors(st)
     st = ha_mqtt.load_sensors()

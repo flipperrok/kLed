@@ -27,7 +27,7 @@
 **Готовый образ из Docker Hub** (`linux/amd64` + `linux/arm64`, публичный — вход не нужен):
 
 ```bash
-docker pull flipperrok/kled:latest        # или зафиксировать релиз: flipperrok/kled:v0.16.1
+docker pull flipperrok/kled:latest        # или зафиксировать релиз: flipperrok/kled:v0.16.2
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -157,7 +157,7 @@ cd bridge
 
 ---
 
-## Возможности (`kLed v0.16.1` · шлюз `v2.8.2`)
+## Возможности (`kLed v0.16.2` · шлюз `v2.8.2`)
 
 - **Двуязычный интерфейс (английский основной)** — переключатель `EN / RU` в шапке, выбор запоминается в `localStorage` и на сервере; русский показывается только после явного выбора. Язык синхронизируется со шлюзом ESP32 (`set_lang`), поэтому e‑paper/OLED, Captive Portal и подписи на панели (день недели, астрономия, экология, события, статусы) по умолчанию английские.
 - **Единый 1‑битный рендер шрифтов (`app/fonts.py`)** — 5 шрифтов без серого сглаживания: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).

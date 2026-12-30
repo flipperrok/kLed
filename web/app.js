@@ -2640,6 +2640,7 @@
       renderSensorsList();
       if (!silent) toast('Датчики сохранены');
       pollLive();
+      refreshModeStatus();
     } catch (e) { toast(e.message, true); }
   }
   function renderMqttStatus(st) {
