@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw
 
-from . import presets as scene_presets
+from . import fonts as kfonts, presets as scene_presets
 
 W, H = 64, 16
 FRAME_MS = 140
@@ -125,6 +125,26 @@ TINY_5X6: dict[str, list[str]] = {
     "e": ["0000", "0110", "1001", "1111", "1000", "0111"],
     "c": ["0000", "0111", "1000", "1000", "1000", "0111"],
 }
+# Complete Cyrillic uppercase coverage for full (non-abbreviated) labels; missing
+# lowercase letters fall back to their uppercase glyphs in _tiny_glyph().
+TINY_5X6.update({
+    "Г": ["11111", "10000", "10000", "10000", "10000", "10000"],
+    "Ж": ["10101", "10101", "01110", "10101", "10101", "10101"],
+    "З": ["01110", "10001", "00110", "00001", "10001", "01110"],
+    "И": ["10001", "10011", "10101", "11001", "10001", "10001"],
+    "Й": ["01010", "10001", "10011", "10101", "11001", "10001"],
+    "К": ["10001", "10010", "11100", "10100", "10010", "10001"],
+    "М": ["10001", "11011", "10101", "10001", "10001", "10001"],
+    "Ф": ["00100", "01110", "10101", "10101", "01110", "00100"],
+    "Х": ["10001", "01010", "00100", "01010", "10001", "10001"],
+    "Ц": ["10001", "10001", "10001", "10001", "11111", "00001"],
+    "Ш": ["10101", "10101", "10101", "10101", "10101", "11111"],
+    "Щ": ["10101", "10101", "10101", "10101", "11111", "00001"],
+    "Ъ": ["11100", "00100", "00100", "01110", "10001", "01110"],
+    "Э": ["01110", "10001", "00111", "10001", "10001", "01110"],
+    "Ю": ["10001", "10001", "11011", "10101", "10101", "11011"],
+    "Ё": ["01010", "11111", "10000", "11110", "10000", "11111"],
+})
 
 
 def load_state() -> dict:
@@ -152,20 +172,48 @@ def save_state(st: dict) -> None:
         pass
 
 
-def _draw_tiny(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int]) -> int:
+def _tiny_glyph(ch: str) -> list[str]:
+    g = TINY_5X6.get(ch)
+    if g is None:
+        g = TINY_5X6.get(ch.upper(), TINY_5X6[" "])
+    return g
+
+
+def _tiny_text_width(text: str) -> int:
+    if not text:
+        return 0
+    return sum(len(_tiny_glyph(ch)[0]) for ch in text) + max(0, len(text) - 1)
+
+
+def _draw_tiny(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
+               scroll_offset: int = 0) -> int:
+    """Draw one 5x6 telemetry line inside the safe frame; long lines scroll horizontally."""
     px = im.load()
-    cx = x
+    total = _tiny_text_width(text)
+    view_w = W - 1 - x
+    off = max(0, min(max(0, total - view_w), int(scroll_offset))) if total > view_w else 0
+    cx = x - off
     for ch in text:
-        g = TINY_5X6.get(ch, TINY_5X6[" "])
+        g = _tiny_glyph(ch)
         gw = len(g[0])
         for ry, row in enumerate(g):
             dy = y + ry
             if 1 <= dy < H - 1:
                 for rx, bit in enumerate(row):
-                    if bit == "1" and 1 <= cx + rx < W - 1:
+                    if bit == "1" and max(1, x) <= cx + rx < W - 1:
                         px[cx + rx, dy] = col
         cx += gw + 1
-    return max(0, cx - x - 1)
+    return total
+
+
+def draw_tiny_line(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
+                   step: int = 0, frame_ms: int = FRAME_MS, speed: float = kfonts.SCROLL_SPEED) -> int:
+    """Draw a 5x6 telemetry line, scrolling it in place when it is wider than the viewport."""
+    total = _tiny_text_width(text)
+    view_w = W - 1 - x
+    offsets = kfonts.scroll_offsets(total, view_w, frame_ms=frame_ms, speed=speed)
+    off = offsets[int(step) % len(offsets)]
+    return _draw_tiny(im, x, y, text, col, scroll_offset=off)
 
 
 def compute_sun_day(lat: float, lon: float, d: date, tz_name: str) -> dict:
@@ -234,22 +282,25 @@ def compute_moon(dt: Optional[datetime] = None, lang: str = "en") -> dict:
     age = phase * synodic
     illum = int(round((1.0 - math.cos(2.0 * math.pi * phase)) * 50.0))
 
+    # Short numbered quarter names instead of long phrases; transitional phases keep
+    # their full names (no ЧЕТВ / РАСТ. / УБЫВ. abbreviations). Long labels scroll on 5x6.
     if phase < 0.035 or phase >= 0.965:
-        name, short = ("Новолуние", "НОВАЯ") if ru else ("New Moon", "NEW")
+        name = "4-я четверть" if ru else "New Moon"
     elif phase < 0.215:
-        name, short = ("Молодая Луна", "РАСТ.") if ru else ("Waxing Crescent", "WAXING")
+        name = "Молодая Луна" if ru else "Waxing Crescent"
     elif phase < 0.285:
-        name, short = ("Первая четверть", "1 ЧЕТВ") if ru else ("First Quarter", "1ST QTR")
+        name = "1-я четверть" if ru else "First Quarter"
     elif phase < 0.465:
-        name, short = ("Растущая Луна", "РАСТ.") if ru else ("Waxing Gibbous", "WAXING")
+        name = "Растущая Луна" if ru else "Waxing Gibbous"
     elif phase < 0.535:
-        name, short = ("Полнолуние", "ПОЛН.") if ru else ("Full Moon", "FULL")
+        name = "2-я четверть" if ru else "Full Moon"
     elif phase < 0.715:
-        name, short = ("Убывающая Луна", "УБЫВ.") if ru else ("Waning Gibbous", "WANING")
+        name = "Убывающая Луна" if ru else "Waning Gibbous"
     elif phase < 0.785:
-        name, short = ("Последняя четверть", "3 ЧЕТВ") if ru else ("Last Quarter", "3RD QTR")
+        name = "3-я четверть" if ru else "Last Quarter"
     else:
-        name, short = ("Старая Луна", "УБЫВ.") if ru else ("Waning Crescent", "WANING")
+        name = "Старая Луна" if ru else "Waning Crescent"
+    short = name  # kept as a legacy alias; panel telemetry shows the same full/short label
 
     return {
         "phase": round(phase, 4),
@@ -324,14 +375,14 @@ def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[dateti
     dm = (day_s % 3600) // 60
 
     if sun_today["polar"] == "polar_day":
-        day_str, panel_day = ("Полярный день", "24ч00м") if ru else ("Polar day", "24h00m")
+        day_str, panel_day = ("Полярный день", "Полярный день") if ru else ("Polar day", "Polar day")
     elif sun_today["polar"] == "polar_night":
-        day_str, panel_day = ("Полярная ночь", "00ч00м") if ru else ("Polar night", "00h00m")
+        day_str, panel_day = ("Полярная ночь", "Полярная ночь") if ru else ("Polar night", "Polar night")
     else:
         if ru:
-            day_str, panel_day = f"{dh} ч {dm:02d} мин", f"{dh:02d}ч{dm:02d}м"
+            day_str, panel_day = f"{dh} ч {dm:02d} мин", f"{dh} ч {dm:02d} мин"
         else:
-            day_str, panel_day = f"{dh} h {dm:02d} min", f"{dh:02d}h{dm:02d}m"
+            day_str, panel_day = f"{dh} h {dm:02d} min", f"{dh} h {dm:02d} min"
 
     sign = "+" if delta_s >= 0 else "-"
     ad = abs(delta_s)
@@ -384,14 +435,14 @@ def _screen_sun_times(summary: dict, step: int) -> Image.Image:
     ss = summary["sunset"]
     ru = summary.get("lang") == "ru"
     if summary["polar"] == "polar_day":
-        _draw_tiny(im, 19, 1, "ПОЛЯР." if ru else "POLAR", (255, 210, 80))
-        _draw_tiny(im, 19, 9, "ДЕНЬ" if ru else "DAY", (255, 170, 60))
+        draw_tiny_line(im, 19, 1, "ПОЛЯРНЫЙ" if ru else "POLAR", (255, 210, 80), step)
+        draw_tiny_line(im, 19, 9, "ДЕНЬ" if ru else "DAY", (255, 170, 60), step)
     elif summary["polar"] == "polar_night":
-        _draw_tiny(im, 19, 1, "ПОЛЯР." if ru else "POLAR", (110, 155, 255))
-        _draw_tiny(im, 19, 9, "НОЧЬ" if ru else "NIGHT", (85, 125, 220))
+        draw_tiny_line(im, 19, 1, "ПОЛЯРНАЯ" if ru else "POLAR", (110, 155, 255), step)
+        draw_tiny_line(im, 19, 9, "НОЧЬ" if ru else "NIGHT", (85, 125, 220), step)
     else:
-        _draw_tiny(im, 19, 1, f"↑ {sr}", (255, 206, 80))
-        _draw_tiny(im, 19, 9, f"↓ {ss}", (255, 124, 72))
+        draw_tiny_line(im, 19, 1, f"↑ {sr}", (255, 206, 80), step)
+        draw_tiny_line(im, 19, 9, f"↓ {ss}", (255, 124, 72), step)
     return im
 
 
@@ -417,9 +468,9 @@ def _screen_daylight(summary: dict, step: int) -> Image.Image:
             if abs(dx) + abs(dy) <= 1 and 1 <= sx + dx < 16 and 1 <= sy + dy < 12:
                 px[sx + dx, sy + dy] = (255, 220, 95) if (dx == 0 and dy == 0) else (255, 175, 55)
 
-    _draw_tiny(im, 19, 1, summary["panel_day"], (255, 214, 102))
+    draw_tiny_line(im, 19, 1, summary["panel_day"], (255, 214, 102), step)
     dcol = (55, 235, 145) if summary["delta_s"] >= 0 else (255, 130, 70)
-    _draw_tiny(im, 19, 9, summary["panel_delta"], dcol)
+    draw_tiny_line(im, 19, 9, summary["panel_delta"], dcol, step)
     return im
 
 
@@ -434,8 +485,8 @@ def _screen_moon(summary: dict, step: int) -> Image.Image:
         s = 0.45 + 0.55 * math.sin(step * 2.0 * math.pi / 16.0 + idx * 2.1)
         px[sx, sy] = (int(150 * s), int(180 * s), int(255 * s))
 
-    _draw_tiny(im, 19, 1, f"{moon['illum']}%", (245, 238, 190))
-    _draw_tiny(im, 19, 9, moon["short"], (135, 175, 255))
+    draw_tiny_line(im, 19, 1, f"{moon['illum']}%", (245, 238, 190), step)
+    draw_tiny_line(im, 19, 9, moon.get("name") or moon.get("short") or "", (135, 175, 255), step)
     return im
 
 

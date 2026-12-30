@@ -1,9 +1,13 @@
-"""Unified 5-font catalog and crisp 1-bit pixel rasterizer shared by app and BLE bridge.
+"""Unified pixel font engine shared by app and BLE bridge.
 
-Every text surface in kLed («Текст», «События», «Напоминания», «Пресеты») uses the same
-bundled fonts and 1-bit rasterization with zero grey anti-aliasing so glyphs look
-pixel-for-pixel identical everywhere. The default «pixel» face is always the same
-TerminusPixel16-Bold outline font: only the requested size changes, never the font file.
+kLed has exactly two text faces:
+  * the single main system face — TerminusPixel16-Bold at a fixed 16 px strike;
+  * the tiny 5x6 telemetry bitmap used only for the two telemetry lines in
+    Astronomy and Ecology (astro._draw_tiny / eco.draw_5x6).
+
+Every regular text surface uses TerminusPixel16-Bold at 16 px, 1-bit crisp
+rasterization and never shrinks or swaps the face to fit a line. Strings wider
+than their viewport are horizontally scrolled instead (see the scroll helpers).
 """
 from __future__ import annotations
 
@@ -17,33 +21,17 @@ FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
 
 FONT_OPTIONS: list[dict[str, str]] = [
     {"id": "pixel", "name": "Пиксельный"},
-    {"id": "pixel_thin", "name": "Пиксельный тонкий"},
-    {"id": "arcade", "name": "Аркадный"},
-    {"id": "bold", "name": "Жирный"},
-    {"id": "regular", "name": "Обычный"},
 ]
 FONT_IDS: tuple[str, ...] = tuple(f["id"] for f in FONT_OPTIONS)
 DEFAULT_FONT = "pixel"
+FIXED_FONT_SIZE = 16
 
 FONT_CANDIDATES: dict[str, list[str]] = {
     "pixel": [str(FONTS_DIR / "TerminusPixel16-Bold.ttf")],
-    "pixel_thin": [str(FONTS_DIR / "TerminusPixel16-Medium.ttf")],
-    "arcade": [str(FONTS_DIR / "PressStart2P-Regular.ttf")],
-    "bold": [
-        str(FONTS_DIR / "DejaVuSans-Bold.ttf"),
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-    ],
-    "regular": [
-        str(FONTS_DIR / "DejaVuSans.ttf"),
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-    ],
 }
+
+# Comfortable marquee reading speed in pixels per second (matches Events).
+SCROLL_SPEED = 20.0
 
 _tt_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 _char_cache: dict[tuple[str, int, str], tuple[list[list[int]], int]] = {}
@@ -51,18 +39,13 @@ _strip_cache: dict[tuple[str, int, int, int, str], Image.Image] = {}
 
 
 def normalize_font(name: Optional[str]) -> str:
-    key = (name or DEFAULT_FONT).strip().lower()
-    if key == "narrow" or key not in FONT_IDS:
-        return DEFAULT_FONT
-    return key
+    """Normalize any legacy or unknown font id to the single system face."""
+    return DEFAULT_FONT
 
 
 def resolve_font(name: Optional[str]) -> Optional[str]:
-    """Accept a logical font id (pixel/pixel_thin/arcade/bold/regular), file path, or None."""
-    if name and os.path.isfile(name):
-        return name
-    key = normalize_font(name)
-    for cand in FONT_CANDIDATES.get(key, FONT_CANDIDATES[DEFAULT_FONT]):
+    """Return the only system font file, ignoring legacy ids / external paths."""
+    for cand in FONT_CANDIDATES[DEFAULT_FONT]:
         if os.path.isfile(cand):
             return cand
     return None
@@ -81,38 +64,10 @@ def available_fonts() -> list[dict[str, str]]:
 def resolve_strike(font_path: Optional[str], size: int, panel_h: int = 16) -> tuple[Optional[str], int, bool]:
     """Return (ttf_path, render_size, is_pixel_bitmap).
 
-    - «pixel» / «pixel_thin» always load the canonical TerminusPixel16-Bold / -Medium
-      face and only vary the render size, so every screen shares one начертание/font file.
-    - «arcade» uses PressStart2P only when explicitly selected as a font option.
-    - Vector fonts (DejaVu Bold / Regular) map their em size on 16 px panels so full Cyrillic
-      strings including uppercase Й/Ё and descenders (р, у, щ, д) never clip top or bottom.
+    There is one system strike: TerminusPixel16-Bold at 16 px. Legacy ids,
+    external paths and smaller/larger size requests are normalised to it.
     """
-    if font_path and os.path.isfile(font_path):
-        return font_path, size, False
-    key = normalize_font(font_path)
-    if key == "pixel":
-        p = FONTS_DIR / "TerminusPixel16-Bold.ttf"
-        if p.is_file():
-            return str(p), size, True
-    elif key == "pixel_thin":
-        p = FONTS_DIR / "TerminusPixel16-Medium.ttf"
-        if p.is_file():
-            return str(p), size, True
-    elif key == "arcade":
-        p = FONTS_DIR / "PressStart2P-Regular.ttf"
-        if p.is_file():
-            return str(p), (8 if size <= 11 else 16), True
-
-    # Vector fonts (bold / regular): cap ppem on 16 px panels so true 1-bit ink height <= 15 px.
-    eff = size
-    if panel_h <= 16:
-        if size >= 15:
-            eff = 13
-        elif size >= 12:
-            eff = 12
-        else:
-            eff = max(6, size)
-    return resolve_font(key), eff, False
+    return resolve_font(DEFAULT_FONT), FIXED_FONT_SIZE, True
 
 
 def truetype_cached(font_file: str, eff_size: int) -> ImageFont.FreeTypeFont:
@@ -146,7 +101,7 @@ def _char_1bit(font_file: str, eff_size: int, ch: str, threshold: int = 128) -> 
     oy = pad - t
     img = Image.new("L", (cw, ch_h), 0)
     draw = ImageDraw.Draw(img)
-    draw.fontmode = "1"  # crisp 1-bit rasterization at every scaled size (no grey AA)
+    draw.fontmode = "1"  # crisp 1-bit rasterization (no grey AA)
     draw.text((ox, oy), ch, fill=255, font=font)
     px = img.load()
     lit_ys = [y for y in range(ch_h) if any(px[x, y] >= threshold for x in range(cw))]
@@ -164,28 +119,23 @@ def _char_1bit(font_file: str, eff_size: int, ch: str, threshold: int = 128) -> 
 
 def rasterize_glyph_rows(
     text: str,
-    size: int = 16,
+    size: int = FIXED_FONT_SIZE,
     font_path: Optional[str] = DEFAULT_FONT,
     panel_h: int = 16,
 ) -> list[list[list[int]]]:
     """Rasterize ``text`` into per-character ``panel_h``-tall 1-bit row matrices (0/1).
 
-    Used identically by ``bridge.text_glyphs`` (wrapped in ``pixeljoy.protocol.Glyph``) and
-    server-side image/GIF renderers (Events, Reminders, Status Presets).
+    Always uses the canonical 16 px TerminusPixel16-Bold strike regardless of the
+    requested ``size`` / ``font_path`` so every surface is pixel-identical.
     """
-    req_size = max(6, min(int(size or panel_h), 32))
-    font_file, eff_size, is_pixel = resolve_strike(font_path, req_size, panel_h=panel_h)
+    font_file, eff_size, is_pixel = resolve_strike(font_path, size, panel_h=panel_h)
     text = text or " "
     if not font_file:
         space_w = max(3, panel_h // 3)
         return [[[0] * space_w for _ in range(panel_h)] for _ in text]
 
     font = truetype_cached(font_file, eff_size)
-    space_w = max(
-        3 if is_pixel and eff_size >= 14 else 2,
-        int(round(font.getlength(" "))) - (1 if is_pixel else 0),
-    )
-    pad_after = 1 if (is_pixel and os.path.basename(font_file).startswith("PressStart2P") and eff_size >= 16) else 0
+    space_w = max(3, int(round(font.getlength(" "))) - 1)
 
     parsed: list[Optional[tuple[list[list[int]], int]]] = []
     tops: list[int] = []
@@ -211,17 +161,14 @@ def rasterize_glyph_rows(
     origin_y = (panel_h - ink_h) // 2 - min_top
 
     out: list[list[list[int]]] = []
-    last_idx = len(parsed) - 1
-    for idx, item in enumerate(parsed):
+    for item in parsed:
         if item is None:
             out.append([[0] * space_w for _ in range(panel_h)])
             continue
         crows, ctop = item
         gw = len(crows[0])
-        trail = pad_after if idx < last_idx else 0
-        full_w = gw + trail
         y_start = origin_y + ctop
-        mat = [[0] * full_w for _ in range(panel_h)]
+        mat = [[0] * gw for _ in range(panel_h)]
         for ry, crow in enumerate(crows):
             dy = y_start + ry
             if 0 <= dy < panel_h:
@@ -232,18 +179,19 @@ def rasterize_glyph_rows(
 
 def render_strip_mask(
     text: str,
-    size: int = 16,
+    size: int = FIXED_FONT_SIZE,
     font_key: Optional[str] = DEFAULT_FONT,
     panel_h: int = 16,
     gap: int = 1,
 ) -> Image.Image:
     """Compose ``text`` as a crisp 1-bit ``"L"`` mask (0 or 255) of height ``panel_h``.
 
-    Width equals the exact horizontal ink span (with ``gap`` pixels between characters),
-    matching ``bridge.glyphs_png`` pixel-for-pixel.
+    Width equals the exact horizontal ink span (with ``gap`` pixels between characters).
+    Always renders in the single canonical 16 px face.
     """
     if not text:
         return Image.new("L", (0, panel_h), 0)
+    size = FIXED_FONT_SIZE
     ck = (str(font_key or DEFAULT_FONT), int(size), int(panel_h), int(gap), text)
     hit = _strip_cache.get(ck)
     if hit is not None:
@@ -268,16 +216,9 @@ def render_strip_mask(
     return mask
 
 
-def candidate_sizes_for_fit(font_key: Optional[str], max_size: int = 16) -> list[int]:
-    """Ordered candidate logical sizes (largest first) for the same font face."""
-    key = normalize_font(font_key)
-    if key in ("pixel", "pixel_thin"):
-        base = list(range(min(max_size, 16), 7, -1))
-    elif key == "arcade":
-        base = [16, 8]
-    else:
-        base = list(range(max_size, 7, -1))
-    return [s for s in base if s <= max_size] or [base[-1]]
+def candidate_sizes_for_fit(font_key: Optional[str], max_size: int = FIXED_FONT_SIZE) -> list[int]:
+    """The only candidate size is the fixed 16 px system strike (never shrink)."""
+    return [FIXED_FONT_SIZE]
 
 
 def fit_strip_mask(
@@ -285,16 +226,45 @@ def fit_strip_mask(
     font_key: Optional[str] = DEFAULT_FONT,
     max_w: int = 64,
     panel_h: int = 16,
-    max_size: int = 16,
+    max_size: int = FIXED_FONT_SIZE,
 ) -> Image.Image:
-    """Return the largest crisp 1-bit strip mask for ``text`` that fits ``max_w`` × ``panel_h``."""
-    last: Optional[Image.Image] = None
-    for sz in candidate_sizes_for_fit(font_key, max_size=max_size):
-        m = render_strip_mask(text, size=sz, font_key=font_key, panel_h=panel_h)
-        last = m
-        if m.width <= max_w:
-            return m
-    return last if last is not None else Image.new("L", (0, panel_h), 0)
+    """Return the fixed-size 16 px strip mask; callers scroll it when wider than ``max_w``."""
+    return render_strip_mask(text, size=FIXED_FONT_SIZE, font_key=font_key, panel_h=panel_h)
+
+
+def scroll_span(text_w: int, view_w: int) -> int:
+    """Number of horizontal pixels to travel so the whole line is revealed."""
+    return max(0, int(text_w) - int(view_w))
+
+
+def pingpong_offset(span: int, elapsed_s: float, speed: float = SCROLL_SPEED) -> int:
+    """Ping-pong scroll offset (0..span) over time at ``speed`` px/s."""
+    if span <= 0:
+        return 0
+    spd = max(1e-6, float(speed))
+    period = 2.0 * span / spd
+    t = (max(0.0, float(elapsed_s)) % period) / period
+    tri = 1.0 - abs(2.0 * t - 1.0)
+    return int(round(span * tri))
+
+
+def scroll_offsets(text_w: int, view_w: int, frame_ms: int = 100,
+                   speed: float = SCROLL_SPEED) -> list[int]:
+    """Discrete ping-pong scroll offsets covering the full line at ~``speed`` px/s.
+
+    Used by frame-based surfaces (weather, presets, finance, alerts). Short lines
+    return ``[0]`` (centered, static).
+    """
+    span = scroll_span(text_w, view_w)
+    if span <= 0:
+        return [0]
+    step_ms = max(10, int(frame_ms))
+    step = max(1, int(round(max(1.0, float(speed)) * step_ms / 1000.0)))
+    n = max(1, int(round(span / float(step))))
+    forward = [int(round(span * i / float(n))) for i in range(n + 1)]
+    # Keep endpoints exactly and return smoothly without a blank frame.
+    rev = forward[-2:0:-1]
+    return forward + rev
 
 
 def paste_strip(

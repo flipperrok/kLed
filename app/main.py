@@ -2375,9 +2375,8 @@ class PresetStartReq(BaseModel):
 
 def _preset_apply_overrides(cfg: dict, req, pid: str | None = None) -> dict:
     if getattr(req, "font", None) is not None:
-        if req.font not in kfonts.FONT_IDS:
-            raise HTTPException(400, "unknown font")
-        cfg["font"] = req.font
+        # Legacy font ids from old configs/UI are accepted and normalised to the single face.
+        cfg["font"] = kfonts.normalize_font(req.font)
     if req.animation is not None:
         allowed = spresets.PRESET_ANIMS.get(pid, spresets.ANIM_IDS) if pid else spresets.ANIM_IDS
         if req.animation not in spresets.ANIM_IDS:
@@ -2396,7 +2395,7 @@ def _preset_apply_overrides(cfg: dict, req, pid: str | None = None) -> dict:
         if pid not in (None, "busy_timer"):
             raise HTTPException(400, "custom text is only available for ПОМОДОРО")
         if not spresets.text_fits(txt, font=cfg.get("font", kfonts.DEFAULT_FONT)):
-            raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters and fit 64 px")
+            raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters")
         cfg["text"] = txt
     return cfg
 
@@ -2432,8 +2431,9 @@ async def presets_config(req: PresetConfigReq):
     cfg = _load_preset_config()
     spd = int(_load_settings().get("speed", 25))
     if req.id == "*":
-        if req.font is None or req.font not in kfonts.FONT_IDS:
+        if req.font is None:
             raise HTTPException(400, "unknown font")
+        req.font = kfonts.normalize_font(req.font)
         for pid, vals in cfg.items():
             vals["font"] = req.font
             vals["speed"] = spd
@@ -2460,6 +2460,7 @@ async def presets_config(req: PresetConfigReq):
     target = cfg[req.id]
     _preset_apply_overrides(target, req, req.id)
     if req.font is not None:
+        req.font = kfonts.normalize_font(req.font)
         for vals in cfg.values():
             vals["font"] = req.font
     if req.id == "busy_timer":
@@ -2504,6 +2505,7 @@ async def presets_start(req: PresetStartReq):
     cfg = cfg_all[req.id]
     _preset_apply_overrides(cfg, req, req.id)
     if req.font is not None:
+        req.font = kfonts.normalize_font(req.font)
         for vals in cfg_all.values():
             vals["font"] = req.font
     cfg["speed"] = int(_load_settings().get("speed", 25))
@@ -2636,7 +2638,7 @@ def _preset_preview_bytes(preset_id: str, animation: str, speed: int, duration_m
         else:
             txt = str(text).strip()
             if not spresets.text_fits(txt, font=pfont):
-                raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters and fit 64 px")
+                raise HTTPException(400, f"text must be 1..{spresets.max_text_chars()} characters")
         return spresets.build_timed_preview(d["color"], animation, speed,
                                             remaining=mins * 60, total=mins * 60, text=txt, font=pfont)
     return spresets.build_status_gif(spresets.preset_text(preset_id, lang), d["color"], animation, speed, font=pfont)
@@ -3151,11 +3153,17 @@ async def _push_sensors(force: bool = False) -> bool:
     ha_mqtt.save_sensors(st)
     async with _sensors_lock:
         try:
-            img = ha_mqtt.render_sensor_card_frame(card)
-            png = extras._encode_png(img)
-            await bridge.call("POST", "/image",
-                              files={"file": ("sensor.png", png, "image/png")},
-                              data={"fit": "stretch"})
+            media = await asyncio.to_thread(ha_mqtt.build_sensor_media, card)
+            if media.get("scrolls"):
+                await bridge.call("POST", "/gif",
+                                  files={"file": ("sensor.gif", media["gif"], "image/gif")},
+                                  data={"speed": "600", "raw": "true"})
+            else:
+                img = ha_mqtt.render_sensor_card_frame(card)
+                png = extras._encode_png(img)
+                await bridge.call("POST", "/image",
+                                  files={"file": ("sensor.png", png, "image/png")},
+                                  data={"fit": "stretch"})
         except Exception:  # noqa: BLE001
             return False
         cur = ha_mqtt.load_sensors()
@@ -3953,11 +3961,17 @@ async def _push_finance(force: bool = False) -> bool:
     extras.save_finance(st)
     async with _finance_lock:
         try:
-            img = await asyncio.to_thread(extras.render_finance_frame, item, price, change, stale)
-            png = await asyncio.to_thread(extras._encode_png, img)
-            await bridge.call("POST", "/image",
-                              files={"file": ("finance.png", png, "image/png")},
-                              data={"fit": "stretch"})
+            media = await asyncio.to_thread(extras.build_finance_media, item, price, change, stale)
+            if media.get("scrolls"):
+                await bridge.call("POST", "/gif",
+                                  files={"file": ("finance.gif", media["gif"], "image/gif")},
+                                  data={"speed": "600", "raw": "true"})
+            else:
+                img = await asyncio.to_thread(extras.render_finance_frame, item, price, change, stale)
+                png = await asyncio.to_thread(extras._encode_png, img)
+                await bridge.call("POST", "/image",
+                                  files={"file": ("finance.png", png, "image/png")},
+                                  data={"fit": "stretch"})
         except Exception:  # noqa: BLE001
             return False
         st = extras.load_finance()
@@ -4558,8 +4572,8 @@ async def events_get():
 async def events_put(payload: dict):
     # Accepts {font,color,duration,items} and saves; keeps rotation state
     st = extras.load_events()
-    if "font" in payload and payload["font"] in kfonts.FONT_IDS:
-        st["font"] = payload["font"]
+    if "font" in payload:
+        st["font"] = kfonts.normalize_font(payload["font"])
     if "color" in payload:
         st["color"] = str(payload["color"] or "ffb020").lstrip("#")[:6]
     if "duration" in payload:
@@ -4634,7 +4648,7 @@ async def reminders_get():
 @app.put("/api/reminders")
 async def reminders_put(payload: dict):
     st = extras.load_reminders()
-    new_font = payload["font"] if ("font" in payload and payload["font"] in kfonts.FONT_IDS) else None
+    new_font = kfonts.normalize_font(payload["font"]) if "font" in payload else None
     if new_font is not None:
         st["font"] = new_font
     if isinstance(payload.get("items"), list):
@@ -5336,8 +5350,8 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
             started = float(sens_mode.get("started_at") or 0.0)
             idx = int(max(0.0, now - started) // rotate) % len(cards) if started else 0
             c = cards[idx]
-            img = ha_mqtt.render_sensor_card_frame(c)
-            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"датчики · {c.get('name')}"
+            smedia = await asyncio.to_thread(ha_mqtt.build_sensor_media, c)
+            return smedia["sprite"], smedia["frames"], smedia["interval_ms"], f"датчики · {c.get('name')}"
     est = extras.load_events()
     if est.get("active") and est.get("items"):
         now_dt = _now_local()
@@ -5374,9 +5388,8 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
             idx = int(max(0.0, now - started) // rotate) % len(items) if started else 0
             it = items[idx]
             r = rates.get(it["code"]) or {}
-            img = await asyncio.to_thread(extras.render_finance_frame, it, r.get("price"), r.get("change"), stale)
-            label = extras.finance_label(it, r.get("price"), r.get("change"))
-            return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, label
+            fmedia = await asyncio.to_thread(extras.build_finance_media, it, r.get("price"), r.get("change"), stale)
+            return fmedia["sprite"], fmedia["frames"], fmedia["interval_ms"], fmedia["label"]
     ps = _load_panel_state()
     if isinstance(ps, dict):
         kind = ps.get("kind")

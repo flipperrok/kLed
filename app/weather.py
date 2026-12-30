@@ -2,7 +2,7 @@
 
 Two alternating screens in one seamless 13.44 s GIF (48 frames per screen @ 140 ms):
   A) animated current weather icon + current temperature;
-  B) exact same animated current weather icon (pixel-for-pixel) + today's max/min in colour-coded 12 px pixel font.
+  B) exact same animated current weather icon (pixel-for-pixel) + today's max/min in the fixed 16 px pixel font (scrolling when wider than 45 px).
 Every icon is animated (16 phases, ~2.2 s loop).
 """
 from __future__ import annotations
@@ -767,8 +767,8 @@ def fmt_temp(v: Optional[float]) -> str:
     return "0°"
 
 
-def _crop_1bit_glyphs(text: str, strike: int) -> tuple[list[tuple[list[list[int]], int]], int, int]:
-    """Rasterize ``text`` in the canonical pixel face at size 12/14 with 1-px tight kerning."""
+def _crop_1bit_glyphs(text: str, strike: int = kfonts.FIXED_FONT_SIZE) -> tuple[list[tuple[list[list[int]], int]], int, int]:
+    """Rasterize ``text`` in the canonical fixed 16 px pixel face (strike is ignored)."""
     font_file, eff_size, _ = kfonts.resolve_strike("pixel", strike, panel_h=H)
     items: list[tuple[list[list[int]], int]] = []
     tops: list[int] = []
@@ -784,48 +784,54 @@ def _crop_1bit_glyphs(text: str, strike: int) -> tuple[list[tuple[list[list[int]
     return items, (min(tops) if tops else 0), (max(bots) if bots else 1)
 
 
+WEATHER_TEXT_X0 = 18
+WEATHER_TEXT_W = 45  # x = 18..62 inclusive, keeping the right safe margin
+
+
+def _paste_rgb_strip_clipped(img: Image.Image, strip: Image.Image, x: int,
+                             clip_x0: int = WEATHER_TEXT_X0, clip_x1: int = W - 1) -> None:
+    x1_lim = min(img.width, clip_x1)
+    src_x0 = max(0, clip_x0 - x)
+    src_x1 = min(strip.width, x1_lim - x)
+    if src_x1 <= src_x0:
+        return
+    img.paste(strip.crop((src_x0, 0, src_x1, H)), (x + src_x0, 0))
+
+
+def _range_strip(segs: list[tuple[str, tuple[int, int, int]]]) -> Image.Image:
+    masks = [(kfonts.render_strip_mask(seg, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H), col)
+             for seg, col in segs]
+    tw = sum(m.width for m, _ in masks) + max(0, len(masks) - 1)
+    strip = Image.new("RGB", (max(1, tw), H), BLACK)
+    x = 0
+    for m, col in masks:
+        kfonts.paste_strip(strip, m, x, col)
+        x += m.width + 1
+    return strip
+
+
 def _render_frame(icon: str, t: int, temp_text: Optional[str] = None,
-                  range_segs: Optional[list[tuple[str, tuple[int, int, int]]]] = None) -> Image.Image:
+                  range_segs: Optional[list[tuple[str, tuple[int, int, int]]]] = None,
+                  scroll_offset: int = 0) -> Image.Image:
     img = Image.new("RGB", (W, H), BLACK)
     img.paste(weather_icon(icon, t), (0, 0))
-    px = img.load()
     if range_segs is not None:
-        # Center cap/digit baseline ("0", size 12) strictly at y = 4..11
-        # (4 px top, 4 px bottom; degree sign sits at y = 3..6) and x inside safe box 18..62.
-        _, d_top, d_bot = _crop_1bit_glyphs("0", 12)
-        origin_y = (H - (d_bot - d_top)) // 2 - d_top
-        seg_glyphs = [(_crop_1bit_glyphs(seg, 12)[0], col) for seg, col in range_segs]
-        flat_count = sum(len(gs) for gs, _ in seg_glyphs)
-        tw = sum(len(g[0]) for gs, _ in seg_glyphs for g, _ in gs) + max(0, flat_count - 1)
-        x = 18 + max(0, (45 - tw) // 2)
-        for gs, col in seg_glyphs:
-            for rows, ctop in gs:
-                gw = len(rows[0])
-                for ry, row in enumerate(rows):
-                    dy = origin_y + ctop + ry
-                    if 0 <= dy < H:
-                        for rx, bit in enumerate(row):
-                            if bit and 17 <= x + rx < W - 1:
-                                px[x + rx, dy] = col
-                x += gw + 1
+        strip = _range_strip(range_segs)
+        tw = strip.width
+        if tw <= WEATHER_TEXT_W:
+            x = WEATHER_TEXT_X0 + (WEATHER_TEXT_W - tw) // 2
+        else:
+            x = WEATHER_TEXT_X0 - max(0, min(tw - WEATHER_TEXT_W, int(scroll_offset)))
+        _paste_rgb_strip_clipped(img, strip, x)
     else:
-        # Center cap/digit baseline ("0", size 14) strictly at y = 3..12
-        # (3 px top, 3 px bottom; degree sign sits at y = 2..5) and x inside safe box 18..62.
         text = temp_text or "--°"
-        _, d_top, d_bot = _crop_1bit_glyphs("0", 14)
-        origin_y = (H - (d_bot - d_top)) // 2 - d_top
-        glyphs, _, _ = _crop_1bit_glyphs(text, 14)
-        tw = sum(len(g[0]) for g, _ in glyphs) + max(0, len(glyphs) - 1)
-        x = 18 + max(0, (45 - tw) // 2)
-        for rows, ctop in glyphs:
-            gw = len(rows[0])
-            for ry, row in enumerate(rows):
-                dy = origin_y + ctop + ry
-                if 0 <= dy < H:
-                    for rx, bit in enumerate(row):
-                        if bit and 17 <= x + rx < W - 1:
-                            px[x + rx, dy] = WHITE
-            x += gw + 1
+        mask = kfonts.render_strip_mask(text, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H)
+        tw = mask.width
+        if tw <= WEATHER_TEXT_W:
+            x = WEATHER_TEXT_X0 + (WEATHER_TEXT_W - tw) // 2
+        else:
+            x = WEATHER_TEXT_X0 - max(0, min(tw - WEATHER_TEXT_W, int(scroll_offset)))
+        kfonts.paste_strip(img, mask, x, WHITE, clip_x0=WEATHER_TEXT_X0, clip_x1=W - 1)
     return img
 
 
@@ -834,17 +840,8 @@ def _range_segs(tmax: Optional[float], tmin: Optional[float]) -> list[tuple[str,
         return [("--°/--°", RANGE_SEP)]
     hi = fmt_temp(tmax) if tmax is not None else "--°"
     lo = fmt_temp(tmin) if tmin is not None else "--°"
-
-    def _width(segs_list: list[tuple[str, tuple[int, int, int]]]) -> int:
-        gs, _, _ = _crop_1bit_glyphs("".join(s for s, _ in segs_list), 12)
-        return sum(len(g[0]) for g, _ in gs) + max(0, len(gs) - 1)
-
-    cand = [(hi, RANGE_HI), ("/", RANGE_SEP), (lo, RANGE_LO)]
-    if _width(cand) > 44:
-        # Extreme two-digit ranges drop degree signs so text keeps clean margins on both sides.
-        cand = [(hi.rstrip("°"), RANGE_HI), ("/", RANGE_SEP), (lo.rstrip("°"), RANGE_LO)]
-    return cand
-
+    # Never drop degree signs or abbreviate to fit: the full line scrolls when needed.
+    return [(hi, RANGE_HI), ("/", RANGE_SEP), (lo, RANGE_LO)]
 
 _media_cache: dict[tuple, dict] = {}
 _media_lock = threading.Lock()
@@ -867,10 +864,16 @@ def build_media(fc: Optional[dict], screen_sec: Optional[float] = None) -> dict:
         if hit is not None:
             return hit
     frames: list[Image.Image] = []
+    temp_mask_w = kfonts.render_strip_mask(temp_text, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H).width
+    range_w = _range_strip(segs).width
     for i in range(per_screen):
-        frames.append(_render_frame(icon, i % ICON_PHASES, temp_text=temp_text))
+        elapsed = i * FRAME_MS / 1000.0
+        temp_off = kfonts.pingpong_offset(max(0, temp_mask_w - WEATHER_TEXT_W), elapsed)
+        frames.append(_render_frame(icon, i % ICON_PHASES, temp_text=temp_text, scroll_offset=temp_off))
     for i in range(per_screen):
-        frames.append(_render_frame(icon, (per_screen + i) % ICON_PHASES, range_segs=segs))
+        elapsed = i * FRAME_MS / 1000.0
+        range_off = kfonts.pingpong_offset(max(0, range_w - WEATHER_TEXT_W), elapsed)
+        frames.append(_render_frame(icon, (per_screen + i) % ICON_PHASES, range_segs=segs, scroll_offset=range_off))
     delay_cs = max(2, int(round(FRAME_MS / 10.0)))
     gif = scene_presets._encode_gif_raw(frames, delay_cs, PALETTE, use_delta=False)
     sprite = Image.new("RGB", (W * len(frames), H), BLACK)

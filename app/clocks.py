@@ -1,9 +1,9 @@
-"""Clock styles designed for this project (server-rendered crisp 1-bit pixel fonts).
+"""Clock styles designed for this project (server-rendered crisp 1-bit pixel font).
 
 Each style is drawn into the panel-size bitmap using the single bundled Terminus Pixel 16
-Bold face (only the requested size changes: 12 / 14 / 16 px) with tabular digit cells and
-zero grey anti-aliasing so digits stay razor-sharp at any brightness and never shift as
-seconds tick.
+Bold face at its fixed 16 px strike (1-bit, zero grey AA) with tabular digit cells so digits
+stay razor-sharp at any brightness and never shift as seconds tick. If a clock line is
+wider than the panel it is scrolled horizontally instead of shrinking the face.
 """
 from __future__ import annotations
 
@@ -13,7 +13,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import fonts as kfonts
+
 FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
+FIXED_STRIKE = kfonts.FIXED_FONT_SIZE
 
 CLOCKS = [
     {"id": "minimal", "name": "Минимал", "desc": "Крупные цифры, акцентный цвет"},
@@ -32,21 +35,22 @@ _glyph_cache: dict[tuple[int, str], tuple[Image.Image, int, int]] = {}
 _metrics_cache: dict[int, tuple[int, int, int]] = {}
 
 
-def _pixel_font(size: int) -> ImageFont.FreeTypeFont:
-    # One face everywhere: TerminusPixel16-Bold scaled to the requested size only.
-    size = max(6, min(32, int(size)))
-    if size not in _font_cache:
-        _font_cache[size] = ImageFont.truetype(str(FONTS_DIR / "TerminusPixel16-Bold.ttf"), size)
-    return _font_cache[size]
+def _pixel_font(size: int = FIXED_STRIKE) -> ImageFont.FreeTypeFont:
+    # One face and one strike everywhere: TerminusPixel16-Bold at 16 px.
+    strike = FIXED_STRIKE
+    if strike not in _font_cache:
+        _font_cache[strike] = ImageFont.truetype(str(FONTS_DIR / "TerminusPixel16-Bold.ttf"), strike)
+    return _font_cache[strike]
 
 
 def _glyph_mask(strike: int, ch: str) -> tuple[Image.Image, int, int]:
+    strike = FIXED_STRIKE
     key = (strike, ch)
     hit = _glyph_cache.get(key)
     if hit is not None:
         return hit
     font = _pixel_font(strike)
-    tmp = Image.new("L", (28, 28), 0)
+    tmp = Image.new("L", (32, 32), 0)
     td = ImageDraw.Draw(tmp)
     td.fontmode = "1"
     td.text((4, 4), ch, font=font, fill=255)
@@ -60,6 +64,7 @@ def _glyph_mask(strike: int, ch: str) -> tuple[Image.Image, int, int]:
 
 
 def _strike_metrics(strike: int) -> tuple[int, int, int]:
+    strike = FIXED_STRIKE
     hit = _metrics_cache.get(strike)
     if hit is not None:
         return hit
@@ -96,19 +101,7 @@ def _time(now: datetime, h24: bool = True, secs: bool = False) -> str:
     return s
 
 
-def _draw_tabular(
-    img: Image.Image,
-    text: str,
-    strike: int,
-    y_top: int,
-    col: tuple[int, int, int],
-    *,
-    colon_vis: bool = True,
-    colon_pad: int = 2,
-) -> None:
-    """Draw 1-bit pixel text centered horizontally with fixed-width digit cells."""
-    w = img.width
-    d = ImageDraw.Draw(img)
+def _tabular_items(text: str, strike: int, colon_pad: int):
     t_min, b_max, dig_w = _strike_metrics(strike)
     ink_h = b_max - t_min
     items: list[tuple[str, int, tuple[Image.Image, int] | None]] = []
@@ -123,7 +116,6 @@ def _draw_tabular(
         else:
             m, gt, _ = _glyph_mask(strike, ch)
             items.append(("char", m.width, (m, gt)))
-
     total = 0
     gaps: list[int] = []
     for i, (kind, iw, _) in enumerate(items):
@@ -133,8 +125,35 @@ def _draw_tabular(
             g = 0 if (kind in ("colon", "space") or nk in ("colon", "space")) else 1
             gaps.append(g)
             total += g
+    return items, gaps, total, t_min, b_max
 
-    x = (w - total) // 2
+
+def _tabular_width(text: str, strike: int = FIXED_STRIKE, colon_pad: int = 2) -> int:
+    return _tabular_items(text, strike, colon_pad)[2]
+
+
+def _draw_tabular(
+    img: Image.Image,
+    text: str,
+    strike: int,
+    y_top: int,
+    col: tuple[int, int, int],
+    *,
+    colon_vis: bool = True,
+    colon_pad: int = 2,
+    scroll_offset: int = 0,
+) -> None:
+    """Draw 1-bit pixel text with fixed-width digit cells (centered; scrolls if wider)."""
+    w = img.width
+    d = ImageDraw.Draw(img)
+    items, gaps, total, t_min, b_max = _tabular_items(text, strike, colon_pad)
+    ink_h = b_max - t_min
+
+    if total <= w:
+        x = (w - total) // 2
+    else:
+        span = total - w
+        x = -max(0, min(span, int(scroll_offset)))
     y_base = y_top - t_min
     mid_y = y_top + ink_h // 2
     for i, (kind, iw, data) in enumerate(items):
@@ -152,65 +171,87 @@ def _draw_tabular(
         x += iw + (gaps[i] if i < len(gaps) else 0)
 
 
+def _draw_tabular_scrolled(
+    img: Image.Image,
+    text: str,
+    strike: int,
+    y_top: int,
+    col: tuple[int, int, int],
+    *,
+    colon_vis: bool = True,
+    colon_pad: int = 2,
+    scroll_t: float = 0.0,
+) -> None:
+    total = _tabular_width(text, strike, colon_pad)
+    off = 0
+    if total > img.width:
+        off = kfonts.pingpong_offset(total - img.width, scroll_t)
+    _draw_tabular(img, text, strike, y_top, col, colon_vis=colon_vis,
+                  colon_pad=colon_pad, scroll_offset=off)
+
+
 def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
-                 color: str = "00ff88", h24: bool = True, lang: str = "en") -> Image.Image:
+                 color: str = "00ff88", h24: bool = True, lang: str = "en",
+                 scroll_t: float = 0.0) -> Image.Image:
     col = _rgb(color)
     img = Image.new("RGB", (w, h), (0, 0, 0))
     d = ImageDraw.Draw(img)
 
     if style == "minimal":
-        _draw_tabular(img, _time(now, h24), 16, (h - 10) // 2, col, colon_pad=3)
+        _draw_tabular_scrolled(img, _time(now, h24), FIXED_STRIKE, (h - 10) // 2, col, colon_pad=3, scroll_t=scroll_t)
 
     elif style == "seconds":
-        _draw_tabular(img, _time(now, h24, True), 14, (h - 10) // 2, col, colon_pad=2)
+        _draw_tabular_scrolled(img, _time(now, h24, True), FIXED_STRIKE, (h - 10) // 2, col, colon_pad=2, scroll_t=scroll_t)
 
     elif style == "weekday":
         days = WEEKDAYS if str(lang).lower() == "ru" else WEEKDAYS_EN
         s = f"{days[now.weekday()]} {_time(now, h24)}"
-        _draw_tabular(img, s, 14 if str(lang).lower() == "ru" else 12, (h - 10) // 2, col, colon_pad=2)
+        _draw_tabular_scrolled(img, s, FIXED_STRIKE, (h - 10) // 2, col, colon_pad=2, scroll_t=scroll_t)
 
     elif style == "secondsbar":
-        _draw_tabular(img, _time(now, h24, True), 14, 1, col, colon_pad=2)
+        _draw_tabular_scrolled(img, _time(now, h24, True), FIXED_STRIKE, 1, col, colon_pad=2, scroll_t=scroll_t)
         d.rectangle([2, h - 3, w - 3, h - 2], fill=_dim(col, 0.25))
         frac = (now.hour * 3600 + now.minute * 60 + now.second) / 86400.0
         end = 2 + max(1, int(round((w - 5) * frac)))
         d.rectangle([2, h - 3, end, h - 2], fill=col)
 
     elif style == "blink":
-        _draw_tabular(
+        _draw_tabular_scrolled(
             img,
             _time(now, h24),
-            16,
+            FIXED_STRIKE,
             (h - 10) // 2,
             col,
             colon_vis=(now.second % 2 == 0),
             colon_pad=3,
+            scroll_t=scroll_t,
         )
 
     elif style == "daybar":
-        _draw_tabular(img, _time(now, h24), 14, 1, col, colon_pad=2)
+        _draw_tabular_scrolled(img, _time(now, h24), FIXED_STRIKE, 1, col, colon_pad=2, scroll_t=scroll_t)
         d.rectangle([2, h - 3, w - 3, h - 2], fill=_dim(col, 0.25))
         frac = (now.hour * 3600 + now.minute * 60 + now.second) / 86400.0
         end = 2 + max(1, int(round((w - 5) * frac)))
         d.rectangle([2, h - 3, end, h - 2], fill=col)
 
     else:
-        _draw_tabular(img, _time(now, h24), 16, (h - 10) // 2, col, colon_pad=3)
+        _draw_tabular_scrolled(img, _time(now, h24), FIXED_STRIKE, (h - 10) // 2, col, colon_pad=3, scroll_t=scroll_t)
 
     return img
 
 
 def frame_png(style: str, now: datetime, w: int = 64, h: int = 16,
-              color: str = "00ff88", h24: bool = True, lang: str = "en") -> bytes:
+              color: str = "00ff88", h24: bool = True, lang: str = "en",
+              scroll_t: float = 0.0) -> bytes:
     buf = io.BytesIO()
-    render_frame(style, now, w, h, color, h24, lang).save(buf, "PNG", optimize=True)
+    render_frame(style, now, w, h, color, h24, lang, scroll_t=scroll_t).save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
 def clock_gif(style: str, start: datetime, w: int = 64, h: int = 16,
               color: str = "00ff88", h24: bool = True, seconds: int = 60, lang: str = "en") -> bytes:
     """60 frames, one per second starting at `start`, played at 1000 ms per frame."""
-    frames = [render_frame(style, start + timedelta(seconds=i), w, h, color, h24, lang)
+    frames = [render_frame(style, start + timedelta(seconds=i), w, h, color, h24, lang, scroll_t=float(i))
               for i in range(seconds)]
     buf = io.BytesIO()
     frames[0].save(

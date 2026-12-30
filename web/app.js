@@ -1280,10 +1280,6 @@
   // ---------------------------------------------------------------- unified font catalog
   let UNIFIED_FONTS = [
     { id: 'pixel', name: 'Пиксельный' },
-    { id: 'pixel_thin', name: 'Пиксельный тонкий' },
-    { id: 'arcade', name: 'Аркадный' },
-    { id: 'bold', name: 'Жирный' },
-    { id: 'regular', name: 'Обычный' },
   ];
   function fillFontSelect(sel, fonts, current) {
     if (!sel) return;
@@ -2729,7 +2725,7 @@
         $('ecoUv').className = 'astro-val ' + (s.uv != null && s.uv >= 6 ? 'neg' : (s.uv != null && s.uv >= 3 ? 'sun-up' : 'pos'));
       }
       if ($('ecoKp')) {
-        $('ecoKp').textContent = (s.kp != null ? ('Kp ' + s.kp.toFixed(1)) : '—') + (s.kp_short ? (' · ' + s.kp_short) : '');
+        $('ecoKp').textContent = (s.kp != null ? ('Kp ' + s.kp.toFixed(1)) : '—') + (s.kp_label ? (' · ' + s.kp_label) : '');
         $('ecoKp').className = 'astro-val ' + (s.kp != null && s.kp >= 5 ? 'neg' : (s.kp != null && s.kp >= 4 ? 'sun-up' : 'pos'));
       }
       if ($('ecoPreviewImg')) $('ecoPreviewImg').src = '/api/eco/preview?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
@@ -3897,7 +3893,7 @@
     return {
       tab: active ? active.dataset.t : 'text',
       text: { text: $('txt').value, color: $('color').value,
-              rainbow: $('rainbow').checked, font: $('fontSel').value, size: +$('fontSize').value,
+              rainbow: $('rainbow').checked, font: 'pixel', size: 16,
               effect: $('fxSel').value, once: !!S.text.once },
       clock: { style: clockState.style, color: $('clockColor').value, h24: $('clockH24').checked },
       timer: { h: $('tHours').value, m: $('tMinutes').value, s: $('tSeconds').value,
@@ -3930,12 +3926,15 @@
       if (t.color) { $('color').value = t.color; S.text.color = t.color; }
       $('rainbow').checked = !!t.rainbow; S.text.rainbow = !!t.rainbow;
       if (t.font) {
+        // Legacy font choices are normalised to the single fixed pixel face.
         const fs = $('fontSel');
         const exists = Array.from(fs.options).some((o) => o.value === t.font);
         S.text.font = exists ? t.font : 'pixel';
         fs.value = S.text.font;
       }
-      if (t.size != null) { $('fontSize').value = t.size; S.text.size = +t.size; $('sizeVal').textContent = t.size + ' px'; }
+      S.text.size = 16;
+      if ($('fontSize')) $('fontSize').value = 16;
+      if ($('sizeVal')) $('sizeVal').textContent = '16 px';
       if (t.effect) { $('fxSel').value = t.effect; S.text.effect = t.effect; }
       S.text.once = !!t.once;
       syncLoopSeg();

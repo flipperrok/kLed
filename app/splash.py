@@ -63,7 +63,7 @@ def _text_mask(w: int, h: int, text: str = TEXT, centered: bool = False) -> tupl
     Connect text («ОНЛАЙН») sits right of the 12 px signal bars at x=15;
     the wider disconnect text («ОФФЛАЙН») is centred on its own.
     """
-    strip = kfonts.render_strip_mask(text, size=14, font_key="pixel", panel_h=h)
+    strip = kfonts.render_strip_mask(text, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=h)
     tw = strip.width
     tx = (w - tw) // 2 if centered else 15
     tmp = Image.new("L", (w, h), 0)

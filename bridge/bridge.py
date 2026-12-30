@@ -50,7 +50,7 @@ def _font_key(name: Optional[str]) -> str:
 
 
 def resolve_font(name: Optional[str]) -> Optional[str]:
-    """Accept a logical name (pixel/pixel_thin/arcade/bold/regular), file path, or None."""
+    """Resolve any legacy font name/path to the single fixed TerminusPixel16-Bold face."""
     return kfonts.resolve_font(name or DEFAULT_FONT)
 
 

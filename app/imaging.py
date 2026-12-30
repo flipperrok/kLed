@@ -164,9 +164,15 @@ def text_preview_png(text: str, color: str, w: int, h: int) -> bytes:
         fill = _rgb(color)
     except ValueError:
         fill = (255, 255, 255)
-    mask = kfonts.fit_strip_mask((text or "")[:12], font_key=kfonts.DEFAULT_FONT,
-                                 max_w=max(1, w - 2), panel_h=h, max_size=min(16, max(8, h - 2)))
-    kfonts.paste_strip(img, mask, max(1, (w - mask.width) // 2), fill)
+    # Never truncate or shrink: fixed 16 px TerminusPixel16-Bold; long lines show the
+    # first marquee frame left-aligned (the live Text screen scrolls them in frames).
+    mask = kfonts.render_strip_mask(text or "", size=kfonts.FIXED_FONT_SIZE,
+                                    font_key=kfonts.DEFAULT_FONT, panel_h=h)
+    if mask.width <= max(1, w - 2):
+        x = max(1, (w - mask.width) // 2)
+    else:
+        x = 1
+    kfonts.paste_strip(img, mask, x, fill, clip_x0=1, clip_x1=w)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()

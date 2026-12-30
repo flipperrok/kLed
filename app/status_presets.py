@@ -1,4 +1,9 @@
-"""Status presets: persistent status screens and «ПОМОДОРО» rendering."""
+"""Status presets: persistent status screens and «ПОМОДОРО» rendering.
+
+All status/countdown text uses the single system TerminusPixel16-Bold 16 px strike.
+Lines wider than 64 px are scrolled horizontally (ping-pong) at a readable speed
+instead of shrinking the font; short lines stay centered as before.
+"""
 from __future__ import annotations
 
 import io
@@ -36,6 +41,8 @@ def preset_text(pid: str, lang: str = "en") -> str:
     """Localized LED-panel label for a status preset (English default, Russian only on selection)."""
     tbl = PRESET_TEXT_RU if str(lang or "en").strip().lower() == "ru" else PRESET_TEXT_EN
     return tbl.get(pid, tbl["busy"])
+
+
 ALL_DEFS = PERSISTENT + [TIMED]
 DEF_BY_ID = {d["id"]: d for d in ALL_DEFS}
 
@@ -81,20 +88,20 @@ def max_text_chars(w: int = 64) -> int:
 
 
 def text_width(text: str, w: int = 64, font: str = kfonts.DEFAULT_FONT) -> int:
+    """Exact strip width in the single fixed 16 px system font (never shrunk)."""
     t = str(text or "").strip()
     if not t:
         return 0
-    return kfonts.fit_strip_mask(t, font_key=font, max_w=w, panel_h=16, max_size=16).width
+    return kfonts.render_strip_mask(t, size=kfonts.FIXED_FONT_SIZE, font_key=kfonts.normalize_font(font),
+                                    panel_h=16).width
 
 
 def text_fits(text: str, w: int = 64, font: str = kfonts.DEFAULT_FONT) -> bool:
+    """Validate custom preset text by allowed length; wider lines scroll, not shrink."""
     t = str(text or "").strip()
     if not t or len(t) > max_text_chars(w):
         return False
-    # Check against the selected font (or canonical pixel baseline) by measured panel width.
-    if font == "arcade":
-        return len(t) <= max_text_chars(w)
-    return text_width(t, w, font) <= w
+    return True
 
 
 def _rgb(color) -> tuple[int, int, int]:
@@ -145,23 +152,22 @@ def render_status_frame(
     w: int = 64,
     h: int = 16,
     font: str = kfonts.DEFAULT_FONT,
+    scroll_offset: int | None = None,
 ) -> Image.Image:
-    """Single-line status rendered with the unified crisp 1-bit font engine."""
+    """Single-line status rendered with the unified fixed-size 1-bit font engine."""
     col = _rgb(color)
     img = Image.new("RGB", (w, h), BLACK)
     fkey = kfonts.normalize_font(font)
-    mask = kfonts.fit_strip_mask(str(text or "").strip() or POMODORO_TEXT_DEFAULT,
-                                 font_key=fkey, max_w=w, panel_h=h, max_size=16)
+    norm_text = str(text or "").strip() or POMODORO_TEXT_DEFAULT
+    mask = kfonts.render_strip_mask(norm_text, size=kfonts.FIXED_FONT_SIZE,
+                                    font_key=fkey, panel_h=h)
     tw = mask.width
     cycle = animation_cycle_s(speed)
     phase = 0.0 if not cycle else (elapsed / cycle) % 1.0
     anim = animation if speed > 0 else "static"
     off = 0
     fill = col
-    if anim == "slide":
-        amp = max(2, min(7, max(0, (w - tw) // 2)))
-        off = int(round(amp * math.sin(2 * math.pi * phase)))
-    elif anim == "blink":
+    if anim == "blink":
         fill = col if phase < 0.55 else tuple(int(v * 0.25) for v in col)
     elif anim == "pulse":
         k = 0.38 + 0.62 * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
@@ -173,9 +179,26 @@ def render_status_frame(
             fill = tuple(int(v * 0.50) for v in col)
         else:
             fill = tuple(int(v * 0.35) for v in col)
-    x = (w - tw) // 2 + off
-    kfonts.paste_strip(img, mask, x, fill)
+
+    if tw <= w:
+        if anim == "slide":
+            amp = max(2, min(7, max(0, (w - tw) // 2)))
+            off = int(round(amp * math.sin(2 * math.pi * phase)))
+        x = (w - tw) // 2 + off
+    else:
+        # Wider than the panel: never shrink/substitute the font — scroll the full line.
+        span = tw - w
+        if scroll_offset is not None:
+            soff = max(0, min(span, int(scroll_offset)))
+        else:
+            soff = kfonts.pingpong_offset(span, elapsed)
+        x = -soff
+    kfonts.paste_strip(img, mask, x, fill, clip_x0=0, clip_x1=w)
     return img
+
+
+def _is_scrolling_text(text: str, w: int, font: str) -> bool:
+    return text_width(text, w, font) > w
 
 
 def build_status_gif(
@@ -186,32 +209,51 @@ def build_status_gif(
     fps: int = 20,
     font: str = kfonts.DEFAULT_FONT,
 ) -> bytes:
-    """Loopable GIF for a persistent status preset with a 1 px-crisp font."""
+    """Loopable GIF for a persistent status preset with a 1 px-crisp fixed 16 px font."""
     col = _rgb(color)
+    norm_text = str(text or "").strip() or POMODORO_TEXT_DEFAULT
+    scrolling = _is_scrolling_text(norm_text, 64, font)
+    if scrolling:
+        span = text_width(norm_text, 64, font) - 64
+        scroll_cycle = max(0.4, 2.0 * span / kfonts.SCROLL_SPEED)
+    else:
+        scroll_cycle = 0.0
+
     if speed <= 0 or animation == "static":
-        frames = [render_status_frame(text, color, "static", 0, 0.0, font=font)]
+        if scrolling:
+            cycle = scroll_cycle
+            n = max(2, min(120, int(round(cycle * fps))))
+            interval_ms = max(20, int(round(cycle * 1000.0 / n / 10.0)) * 10)
+            delay_cs = max(2, int(round(interval_ms / 10.0)))
+            frames = [
+                render_status_frame(norm_text, color, "static", 0, cycle * i / float(n), font=font)
+                for i in range(n)
+            ]
+            return _encode_block(frames, delay_cs, col)
+        frames = [render_status_frame(norm_text, color, "static", 0, 0.0, font=font)]
         delay_cs = 2
     else:
-        cycle = animation_cycle_s(speed)
+        cycle = max(animation_cycle_s(speed), scroll_cycle)
         n = max(2, min(120, int(round(cycle * fps))))
         interval_ms = max(20, int(round(cycle * 1000.0 / n / 10.0)) * 10)
         delay_cs = max(2, int(round(interval_ms / 10.0)))
         frames = [
-            render_status_frame(text, color, animation, speed, cycle * i / float(n), font=font)
+            render_status_frame(norm_text, color, animation, speed, cycle * i / float(n), font=font)
             for i in range(n)
         ]
     return _encode_block(frames, delay_cs, col)
 
 
-def render_timer_page(remaining: int, color="ff453a", w: int = 64, h: int = 16) -> Image.Image:
-    """Single-line countdown in crisp 1-bit tabular TerminusPixel Bold digits."""
+def render_timer_page(remaining: int, color="ff453a", w: int = 64, h: int = 16,
+                      scroll_t: float = 0.0) -> Image.Image:
+    """Single-line countdown in crisp 1-bit tabular TerminusPixel16-Bold at fixed 16 px."""
     col = _rgb(color)
     img = Image.new("RGB", (w, h), BLACK)
     text = format_remaining(max(0, int(remaining)))
     long_fmt = len(text) > 5
-    strike = 14 if long_fmt else 16
+    strike = clocks.FIXED_STRIKE
     colon_pad = 2 if long_fmt else 3
-    clocks._draw_tabular(img, text, strike, (h - 10) // 2, col, colon_pad=colon_pad)
+    clocks._draw_tabular_scrolled(img, text, strike, (h - 10) // 2, col, colon_pad=colon_pad, scroll_t=scroll_t)
     return img
 
 
@@ -260,8 +302,7 @@ def build_timed_block(
             for k in range(n)
         ]
     else:
-        timer_img = render_timer_page(start_remaining, color)
-        frames = [timer_img] * n
+        frames = [render_timer_page(start_remaining, color, scroll_t=k / float(fps)) for k in range(n)]
     interval_ms = int(round(1000.0 / fps))
     delay_cs = max(2, int(round(interval_ms / 10.0)))
     data = _encode_block(frames, delay_cs, col)
@@ -283,8 +324,8 @@ def build_timed_preview(
     col = _rgb(color)
     total_n = max(1, int(round(fps * 4.0)))
     split = int(round(fps * 3.0))
-    timer_img = render_timer_page(remaining, color)
-    frames = [timer_img] * split
+    timer_frames = [render_timer_page(remaining, color, scroll_t=k / float(fps)) for k in range(split)]
+    frames = list(timer_frames)
     for k in range(total_n - split):
         frames.append(
             render_pomodoro_status(color, animation, speed, k / float(fps), text=text, font=font)

@@ -42,36 +42,21 @@ ORANGE = (255, 130, 40)
 YELLOW = (255, 220, 110)
 
 FONT_OPTIONS = kfonts.FONT_OPTIONS
-_FONT_SPEC = {
-    "pixel": ("TerminusPixel16-Bold.ttf", 14),
-    "pixel_thin": ("TerminusPixel16-Medium.ttf", 14),
-    "arcade": ("PressStart2P-Regular.ttf", 16),
-    "bold": ("DejaVuSans-Bold.ttf", 14),
-    "regular": ("DejaVuSans.ttf", 14),
-}
-_font_cache: dict[tuple, ImageFont.FreeTypeFont] = {}
+EVENT_TITLE_SIZE = {"pixel": kfonts.FIXED_FONT_SIZE}
+EVENT_TERM_X0 = 16   # 14x14 icon lives at x=1..14; x=15 is the 1 px breathing gap
+EVENT_TERM_W = W - EVENT_TERM_X0  # 48 px text box for days/countdown next to the icon
 
 
 def font_for(key: str, size: Optional[int] = None) -> ImageFont.FreeTypeFont:
-    key = kfonts.normalize_font(key)
-    fn, sz = _FONT_SPEC[key]
-    if size is not None:
-        sz = size
-    k = (key, sz)
-    if k not in _font_cache:
-        _font_cache[k] = ImageFont.truetype(str(FONT_DIR / fn), sz)
-    return _font_cache[k]
-
-
-EVENT_TITLE_SIZE = {"pixel": 16, "pixel_thin": 16, "arcade": 16, "bold": 16, "regular": 16}
-EVENT_TERM_X0 = 16   # 14x14 icon lives at x=1..14; x=15 is the 1 px breathing gap
-EVENT_TERM_W = W - EVENT_TERM_X0  # 48 px text box for days/countdown next to the icon
+    """Return the single canonical TerminusPixel16-Bold 16 px font (legacy args ignored)."""
+    path = kfonts.resolve_font(kfonts.normalize_font(key))
+    return kfonts.truetype_cached(path or str(FONT_DIR / "TerminusPixel16-Bold.ttf"), kfonts.FIXED_FONT_SIZE)
 
 
 def event_text_style(cfg: dict) -> tuple[str, int]:
     """Single font key + logical size shared by every Events text surface."""
     key = kfonts.normalize_font(cfg.get("font"))
-    return key, EVENT_TITLE_SIZE.get(key, 16)
+    return key, kfonts.FIXED_FONT_SIZE
 
 
 def event_title_mask(cfg: dict, title: str) -> Image.Image:
@@ -80,18 +65,13 @@ def event_title_mask(cfg: dict, title: str) -> Image.Image:
 
 
 def event_text_mask(cfg: dict, text: str, gap: int = 1) -> Image.Image:
-    """Render event term/countdown with the exact same font key and strike as the title.
+    """Render event term/countdown with the exact same fixed 16 px font and strike as the title.
 
-    Never switches to another bundled font or a smaller strike for long strings; if the
-    text is wider than the 48 px box beside the icon the caller scrolls it instead.
+    Never switches to another font or a smaller strike for long strings; if the text is
+    wider than the 48 px box beside the icon the caller scrolls it instead.
     """
     key, size = event_text_style(cfg)
     return kfonts.render_strip_mask(text, size=size, font_key=key, panel_h=H, gap=gap)
-
-
-def micro_font(size: int = 10) -> ImageFont.FreeTypeFont:
-    """Small text in the same canonical TerminusPixel16-Bold face (size-only scaling)."""
-    return font_for("pixel", size)
 
 
 def _rgb(h: str, fallback=(255, 176, 32)) -> tuple[int, int, int]:
@@ -513,14 +493,14 @@ def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = F
         return [frame] * n
     if n == 1:
         return [_event_days_compose(event, cfg, mask, EVENT_TERM_X0)]
-    span = mask.width - EVENT_TERM_W
+    offsets = kfonts.scroll_offsets(mask.width, EVENT_TERM_W, frame_ms=EVENT_FRAME_MS,
+                                    speed=EVENT_SCROLL_SPEED)
     frames: list[Image.Image] = []
     for i in range(n):
-        t = i / float(n - 1)
-        # Smooth ping-pong: starts left-aligned (beginning visible), reveals the tail in the
-        # middle, returns to the start; every pixel of the term is shown without font swaps.
-        tri = 1.0 - abs(2.0 * t - 1.0)
-        x = EVENT_TERM_X0 - int(round(span * tri))
+        # Smooth ping-pong at the shared readable marquee speed (20 px/s): starts
+        # left-aligned, reveals the whole tail, returns without font swaps/shrinking.
+        off = offsets[i % len(offsets)]
+        x = EVENT_TERM_X0 - off
         frames.append(_event_days_compose(event, cfg, mask, x))
     return frames
 
@@ -539,21 +519,12 @@ def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
     col = (255, 85, 70) if (1 <= rem_sec <= 3) else accent
 
-    # Use the configured event font face (never a hardcoded font). HH:MM:SS needs six
-    # digits + colons in a 48 px box, so when the title size does not fit we step down
-    # the size of the SAME face, keeping normal 1 px tracking.
+    # Fixed 16 px event font: HH:MM:SS uses tight 0 px tracking if needed to fit the
+    # 48 px box; the face size never shrinks. (Max 23:59:59 is 46 px at gap 0.)
     key, size = event_text_style(cfg)
-    mask = None
-    for gap in (1, 0):
-        for sz in kfonts.candidate_sizes_for_fit(key, max_size=size):
-            cand = kfonts.render_strip_mask(hms, size=sz, font_key=key, panel_h=H, gap=gap)
-            if cand.width <= EVENT_TERM_W:
-                mask = cand
-                break
-        if mask is not None:
-            break
-    if mask is None:
-        mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H)
+    mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H, gap=1)
+    if mask.width > EVENT_TERM_W:
+        mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H, gap=0)
     x = EVENT_TERM_X0 + max(0, (EVENT_TERM_W - mask.width) // 2)
     kfonts.paste_strip(img, mask, x, col, clip_x0=EVENT_TERM_X0, clip_x1=W)
     return img
@@ -950,8 +921,8 @@ def reminder_due(item: dict, now: datetime, grace_s: int = 300) -> bool:
 
 def _reminder_mask(item: dict, default_font: str = kfonts.DEFAULT_FONT) -> Image.Image:
     fkey = kfonts.normalize_font(item.get("font") or default_font)
-    rsize = 8 if fkey == "arcade" else 12
-    return kfonts.render_strip_mask(item.get("text") or "", size=rsize, font_key=fkey, panel_h=H)
+    return kfonts.render_strip_mask(item.get("text") or "", size=kfonts.FIXED_FONT_SIZE,
+                                    font_key=fkey, panel_h=H)
 
 
 def _reminder_frame(item: dict, offset: int, shake: bool, default_font: str = kfonts.DEFAULT_FONT) -> Image.Image:
@@ -980,8 +951,8 @@ def build_reminder_media(item: dict, default_font: str = kfonts.DEFAULT_FONT) ->
         max_off = tw - 49 + 4
         off = 0
         while off < max_off:
-            for _ in range(2):
-                frames.append(_reminder_frame(item, off, (len(frames) // 4) % 2 == 0, default_font=default_font))
+            # 2 px per 120 ms frame (~16.7 px/s): readable marquee revealing the whole line.
+            frames.append(_reminder_frame(item, off, (len(frames) // 4) % 2 == 0, default_font=default_font))
             off += 2
         for _ in range(8):
             frames.append(_reminder_frame(item, max_off, True, default_font=default_font))
@@ -1148,54 +1119,80 @@ def _price_candidates(item: dict, value: float) -> list[str]:
     return [f"{v:.2f}", f"{v:.1f}", f"{v:.0f}"]
 
 
-def render_finance_frame(item: dict, price: Optional[float], change: Optional[float],
-                         stale: bool = False) -> Image.Image:
-    img = Image.new("RGB", (W, H), BLACK)
-    px = img.load()
-    d = ImageDraw.Draw(img)
-    mid = micro_font(12)
+def _finance_chars(item: dict, price: Optional[float], change: Optional[float], stale: bool):
     ticker = str(item.get("code") or "?")[:4]
     tcol = CYAN if item.get("type") == "currency" else GOLD
-    bbt = d.textbbox((0, 0), ticker, font=mid)
-    d.text((1, -bbt[1]), ticker, font=mid, fill=tcol)
-    up = change is None or change >= 0
-    col = GREEN if up else RED
-    if change is None:
-        col = GREY
-        pts = [(x0, 11) for x0 in range(6, 13)]
-    else:
-        rows_up = ["...#...", "..###..", ".#####.", "#######"]
-        rows = rows_up if up else list(reversed(rows_up))
-        pts = []
-        for j, row in enumerate(rows):
-            for i, ch in enumerate(row):
-                if ch == "#":
-                    pts.append((6 + i, 10 + j))
-    for (x0, y0) in pts:
-        if 0 <= x0 < W and 0 <= y0 < H:
-            px[x0, y0] = col
-    # big price on the right: x >= 22, max width 41 (5 chars at 14 px fit)
     if price is None:
-        txt, font = "--", font_for("pixel")
+        ptxt = "--"
     else:
-        cands = _price_candidates(item, float(price))
-        txt, font = None, None
-        for f in (font_for("pixel", 14), mid, micro_font(10)):
-            for cand in cands:
-                bb = d.textbbox((0, 0), cand, font=f)
-                if bb[2] - bb[0] <= 41:
-                    txt, font = cand, f
-                    break
-            if txt is not None:
-                break
-        if txt is None:
-            txt, font = cands[-1], micro_font(10)
-    bb = d.textbbox((0, 0), txt, font=font)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    x = W - tw - bb[0] - 1
-    y = (H - th) / 2.0 - bb[1] - 0.5
-    d.text((x, y), txt, font=font, fill=WHITE if not stale else AMBER_L)
+        ptxt = _price_candidates(item, float(price))[0]
+    pcol = AMBER_L if stale else WHITE
+    chars: list[tuple[str, tuple[int, int, int]]] = [(ch, tcol) for ch in ticker]
+    chars.append((" ", WHITE))
+    chars.extend((ch, pcol) for ch in ptxt)
+    if change is not None:
+        acol = GREEN if change >= 0 else RED
+        chars.append((" ", WHITE))
+        chars.append(("▲" if change >= 0 else "▼", acol))
+    return chars
+
+
+def _finance_strip(item: dict, price: Optional[float], change: Optional[float], stale: bool) -> Image.Image:
+    chars = _finance_chars(item, price, change, stale)
+    masks = [(kfonts.render_strip_mask(ch, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H), col)
+             for ch, col in chars]
+    total = sum(m.width for m, _ in masks) + max(0, len(masks) - 1)
+    strip = Image.new("RGB", (max(1, total), H), BLACK)
+    x = 0
+    for m, col in masks:
+        kfonts.paste_strip(strip, m, x, col)
+        x += m.width + 1
+    return strip
+
+
+def render_finance_frame(item: dict, price: Optional[float], change: Optional[float],
+                         stale: bool = False, scroll_offset: int = 0) -> Image.Image:
+    """Finance ticker line in the fixed 16 px system font; long lines scroll across 64 px."""
+    img = Image.new("RGB", (W, H), BLACK)
+    strip = _finance_strip(item, price, change, stale)
+    tw = strip.width
+    if tw <= W:
+        x = (W - tw) // 2
+    else:
+        x = -max(0, min(tw - W, int(scroll_offset)))
+    clip_x0 = max(0, -x)
+    clip_x1 = min(tw, clip_x0 + W)
+    if clip_x1 > clip_x0:
+        img.paste(strip.crop((clip_x0, 0, clip_x1, H)), (max(0, x), 0))
     return img
+
+
+def build_finance_media(item: dict, price: Optional[float], change: Optional[float],
+                        stale: bool = False) -> dict:
+    """Scrolling GIF/sprite for a finance ticker item (single frame when it fits)."""
+    strip = _finance_strip(item, price, change, stale)
+    tw = strip.width
+    if tw <= W:
+        frames = [render_finance_frame(item, price, change, stale)]
+        return {
+            "gif": _encode_gif(frames, 120),
+            "sprite": _sprite_png(frames),
+            "frames": 1,
+            "interval_ms": 0,
+            "scrolls": False,
+            "label": finance_label(item, price, change),
+        }
+    frame_ms = 100
+    offsets = kfonts.scroll_offsets(tw, W, frame_ms=frame_ms)
+    frames = [render_finance_frame(item, price, change, stale, scroll_offset=o) for o in offsets]
+    return {
+        "gif": _encode_gif(frames, frame_ms),
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": frame_ms,
+        "scrolls": True,
+        "label": finance_label(item, price, change),
+    }
 
 
 def finance_label(item: dict, price: Optional[float], change: Optional[float]) -> str:
@@ -1455,16 +1452,17 @@ def _draw_sunrise_sun(
                 px[xd2, yd2] = _mix(px[xd2, yd2], (255, 245, 175), 0.72 * w_diag)
 
 
-def _draw_alarm_digits_14(
+def _draw_alarm_digits(
     im: Image.Image,
     time_text: str,
     col: tuple[int, int, int],
     colon_k: float = 1.0,
     x0: int = 3,
 ) -> None:
-    """Crisp 1-bit tabular TerminusPixel16-Bold HH:MM (size 14) with subtle dark halo for sky contrast."""
+    """Crisp 1-bit tabular TerminusPixel16-Bold HH:MM at the fixed 16 px strike."""
     s = (time_text or "07:00").strip()[:5]
-    t_min, _b_max, dig_w = clocks._strike_metrics(14)
+    strike = kfonts.FIXED_FONT_SIZE
+    t_min, _b_max, dig_w = clocks._strike_metrics(strike)
     y_top = 3
     y_base = y_top - t_min
     mask_full = Image.new("L", (W, H), 0)
@@ -1478,7 +1476,7 @@ def _draw_alarm_digits_14(
                     colon_pts.append((cx, cy_dot))
             x += 3
         else:
-            m, gt, _ = clocks._glyph_mask(14, ch)
+            m, gt, _ = clocks._glyph_mask(strike, ch)
             dx = x + (dig_w - m.width) // 2
             mask_full.paste(255, (dx, y_base + gt), m)
             nxt = s[idx + 1] if (idx + 1) < len(s) else ""
@@ -1562,7 +1560,7 @@ def alarm_frame(
         else:
             dcol = _mix((130, 78, 38), (255, 224, 125), p)
             colon_k = 0.42 + 0.58 * breath
-        _draw_alarm_digits_14(im, time_text, dcol, colon_k=colon_k, x0=3)
+        _draw_alarm_digits(im, time_text, dcol, colon_k=colon_k, x0=3)
     elif variant == "waves":
         for y in range(H):
             t = y / (H - 1)

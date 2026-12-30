@@ -26,7 +26,7 @@ from typing import Optional
 import httpx
 from PIL import Image
 
-from . import astro, presets as scene_presets
+from . import astro, fonts as kfonts, presets as scene_presets
 
 W, H = 64, 16
 FRAME_MS = 140
@@ -112,23 +112,48 @@ def save_state(st: dict) -> None:
         pass
 
 
-def draw_5x6(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int]) -> int:
-    """Draw 5x6 text strictly inside safe panel area (x = 1..62, y = 1..14)."""
+def _glyph_5x6(ch: str) -> list[str]:
+    g = GLYPHS_5X6.get(ch)
+    if g is None:
+        g = GLYPHS_5X6.get(ch.upper(), GLYPHS_5X6[" "])
+    return g
+
+
+def _text_width_5x6(text: str) -> int:
+    if not text:
+        return 0
+    return sum(len(_glyph_5x6(ch)[0]) for ch in text) + max(0, len(text) - 1)
+
+
+def draw_5x6(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
+             scroll_offset: int = 0) -> int:
+    """Draw 5x6 text strictly inside safe panel area (x = 1..62, y = 1..14); long lines scroll."""
     px = im.load()
-    cx = x
+    total = _text_width_5x6(text)
+    view_w = W - 1 - x
+    off = max(0, min(max(0, total - view_w), int(scroll_offset))) if total > view_w else 0
+    cx = x - off
     for ch in text:
-        g = GLYPHS_5X6.get(ch)
-        if g is None:
-            g = GLYPHS_5X6.get(ch.upper(), GLYPHS_5X6[" "])
+        g = _glyph_5x6(ch)
         gw = len(g[0])
         for ry, row in enumerate(g):
             dy = y + ry
             if 1 <= dy < H - 1:
                 for rx, bit in enumerate(row):
-                    if bit == "1" and 1 <= cx + rx < W - 1:
+                    if bit == "1" and max(1, x) <= cx + rx < W - 1:
                         px[cx + rx, dy] = col
         cx += gw + 1
-    return max(0, cx - x - 1)
+    return total
+
+
+def draw_5x6_line(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
+                  step: int = 0, frame_ms: int = FRAME_MS, speed: float = kfonts.SCROLL_SPEED) -> int:
+    """Draw a 5x6 telemetry line and scroll it horizontally when it is wider than viewport."""
+    total = _text_width_5x6(text)
+    view_w = W - 1 - x
+    offsets = kfonts.scroll_offsets(total, view_w, frame_ms=frame_ms, speed=speed)
+    off = offsets[int(step) % len(offsets)]
+    return draw_5x6(im, x, y, text, col, scroll_offset=off)
 
 
 def _get_json(url: str, timeout: float = 8.0):
@@ -144,49 +169,49 @@ def _is_ru(lang: str) -> bool:
 def classify_aqi(eaqi: Optional[int], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
     ru = _is_ru(lang)
     if eaqi is None:
-        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
     v = int(eaqi)
     if v <= 25:
-        return ("Отличный" if ru else "Excellent", "ЧИСТО" if ru else "CLEAN", COL_GREEN)
+        return ("Отличный" if ru else "Excellent", "Отличный" if ru else "Excellent", COL_GREEN)
     if v <= 50:
-        return ("Хороший" if ru else "Good", "НОРМА" if ru else "GOOD", COL_GREEN)
+        return ("Хороший" if ru else "Good", "Хороший" if ru else "Good", COL_GREEN)
     if v <= 75:
-        return ("Умеренный" if ru else "Moderate", "УМЕР." if ru else "MOD.", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "Умеренный" if ru else "Moderate", COL_YELLOW)
     if v <= 100:
-        return ("Средний" if ru else "Fair", "СРЕДН." if ru else "FAIR", COL_ORANGE)
-    return ("Плохой" if ru else "Poor", "СМОГ" if ru else "POOR", COL_RED)
+        return ("Средний" if ru else "Fair", "Средний" if ru else "Fair", COL_ORANGE)
+    return ("Плохой" if ru else "Poor", "Плохой" if ru else "Poor", COL_RED)
 
 
 def classify_uv(uv: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
     ru = _is_ru(lang)
     if uv is None:
-        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
     v = float(uv)
     if v < 3.0:
-        return ("Низкий" if ru else "Low", "НИЗК." if ru else "LOW", COL_GREEN)
+        return ("Низкий" if ru else "Low", "Низкий" if ru else "Low", COL_GREEN)
     if v < 6.0:
-        return ("Умеренный" if ru else "Moderate", "УМЕР." if ru else "MOD.", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "Умеренный" if ru else "Moderate", COL_YELLOW)
     if v < 8.0:
-        return ("Высокий" if ru else "High", "ВЫСОК." if ru else "HIGH", COL_ORANGE)
-    return ("Опасный" if ru else "Extreme", "ОПАСНО" if ru else "EXTREME", COL_RED)
+        return ("Высокий" if ru else "High", "Высокий" if ru else "High", COL_ORANGE)
+    return ("Опасный" if ru else "Extreme", "Опасный" if ru else "Extreme", COL_RED)
 
 
 def classify_kp(kp: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
     ru = _is_ru(lang)
     if kp is None:
-        return ("Нет данных" if ru else "No data", "—", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
     v = float(kp)
     if v < 4.0:
-        return ("Спокойно" if ru else "Quiet", "НОРМА" if ru else "QUIET", COL_GREEN)
+        return ("Спокойно" if ru else "Quiet", "Спокойно" if ru else "Quiet", COL_GREEN)
     if v < 5.0:
-        return ("Возмущённо" if ru else "Unsettled", "ВОЗМУЩ" if ru else "UNSET.", COL_YELLOW)
+        return ("Возмущённо" if ru else "Unsettled", "Возмущённо" if ru else "Unsettled", COL_YELLOW)
     if v < 6.0:
-        return ("Магнитная буря G1" if ru else "Storm G1", "БУРЯ G1" if ru else "G1", COL_ORANGE)
+        return ("Магнитная буря G1" if ru else "Storm G1", "Магнитная буря G1" if ru else "Storm G1", COL_ORANGE)
     if v < 7.0:
-        return ("Магнитная буря G2" if ru else "Storm G2", "БУРЯ G2" if ru else "G2", COL_RED)
+        return ("Магнитная буря G2" if ru else "Storm G2", "Магнитная буря G2" if ru else "Storm G2", COL_RED)
     if v < 8.0:
-        return ("Сильная буря G3" if ru else "Strong storm G3", "БУРЯ G3" if ru else "G3", COL_RED)
-    return ("Шторм G4+" if ru else "Storm G4+", "БУРЯ G4" if ru else "G4+", COL_RED)
+        return ("Сильная буря G3" if ru else "Strong storm G3", "Сильная буря G3" if ru else "Strong storm G3", COL_RED)
+    return ("Шторм G4+" if ru else "Storm G4+", "Шторм G4+" if ru else "Storm G4+", COL_RED)
 
 
 def _fetch_air_sync(lat: float, lon: float) -> dict:
@@ -375,8 +400,8 @@ def _screen_aqi(summary: dict, step: int) -> Image.Image:
         l2 = f"PM {pm_txt}"
     else:
         l2 = "PM —"
-    draw_5x6(im, 19, 1, l1, col)
-    draw_5x6(im, 19, 9, l2, (185, 222, 206))
+    draw_5x6_line(im, 19, 1, l1, col, step)
+    draw_5x6_line(im, 19, 9, l2, (185, 222, 206), step)
     return im
 
 
@@ -384,7 +409,7 @@ def _screen_uv(summary: dict, step: int) -> Image.Image:
     im = Image.new("RGB", (W, H), BLACK)
     px = im.load()
     uv = summary.get("uv")
-    _, short, col = classify_uv(uv, summary.get("lang", "en"))
+    title, short, col = classify_uv(uv, summary.get("lang", "en"))
     cx, cy = 8, 8
     for dy in range(-3, 4):
         for dx in range(-3, 4):
@@ -402,8 +427,8 @@ def _screen_uv(summary: dict, step: int) -> Image.Image:
         l1 = f"УФ {uv:.1f}" if uv is not None else "УФ —"
     else:
         l1 = f"UV {uv:.1f}" if uv is not None else "UV —"
-    draw_5x6(im, 19, 1, l1, col)
-    draw_5x6(im, 19, 9, short, (214, 210, 184))
+    draw_5x6_line(im, 19, 1, l1, col, step)
+    draw_5x6_line(im, 19, 9, short, (214, 210, 184), step)
     return im
 
 
@@ -425,7 +450,7 @@ def _screen_kp(summary: dict, step: int) -> Image.Image:
         px[ax, ay] = pc
 
     l1 = f"Kp {kp:.1f}" if kp is not None else "Kp —"
-    draw_5x6(im, 19, 1, l1, col)
+    draw_5x6_line(im, 19, 1, l1, col, step)
     # 9-segment Kp scale bar at x = 19..53, y = 10..14 (strictly inside y=1..14, x=1..62)
     lit = 0 if kp is None else max(1, min(9, int(round(kp))))
     for b in range(1, 10):

@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from PIL import Image, ImageDraw
 
-from . import eco, fonts as kfonts, presets as scene_presets
+from . import fonts as kfonts, presets as scene_presets
 
 W, H = 64, 16
 BLACK = (0, 0, 0)
@@ -358,21 +358,86 @@ def _draw_sensor_icon(im: Image.Image, kind: str) -> None:
                     px[2 + rx, 3 + ry] = (255, 214, 90)
 
 
-def render_sensor_card_frame(card: dict[str, Any]) -> Image.Image:
-    """Render one 64x16 Home Sensor card strictly inside x = 1..62, y = 1..14."""
-    im = Image.new("RGB", (W, H), BLACK)
-    _draw_sensor_icon(im, str(card.get("icon") or "home"))
+def _sensor_chars(card: dict):
     c1 = _rgb(str(card.get("line1_color") or "ffd666"), (255, 214, 102))
     c2 = _rgb(str(card.get("line2_color") or "37eb91"), (55, 235, 145))
-    v1 = str(card.get("line1_value") or "—").strip()[:11]
-    v2 = str(card.get("line2_value") or "").strip()[:11]
+    v1 = str(card.get("line1_value") or "—").strip()
+    v2 = str(card.get("line2_value") or "").strip()
+    chars: list[tuple[str, tuple[int, int, int]]] = [(ch, c1) for ch in v1]
     if v2:
-        eco.draw_5x6(im, 19, 1, v1, c1)
-        eco.draw_5x6(im, 19, 9, v2, c2)
+        chars.append((" ", c2))
+        chars.extend((ch, c2) for ch in v2)
+    return chars
+
+
+def _sensor_strip(card: dict) -> Image.Image:
+    chars = _sensor_chars(card)
+    masks = [(kfonts.render_strip_mask(ch, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H), col)
+             for ch, col in chars]
+    total = sum(m.width for m, _ in masks) + max(0, len(masks) - 1)
+    strip = Image.new("RGB", (max(1, total), H), BLACK)
+    x = 0
+    for m, col in masks:
+        kfonts.paste_strip(strip, m, x, col)
+        x += m.width + 1
+    return strip
+
+
+SENSOR_TEXT_X0 = 19
+SENSOR_TEXT_W = W - 1 - SENSOR_TEXT_X0  # x = 19..62 inside the safe frame
+
+
+def render_sensor_card_frame(card: dict[str, Any], scroll_offset: int = 0) -> Image.Image:
+    """Render one 64x16 Home Sensor card in the fixed 16 px system font; long lines scroll."""
+    im = Image.new("RGB", (W, H), BLACK)
+    _draw_sensor_icon(im, str(card.get("icon") or "home"))
+    strip = _sensor_strip(card)
+    tw = strip.width
+    if tw <= SENSOR_TEXT_W:
+        x = SENSOR_TEXT_X0 + (SENSOR_TEXT_W - tw) // 2
     else:
-        eco.draw_5x6(im, 19, 5, v1, c1)
+        x = SENSOR_TEXT_X0 - max(0, min(tw - SENSOR_TEXT_W, int(scroll_offset)))
+    clip_x0 = max(0, SENSOR_TEXT_X0 - x)
+    clip_x1 = min(tw, clip_x0 + SENSOR_TEXT_W)
+    if clip_x1 > clip_x0:
+        im.paste(strip.crop((clip_x0, 0, clip_x1, H)), (max(SENSOR_TEXT_X0, x), 0))
     return im
 
+
+def build_sensor_media(card: dict[str, Any]) -> dict[str, Any]:
+    """Scrolling GIF/sprite for a Home Sensor card (single frame when it fits)."""
+    strip = _sensor_strip(card)
+    tw = strip.width
+    if tw <= SENSOR_TEXT_W:
+        frames = [render_sensor_card_frame(card)]
+        return {
+            "gif": scene_presets._encode_gif_raw(frames, 2, scene_presets.make_palette(frames, 16), use_delta=False),
+            "sprite": _sprite_png_sensor(frames),
+            "frames": 1,
+            "interval_ms": 0,
+            "scrolls": False,
+        }
+    frame_ms = 100
+    offsets = kfonts.scroll_offsets(tw, SENSOR_TEXT_W, frame_ms=frame_ms)
+    frames = [render_sensor_card_frame(card, scroll_offset=o) for o in offsets]
+    pal = scene_presets.make_palette(frames, 16)
+    gif = scene_presets._encode_gif_raw(frames, 10, pal, use_delta=False)
+    return {
+        "gif": gif,
+        "sprite": _sprite_png_sensor(frames),
+        "frames": len(frames),
+        "interval_ms": frame_ms,
+        "scrolls": True,
+    }
+
+
+def _sprite_png_sensor(frames: list[Image.Image]) -> bytes:
+    sp = Image.new("RGB", (W * len(frames), H), BLACK)
+    for i, fr in enumerate(frames):
+        sp.paste(fr, (i * W, 0))
+    buf = io.BytesIO()
+    sp.save(buf, "PNG")
+    return buf.getvalue()
 
 def _draw_notify_icon(im: Image.Image, kind: str, accent: tuple[int, int, int], pulse: float = 1.0) -> int:
     """Draw 12x12 left notification badge and return text start x."""
@@ -467,7 +532,7 @@ def build_notify_media(payload: dict[str, Any]) -> dict[str, Any]:
 
     x0 = 1 if icon == "none" else 15
     avail_w = W - 1 - x0
-    fit_mask = kfonts.fit_strip_mask(text, font_key=fkey, max_w=avail_w, panel_h=H, max_size=14)
+    fit_mask = kfonts.render_strip_mask(text, size=kfonts.FIXED_FONT_SIZE, font_key=fkey, panel_h=H)
     frames: list[Image.Image] = []
     iv = 110
 
@@ -480,7 +545,7 @@ def build_notify_media(payload: dict[str, Any]) -> dict[str, Any]:
             kfonts.paste_strip(fr, fit_mask, tx, accent, clip_x0=x0, clip_x1=W - 1)
             frames.append(fr)
     else:
-        mask = kfonts.render_strip_mask(text, size=14, font_key=fkey, panel_h=H)
+        mask = kfonts.render_strip_mask(text, size=kfonts.FIXED_FONT_SIZE, font_key=fkey, panel_h=H)
         tw = mask.width
         total_travel = avail_w + tw
         n_scroll = max(24, min(140, int(round((total_travel / 22.0) * 1000.0 / iv))))
