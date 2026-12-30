@@ -91,7 +91,7 @@ def text_fits(text: str, w: int = 64, font: str = kfonts.DEFAULT_FONT) -> bool:
     t = str(text or "").strip()
     if not t or len(t) > max_text_chars(w):
         return False
-    # Check against the selected font (or pixel baseline) — arcade 8px fits 8 chars, pixel 12px fits 9+.
+    # Check against the selected font (or canonical pixel baseline) by measured panel width.
     if font == "arcade":
         return len(t) <= max_text_chars(w)
     return text_width(t, w, font) <= w

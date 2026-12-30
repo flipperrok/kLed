@@ -24,8 +24,8 @@ from PIL import Image, ImageDraw, ImageFont
 from . import fonts as kfonts, presets as scene_presets
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-FONT_TEMP_PATH = BASE_DIR / "fonts" / "TerminusPixel14-Bold.ttf"
-FONT_RANGE_PATH = BASE_DIR / "fonts" / "TerminusPixel12-Bold.ttf"
+FONT_TEMP_PATH = BASE_DIR / "fonts" / "TerminusPixel16-Bold.ttf"
+FONT_RANGE_PATH = BASE_DIR / "fonts" / "TerminusPixel16-Bold.ttf"
 
 W, H = 64, 16
 FRAME_MS = 140
@@ -768,7 +768,7 @@ def fmt_temp(v: Optional[float]) -> str:
 
 
 def _crop_1bit_glyphs(text: str, strike: int) -> tuple[list[tuple[list[list[int]], int]], int, int]:
-    """Rasterize ``text`` at exact bitmap ``strike`` (12 or 14) with 1-px tight kerning."""
+    """Rasterize ``text`` in the canonical pixel face at size 12/14 with 1-px tight kerning."""
     font_file, eff_size, _ = kfonts.resolve_strike("pixel", strike, panel_h=H)
     items: list[tuple[list[list[int]], int]] = []
     tops: list[int] = []
@@ -790,7 +790,7 @@ def _render_frame(icon: str, t: int, temp_text: Optional[str] = None,
     img.paste(weather_icon(icon, t), (0, 0))
     px = img.load()
     if range_segs is not None:
-        # Center cap/digit baseline ("0", 8 px tall in strike 12) strictly at y = 4..11
+        # Center cap/digit baseline ("0", size 12) strictly at y = 4..11
         # (4 px top, 4 px bottom; degree sign sits at y = 3..6) and x inside safe box 18..62.
         _, d_top, d_bot = _crop_1bit_glyphs("0", 12)
         origin_y = (H - (d_bot - d_top)) // 2 - d_top
@@ -809,7 +809,7 @@ def _render_frame(icon: str, t: int, temp_text: Optional[str] = None,
                                 px[x + rx, dy] = col
                 x += gw + 1
     else:
-        # Center cap/digit baseline ("0", 10 px tall in strike 14) strictly at y = 3..12
+        # Center cap/digit baseline ("0", size 14) strictly at y = 3..12
         # (3 px top, 3 px bottom; degree sign sits at y = 2..5) and x inside safe box 18..62.
         text = temp_text or "--°"
         _, d_top, d_bot = _crop_1bit_glyphs("0", 14)

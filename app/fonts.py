@@ -1,8 +1,9 @@
 """Unified 5-font catalog and crisp 1-bit pixel rasterizer shared by app and BLE bridge.
 
 Every text surface in kLed («Текст», «События», «Напоминания», «Пресеты») uses the same
-5 bundled fonts, native bitmap strike snapping, and 1-bit threshold rasterization with
-zero grey anti-aliasing so glyphs look pixel-for-pixel identical everywhere.
+bundled fonts and 1-bit rasterization with zero grey anti-aliasing so glyphs look
+pixel-for-pixel identical everywhere. The default «pixel» face is always the same
+TerminusPixel16-Bold outline font: only the requested size changes, never the font file.
 """
 from __future__ import annotations
 
@@ -78,10 +79,11 @@ def available_fonts() -> list[dict[str, str]]:
 
 
 def resolve_strike(font_path: Optional[str], size: int, panel_h: int = 16) -> tuple[Optional[str], int, bool]:
-    """Return (ttf_path, native_render_size, is_pixel_bitmap).
+    """Return (ttf_path, render_size, is_pixel_bitmap).
 
-    - Pixel fonts snap to exact integer bitmap strikes (TerminusPixel 12/14/16, PressStart2P 8/16)
-      so stems and diacritics never fracture or blur.
+    - «pixel» / «pixel_thin» always load the canonical TerminusPixel16-Bold / -Medium
+      face and only vary the render size, so every screen shares one начертание/font file.
+    - «arcade» uses PressStart2P only when explicitly selected as a font option.
     - Vector fonts (DejaVu Bold / Regular) map their em size on 16 px panels so full Cyrillic
       strings including uppercase Й/Ё and descenders (р, у, щ, д) never clip top or bottom.
     """
@@ -89,18 +91,13 @@ def resolve_strike(font_path: Optional[str], size: int, panel_h: int = 16) -> tu
         return font_path, size, False
     key = normalize_font(font_path)
     if key == "pixel":
-        if size <= 9:
-            p = FONTS_DIR / "PressStart2P-Regular.ttf"
-            return (str(p), 8, True) if p.is_file() else (resolve_font(key), size, False)
-        strike = 12 if size <= 12 else (14 if size <= 14 else 16)
-        p = FONTS_DIR / f"TerminusPixel{strike}-Bold.ttf"
+        p = FONTS_DIR / "TerminusPixel16-Bold.ttf"
         if p.is_file():
-            return str(p), strike, True
+            return str(p), size, True
     elif key == "pixel_thin":
-        strike = 12 if size <= 12 else (14 if size <= 14 else 16)
-        p = FONTS_DIR / f"TerminusPixel{strike}-Medium.ttf"
+        p = FONTS_DIR / "TerminusPixel16-Medium.ttf"
         if p.is_file():
-            return str(p), strike, True
+            return str(p), size, True
     elif key == "arcade":
         p = FONTS_DIR / "PressStart2P-Regular.ttf"
         if p.is_file():
@@ -148,7 +145,9 @@ def _char_1bit(font_file: str, eff_size: int, ch: str, threshold: int = 128) -> 
     ox = pad - l
     oy = pad - t
     img = Image.new("L", (cw, ch_h), 0)
-    ImageDraw.Draw(img).text((ox, oy), ch, fill=255, font=font)
+    draw = ImageDraw.Draw(img)
+    draw.fontmode = "1"  # crisp 1-bit rasterization at every scaled size (no grey AA)
+    draw.text((ox, oy), ch, fill=255, font=font)
     px = img.load()
     lit_ys = [y for y in range(ch_h) if any(px[x, y] >= threshold for x in range(cw))]
     if not lit_ys:
@@ -270,12 +269,10 @@ def render_strip_mask(
 
 
 def candidate_sizes_for_fit(font_key: Optional[str], max_size: int = 16) -> list[int]:
-    """Ordered candidate logical sizes (largest first) without duplicate native strikes."""
+    """Ordered candidate logical sizes (largest first) for the same font face."""
     key = normalize_font(font_key)
-    if key == "pixel":
-        base = [16, 14, 12, 8]
-    elif key == "pixel_thin":
-        base = [16, 14, 12]
+    if key in ("pixel", "pixel_thin"):
+        base = list(range(min(max_size, 16), 7, -1))
     elif key == "arcade":
         base = [16, 8]
     else:

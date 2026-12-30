@@ -43,8 +43,8 @@ YELLOW = (255, 220, 110)
 
 FONT_OPTIONS = kfonts.FONT_OPTIONS
 _FONT_SPEC = {
-    "pixel": ("TerminusPixel14-Bold.ttf", 14),
-    "pixel_thin": ("TerminusPixel14-Medium.ttf", 14),
+    "pixel": ("TerminusPixel16-Bold.ttf", 14),
+    "pixel_thin": ("TerminusPixel16-Medium.ttf", 14),
     "arcade": ("PressStart2P-Regular.ttf", 16),
     "bold": ("DejaVuSans-Bold.ttf", 14),
     "regular": ("DejaVuSans.ttf", 14),
@@ -64,18 +64,34 @@ def font_for(key: str, size: Optional[int] = None) -> ImageFont.FreeTypeFont:
 
 
 EVENT_TITLE_SIZE = {"pixel": 16, "pixel_thin": 16, "arcade": 16, "bold": 16, "regular": 16}
+EVENT_TERM_X0 = 16   # 14x14 icon lives at x=1..14; x=15 is the 1 px breathing gap
+EVENT_TERM_W = W - EVENT_TERM_X0  # 48 px text box for days/countdown next to the icon
+
+
+def event_text_style(cfg: dict) -> tuple[str, int]:
+    """Single font key + logical size shared by every Events text surface."""
+    key = kfonts.normalize_font(cfg.get("font"))
+    return key, EVENT_TITLE_SIZE.get(key, 16)
 
 
 def event_title_mask(cfg: dict, title: str) -> Image.Image:
-    key = kfonts.normalize_font(cfg.get("font"))
-    return kfonts.render_strip_mask(title, size=EVENT_TITLE_SIZE.get(key, 16), font_key=key, panel_h=H)
+    key, size = event_text_style(cfg)
+    return kfonts.render_strip_mask(title, size=size, font_key=key, panel_h=H)
+
+
+def event_text_mask(cfg: dict, text: str, gap: int = 1) -> Image.Image:
+    """Render event term/countdown with the exact same font key and strike as the title.
+
+    Never switches to another bundled font or a smaller strike for long strings; if the
+    text is wider than the 48 px box beside the icon the caller scrolls it instead.
+    """
+    key, size = event_text_style(cfg)
+    return kfonts.render_strip_mask(text, size=size, font_key=key, panel_h=H, gap=gap)
 
 
 def micro_font(size: int = 10) -> ImageFont.FreeTypeFont:
-    k = ("__micro12", size)
-    if k not in _font_cache:
-        _font_cache[k] = ImageFont.truetype(str(FONT_DIR / "TerminusPixel12-Bold.ttf"), size)
-    return _font_cache[k]
+    """Small text in the same canonical TerminusPixel16-Bold face (size-only scaling)."""
+    return font_for("pixel", size)
 
 
 def _rgb(h: str, fallback=(255, 176, 32)) -> tuple[int, int, int]:
@@ -456,25 +472,57 @@ def _draw_center(d, text, font, fill, x0=0, width=W, yoff=0):
     d.text((x, y), text, font=font, fill=fill)
 
 
-def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False, lang: str = "en") -> Image.Image:
+def _event_term_text(days: int, target_today: bool, lang: str) -> str:
+    ru = str(lang or "en").strip().lower() == "ru"
+    if days < 0:
+        return "ПРОШЛО" if ru else "PASSED"
+    if days == 0 and target_today:
+        return "СЕГОДНЯ!" if ru else "TODAY!"
+    return plural_days(days, lang)
+
+
+def _event_days_compose(event: dict, cfg: dict, mask: Image.Image, x: int) -> Image.Image:
     img = Image.new("RGB", (W, H), BLACK)
     accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
     ic = _icon_14(event.get("icon") or "gift", accent)
     img.paste(ic, (1, 1), ic)
-    ru = str(lang or "en").strip().lower() == "ru"
-    if days < 0:
-        txt = "ПРОШЛО" if ru else "PASSED"
-    elif days == 0 and target_today:
-        txt = "СЕГОДНЯ!" if ru else "TODAY!"
-    else:
-        txt = plural_days(days, lang)
-    fkey = kfonts.normalize_font(cfg.get("font"))
-    mask = kfonts.fit_strip_mask(txt, font_key=fkey, max_w=47, panel_h=H, max_size=14)
-    if mask.width > 47 and fkey != "pixel":
-        mask = kfonts.fit_strip_mask(txt, font_key="pixel", max_w=47, panel_h=H, max_size=12)
-    x = 17 + max(0, (47 - mask.width) // 2)
-    kfonts.paste_strip(img, mask, x, accent, clip_x0=16, clip_x1=W)
+    kfonts.paste_strip(img, mask, x, accent, clip_x0=EVENT_TERM_X0, clip_x1=W)
     return img
+
+
+def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False, lang: str = "en") -> Image.Image:
+    txt = _event_term_text(days, target_today, lang)
+    mask = event_text_mask(cfg, txt)
+    if mask.width <= EVENT_TERM_W:
+        x = EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2
+    else:
+        # Wider than the 48 px box: keep the same font/strike and left-align (the GIF
+        # variant scrolls it horizontally via _event_days_frames).
+        x = EVENT_TERM_X0
+    return _event_days_compose(event, cfg, mask, x)
+
+
+def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = False,
+                       lang: str = "en", count_frames: int = 1) -> list[Image.Image]:
+    """Frames for the icon + days screen; long terms marquee instead of changing font."""
+    txt = _event_term_text(days, target_today, lang)
+    mask = event_text_mask(cfg, txt)
+    n = max(1, int(count_frames))
+    if mask.width <= EVENT_TERM_W:
+        frame = _event_days_compose(event, cfg, mask, EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2)
+        return [frame] * n
+    if n == 1:
+        return [_event_days_compose(event, cfg, mask, EVENT_TERM_X0)]
+    span = mask.width - EVENT_TERM_W
+    frames: list[Image.Image] = []
+    for i in range(n):
+        t = i / float(n - 1)
+        # Smooth ping-pong: starts left-aligned (beginning visible), reveals the tail in the
+        # middle, returns to the start; every pixel of the term is shown without font swaps.
+        tri = 1.0 - abs(2.0 * t - 1.0)
+        x = EVENT_TERM_X0 - int(round(span * tri))
+        frames.append(_event_days_compose(event, cfg, mask, x))
+    return frames
 
 
 def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.Image:
@@ -491,39 +539,23 @@ def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
     col = (255, 85, 70) if (1 <= rem_sec <= 3) else accent
 
-    t_min, _b_max, dig_w = clocks._strike_metrics(12)
-    colon_pad = 1
-    items: list[tuple[str, int, tuple[Image.Image, int] | None]] = []
-    for ch in hms:
-        if ch == ":":
-            items.append(("colon", 1 + colon_pad * 2, None))
-        else:
-            m, gt, _ = clocks._glyph_mask(12, ch)
-            items.append(("digit", dig_w, (m, gt)))
-    total = 0
-    gaps: list[int] = []
-    for i, (kind, iw, _) in enumerate(items):
-        total += iw
-        if i + 1 < len(items):
-            nk = items[i + 1][0]
-            g = 0 if (kind == "colon" or nk == "colon") else 1
-            gaps.append(g)
-            total += g
-    x0_box, w_box, y_top = 16, 48, 4
-    x = x0_box + (w_box - total) // 2
-    y_base = y_top - t_min
-    px = img.load()
-    for i, (kind, iw, data) in enumerate(items):
-        if kind == "digit" and data is not None:
-            m, gt = data
-            dx = x + (iw - m.width) // 2
-            img.paste(col, (dx, y_base + gt), m)
-        elif kind == "colon":
-            cx = x + colon_pad
-            if 0 <= cx < W:
-                px[cx, y_top + 2] = col
-                px[cx, y_top + 5] = col
-        x += iw + (gaps[i] if i < len(gaps) else 0)
+    # Use the configured event font face (never a hardcoded font). HH:MM:SS needs six
+    # digits + colons in a 48 px box, so when the title size does not fit we step down
+    # the size of the SAME face, keeping normal 1 px tracking.
+    key, size = event_text_style(cfg)
+    mask = None
+    for gap in (1, 0):
+        for sz in kfonts.candidate_sizes_for_fit(key, max_size=size):
+            cand = kfonts.render_strip_mask(hms, size=sz, font_key=key, panel_h=H, gap=gap)
+            if cand.width <= EVENT_TERM_W:
+                mask = cand
+                break
+        if mask is not None:
+            break
+    if mask is None:
+        mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H)
+    x = EVENT_TERM_X0 + max(0, (EVENT_TERM_W - mask.width) // 2)
+    kfonts.paste_strip(img, mask, x, col, clip_x0=EVENT_TERM_X0, clip_x1=W)
     return img
 
 
@@ -797,14 +829,14 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
         }
 
     days = val
-    a = _event_days_frame(event, cfg, days, False, lang)
     n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
+    aframes = _event_days_frames(event, cfg, days, False, lang, n_count)
     bframes = _event_title_frames(event, cfg, title_s)
     # Consistent order everywhere: event title first, then icon + remaining term.
     iv = EVENT_FRAME_MS
 
-    def pack(title_frames: list[Image.Image], days_count: int, step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
-        frames = list(title_frames) + [a] * max(1, days_count)
+    def pack(title_frames: list[Image.Image], day_frames: list[Image.Image], step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
+        frames = list(title_frames) + list(day_frames)
         delays = [step_ms] * len(frames)
         if multi:
             # Keep the last (icon + term) frame on screen while the next event GIF uploads,
@@ -812,10 +844,11 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
             _append_event_hold(frames, delays, EVENT_ROTATE_HOLD_MS)
         return frames, delays, _encode_gif(frames, step_ms, delays_ms=delays)
 
-    frames, delays, gif = pack(bframes, n_count, EVENT_FRAME_MS)
+    frames, delays, gif = pack(bframes, aframes, EVENT_FRAME_MS)
     if len(gif) > 25500 and len(bframes) > 2:
         iv = EVENT_FRAME_MS * 2
-        frames, delays, gif = pack(bframes[::2], max(1, n_count // 2), iv)
+        a2 = aframes[::2] or aframes[:1]
+        frames, delays, gif = pack(bframes[::2], a2, iv)
     total_s = sum(delays) / 1000.0
     sprite = _sprite_png(frames)
     if ru:
@@ -1429,7 +1462,7 @@ def _draw_alarm_digits_14(
     colon_k: float = 1.0,
     x0: int = 3,
 ) -> None:
-    """Crisp 1-bit tabular TerminusPixel14-Bold HH:MM with subtle dark halo for sky contrast."""
+    """Crisp 1-bit tabular TerminusPixel16-Bold HH:MM (size 14) with subtle dark halo for sky contrast."""
     s = (time_text or "07:00").strip()[:5]
     t_min, _b_max, dig_w = clocks._strike_metrics(14)
     y_top = 3

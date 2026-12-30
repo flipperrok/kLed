@@ -12,14 +12,10 @@ from __future__ import annotations
 import io
 import math
 from functools import lru_cache
-from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
-from . import presets as scene_presets
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-FONT_PATH = BASE_DIR / "fonts" / "TerminusPixel14-Bold.ttf"
+from . import fonts as kfonts, presets as scene_presets
 
 W, H = 64, 16
 TEXT = "ОНЛАЙН"
@@ -62,19 +58,16 @@ _WHITE = (255, 255, 255)
 
 
 def _text_mask(w: int, h: int, text: str = TEXT, centered: bool = False) -> tuple[Image.Image, int, int]:
-    """Mask of the pixel-font text and its left ink edge / width (64x16 layout).
+    """Mask of the canonical pixel-font text and its left ink edge / width (64x16 layout).
 
-    Connect text («ОНЛАЙН», 48 px) sits right of the 12 px signal bars at x=15;
-    the wider disconnect text («ОФФЛАЙН», 56 px) is centred on its own.
+    Connect text («ОНЛАЙН») sits right of the 12 px signal bars at x=15;
+    the wider disconnect text («ОФФЛАЙН») is centred on its own.
     """
-    font = ImageFont.truetype(str(FONT_PATH), 14)
-    tmp = Image.new("L", (w, h), 0)
-    d = ImageDraw.Draw(tmp)
-    bb = d.textbbox((0, 0), text, font=font)
-    tw = bb[2] - bb[0]
+    strip = kfonts.render_strip_mask(text, size=14, font_key="pixel", panel_h=h)
+    tw = strip.width
     tx = (w - tw) // 2 if centered else 15
-    ty = (h - (bb[3] - bb[1])) / 2.0 - bb[1] - 0.5
-    d.text((tx - bb[0], ty), text, font=font, fill=255)
+    tmp = Image.new("L", (w, h), 0)
+    tmp.paste(strip, (tx, 0))
     return tmp, tx, tw
 
 

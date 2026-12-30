@@ -1,9 +1,9 @@
 """Clock styles designed for this project (server-rendered crisp 1-bit pixel fonts).
 
-Each style is drawn into the panel-size bitmap using the bundled Terminus Pixel bold
-strikes (12 / 14 / 16 px) with tabular digit cells and zero grey anti-aliasing so digits
-stay razor-sharp at any panel brightness (including 1-5%) and never shift horizontally
-as seconds tick.
+Each style is drawn into the panel-size bitmap using the single bundled Terminus Pixel 16
+Bold face (only the requested size changes: 12 / 14 / 16 px) with tabular digit cells and
+zero grey anti-aliasing so digits stay razor-sharp at any brightness and never shift as
+seconds tick.
 """
 from __future__ import annotations
 
@@ -32,11 +32,12 @@ _glyph_cache: dict[tuple[int, str], tuple[Image.Image, int, int]] = {}
 _metrics_cache: dict[int, tuple[int, int, int]] = {}
 
 
-def _pixel_font(strike: int) -> ImageFont.FreeTypeFont:
-    strike = 12 if strike <= 12 else (14 if strike <= 14 else 16)
-    if strike not in _font_cache:
-        _font_cache[strike] = ImageFont.truetype(str(FONTS_DIR / f"TerminusPixel{strike}-Bold.ttf"), strike)
-    return _font_cache[strike]
+def _pixel_font(size: int) -> ImageFont.FreeTypeFont:
+    # One face everywhere: TerminusPixel16-Bold scaled to the requested size only.
+    size = max(6, min(32, int(size)))
+    if size not in _font_cache:
+        _font_cache[size] = ImageFont.truetype(str(FONTS_DIR / "TerminusPixel16-Bold.ttf"), size)
+    return _font_cache[size]
 
 
 def _glyph_mask(strike: int, ch: str) -> tuple[Image.Image, int, int]:

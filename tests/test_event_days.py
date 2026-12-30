@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from app import extras
+from app import extras, fonts as kfonts
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -124,6 +124,104 @@ class EventMediaOrderTest(unittest.TestCase):
                     img = extras._event_days_frame(self.event, self.cfg, days, False, lang)
                     self.assertEqual(img.size, (extras.W, extras.H))
                     self.assertTrue(img.getbbox() is not None)
+
+
+class EventFontConsistencyTest(unittest.TestCase):
+    """Regression: every Events text surface uses the configured font and same strike."""
+
+    def setUp(self):
+        self.event = {
+            "id": "e-font",
+            "name": "Новый год",
+            "date": "2027-01-01",
+            "time": "00:00",
+            "icon": "gift",
+            "color": "",
+            "yearly": True,
+        }
+        self.cfg = {"font": "pixel", "color": "ffb020", "duration": 5}
+
+    def _expected_days_frame(self, cfg, event, mask, x):
+        img = Image.new("RGB", (extras.W, extras.H), extras.BLACK)
+        accent = extras._rgb(event.get("color") or cfg.get("color"), extras.AMBER)
+        ic = extras._icon_14(event.get("icon") or "gift", accent)
+        img.paste(ic, (1, 1), ic)
+        kfonts.paste_strip(img, mask, x, accent, clip_x0=extras.EVENT_TERM_X0, clip_x1=extras.W)
+        return img
+
+    def test_new_year_1_day_and_christmas_7_days_share_title_font_strike(self):
+        cases = [
+            ("Новый год", "1 день", 1),
+            ("Рождество", "7 дней", 7),
+        ]
+        for name, term, days in cases:
+            with self.subTest(name=name, term=term):
+                event = dict(self.event, name=name)
+                title_mask = extras.event_title_mask(self.cfg, name)
+                term_mask = extras.event_text_mask(self.cfg, term)
+                expected_title = kfonts.render_strip_mask(name, size=16, font_key="pixel", panel_h=16)
+                expected_term = kfonts.render_strip_mask(term, size=16, font_key="pixel", panel_h=16)
+                self.assertEqual(title_mask.tobytes(), expected_title.tobytes())
+                self.assertEqual(term_mask.tobytes(), expected_term.tobytes())
+                shrunk = kfonts.render_strip_mask(term, size=12, font_key="pixel", panel_h=16)
+                self.assertNotEqual(term_mask.tobytes(), shrunk.tobytes())
+                self.assertLessEqual(term_mask.width, extras.EVENT_TERM_W)
+                x = extras.EVENT_TERM_X0 + (extras.EVENT_TERM_W - term_mask.width) // 2
+                frame = extras._event_days_frame(event, self.cfg, days, False, "ru")
+                expected_frame = self._expected_days_frame(self.cfg, event, term_mask, x)
+                self.assertEqual(frame.tobytes(), expected_frame.tobytes())
+
+    def test_all_fonts_and_day_forms_keep_configured_font_strike(self):
+        terms = ["1 день", "2 дня", "7 дней", "21 день", "25 дней", "101 день",
+                 "1 day", "7 days", "ПРОШЛО", "PASSED"]
+        for font in kfonts.FONT_IDS:
+            cfg = dict(self.cfg, font=font)
+            key, size = extras.event_text_style(cfg)
+            self.assertEqual(key, font)
+            for term in terms:
+                with self.subTest(font=font, term=term):
+                    mask = extras.event_text_mask(cfg, term)
+                    expected = kfonts.render_strip_mask(term, size=size, font_key=font, panel_h=16)
+                    self.assertEqual(mask.tobytes(), expected.tobytes())
+
+    def test_long_day_term_scrolls_in_same_font_instead_of_shrinking(self):
+        frames = extras._event_days_frames(self.event, self.cfg, 21, False, "ru", count_frames=15)
+        self.assertEqual(len(frames), 15)
+        self.assertGreater(len({fr.tobytes() for fr in frames}), 1)
+        self.assertEqual(frames[0].tobytes(), extras._event_days_frame(self.event, self.cfg, 21, False, "ru").tobytes())
+        term_mask = extras.event_text_mask(self.cfg, "21 день")
+        self.assertGreater(term_mask.width, extras.EVENT_TERM_W)
+        for fr in frames:
+            self.assertEqual(fr.size, (extras.W, extras.H))
+            self.assertTrue(fr.getbbox() is not None)
+
+    def test_live_countdown_uses_configured_event_font_family(self):
+        event = dict(self.event, name="Рождество")
+        for font in kfonts.FONT_IDS:
+            cfg = dict(self.cfg, font=font)
+            frame = extras.render_event_countdown_frame(event, cfg, 3600)
+            accent = extras._rgb(cfg["color"], extras.AMBER)
+            key, _size = extras.event_text_style(cfg)
+            mask = None
+            for gap in (1, 0):
+                for sz in kfonts.candidate_sizes_for_fit(key, max_size=16):
+                    cand = kfonts.render_strip_mask("01:00:00", size=sz, font_key=key, panel_h=16, gap=gap)
+                    if cand.width <= extras.EVENT_TERM_W:
+                        mask = cand
+                        break
+                if mask is not None:
+                    break
+            self.assertIsNotNone(mask)
+            self.assertLessEqual(mask.width, extras.EVENT_TERM_W)
+            x = extras.EVENT_TERM_X0 + (extras.EVENT_TERM_W - mask.width) // 2
+            expected = self._expected_days_frame(cfg, event, mask, x)
+            px = expected.load()
+            for yy in range(extras.H):
+                for mx in range(mask.width):
+                    xx = x + mx
+                    if extras.EVENT_TERM_X0 <= xx < extras.W and mask.getpixel((mx, yy)):
+                        px[xx, yy] = accent
+            self.assertEqual(frame.tobytes(), expected.tobytes())
 
 
 class EventUiOrderTest(unittest.TestCase):

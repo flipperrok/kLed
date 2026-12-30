@@ -6,6 +6,8 @@ import re
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from . import fonts as kfonts
+
 
 def _rgb(value: str) -> tuple[int, int, int]:
     s = (value or "").strip().lstrip("#")
@@ -156,18 +158,15 @@ def first_frame_png(data: bytes, w: int, h: int) -> bytes:
 
 
 def text_preview_png(text: str, color: str, w: int, h: int) -> bytes:
-    """Tiny 64x16 preview of a text item for the media library."""
+    """Tiny 64x16 preview of a text item for the media library (canonical pixel face)."""
     img = Image.new("RGB", (w, h), (0, 0, 0))
-    d = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.load_default(size=max(8, h - 2))
-    except TypeError:
-        font = ImageFont.load_default()
     try:
         fill = _rgb(color)
     except ValueError:
         fill = (255, 255, 255)
-    d.text((1, 0), (text or "")[:12], fill=fill, font=font)
+    mask = kfonts.fit_strip_mask((text or "")[:12], font_key=kfonts.DEFAULT_FONT,
+                                 max_w=max(1, w - 2), panel_h=h, max_size=min(16, max(8, h - 2)))
+    kfonts.paste_strip(img, mask, max(1, (w - mask.width) // 2), fill)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
