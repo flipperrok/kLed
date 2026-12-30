@@ -3631,6 +3631,16 @@ async def _push_events(force: bool = False) -> bool:
 
     # ---- Phase 1: Live per-second HH:MM:SS countdown (< 24 h): title -> icon + countdown
     if phase == "countdown":
+        # If the event was already showing its >=24 h days screen when it crossed the
+        # 24 h boundary, let that screen finish its normal cycle first (the GIF holds the
+        # last frame while the countdown frame uploads) instead of cutting it mid-way.
+        if (
+            not force
+            and st.get("sub_stage") == "days"
+            and shown > 0
+            and (now - shown) < _event_total_s(ev, st) - 0.05
+        ):
+            return False
         title_scrolls = extras.event_title_mask(st, ev.get("name") or "").width > extras.W
         sub = "count" if val <= 60 else (st.get("sub_stage") if st.get("sub_stage") in ("title", "count") else "title")
         cd_ticks = int(st.get("cd_ticks") or 0)
@@ -3843,6 +3853,11 @@ async def _push_events(force: bool = False) -> bool:
         shown = 0.0
         ev = items[idx]
         phase, val = extras.event_phase(ev, now_dt)
+        if phase in ("countdown", "celebrate"):
+            # Next event needs the live (< 24 h) countdown or celebration media: let the
+            # corresponding branch upload it on the next tick instead of flashing a
+            # pre-rendered days/preview GIF first.
+            return False
     if shown <= 0 and st.get("last_key") and not force:
         st["last_key"] = ""
         st["last_attempt"] = 0

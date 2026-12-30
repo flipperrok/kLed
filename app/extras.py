@@ -93,10 +93,20 @@ def _mix(a, b, k):
     return tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3))
 
 
-def _encode_gif(frames: list[Image.Image], interval_ms: int, n_colors: int = 16) -> bytes:
-    delay_cs = max(2, int(round(interval_ms / 10.0)))
+def _encode_gif(
+    frames: list[Image.Image],
+    interval_ms: int,
+    n_colors: int = 16,
+    delays_ms: list[int] | None = None,
+) -> bytes:
     pal = scene_presets.make_palette(frames, n_colors)
-    return scene_presets._encode_gif_raw(frames, delay_cs, pal, use_delta=False)
+    if delays_ms is None:
+        delay_cs = max(2, int(round(interval_ms / 10.0)))
+        return scene_presets._encode_gif_raw(frames, delay_cs, pal, use_delta=False)
+    delays_cs = [max(2, min(65535, int(round(ms / 10.0)))) for ms in delays_ms]
+    if len(delays_cs) != len(frames):
+        raise ValueError("delays_ms must match frames length")
+    return scene_presets._encode_gif_raw(frames, delays_cs, pal, use_delta=False)
 
 
 def _encode_png(img: Image.Image) -> bytes:
@@ -242,6 +252,26 @@ EVENT_FRAME_MS = 100
 EVENT_FIREWORK_MS = 80
 EVENT_MIN_SCREEN_S = 5      # every event screen stays at least 5 seconds
 EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after target moment
+# Loop guard for the final frame: while the next GIF/PNG is uploaded over BLE
+# (typically 1-4 s) the panel must keep the last frame instead of wrapping the GIF back
+# to frame 0 (which made the title restart from a lone "Н"). Each hold frame uses a
+# 2.4 s delay (within the hardware-verified <=254 cs range) so decoders that clamp long
+# GIF delays still hold long enough.
+EVENT_LIVE_HOLD_MS = 3000   # after the live (< 24 h) title, before the first countdown PNG
+EVENT_ROTATE_HOLD_MS = 12000  # after icon + term, while the next event GIF is uploading
+EVENT_HOLD_STEP_MS = 2400
+
+
+def _append_event_hold(frames: list[Image.Image], delays: list[int], hold_ms: int) -> None:
+    if not frames or hold_ms <= 0:
+        return
+    last = frames[-1]
+    left = int(hold_ms)
+    while left > 0:
+        step = min(EVENT_HOLD_STEP_MS, left)
+        frames.append(last)
+        delays.append(step)
+        left -= step
 
 
 def load_events() -> dict:
@@ -602,20 +632,24 @@ def _draw_sparkles_around_text(im: Image.Image, t_sec: float, mask: Image.Image,
 
 
 def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en") -> dict:
-    """Title-only GIF used after the live per-second '< 24h' countdown interval."""
+    """Title-only GIF used before the live per-second '< 24h' countdown interval."""
     title_s = event_title_duration(event, cfg)
-    frames = _event_title_frames(event, cfg, title_s)
-    if hold_tail and frames:
-        # Hold the final frame (lit title for short names, empty after scroll for long names)
-        # so the panel never flashes black before the next 1-second frame arrives.
-        frames = frames + [frames[-1]] * 6
-    gif = _encode_gif(frames, EVENT_FRAME_MS)
     iv = EVENT_FRAME_MS
-    if len(gif) > 25500 and len(frames) > 4:
-        frames = frames[::2]
+
+    def pack(base: list[Image.Image], step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
+        frames = list(base)
+        delays = [step_ms] * len(frames)
+        if hold_tail:
+            _append_event_hold(frames, delays, EVENT_LIVE_HOLD_MS)
+        return frames, delays, _encode_gif(frames, step_ms, delays_ms=delays)
+
+    base = _event_title_frames(event, cfg, title_s)
+    frames, delays, gif = pack(base, iv)
+    if len(gif) > 25500 and len(base) > 4:
         iv = EVENT_FRAME_MS * 2
-        gif = _encode_gif(frames, iv)
-    total_s = len(frames) * iv / 1000.0
+        base = base[::2]
+        frames, delays, gif = pack(base, iv)
+    total_s = sum(delays) / 1000.0
     return {
         "gif": gif,
         "sprite": _sprite_png(frames),
@@ -767,19 +801,22 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
     bframes = _event_title_frames(event, cfg, title_s)
     # Consistent order everywhere: event title first, then icon + remaining term.
-    frames = list(bframes) + [a] * n_count
-    # Hold the last (icon + term) frame briefly ONLY when rotating across multiple events so
-    # BLE upload of the next event never wraps back to frame 0.
-    tail_frames: list[Image.Image] = ([a] * 6) if (multi and bframes) else []
-    frames += tail_frames
-    gif = _encode_gif(frames, EVENT_FRAME_MS)
+    iv = EVENT_FRAME_MS
+
+    def pack(title_frames: list[Image.Image], days_count: int, step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
+        frames = list(title_frames) + [a] * max(1, days_count)
+        delays = [step_ms] * len(frames)
+        if multi:
+            # Keep the last (icon + term) frame on screen while the next event GIF uploads,
+            # without letting the file grow past the 25.5 KB panel GIF cap.
+            _append_event_hold(frames, delays, EVENT_ROTATE_HOLD_MS)
+        return frames, delays, _encode_gif(frames, step_ms, delays_ms=delays)
+
+    frames, delays, gif = pack(bframes, n_count, EVENT_FRAME_MS)
     if len(gif) > 25500 and len(bframes) > 2:
-        frames2 = bframes[::2] + [a] * max(1, n_count // 2) + (tail_frames[::2] if tail_frames else [])
-        gif = _encode_gif(frames2, EVENT_FRAME_MS * 2)
-        frames = frames2
-        total_s = len(frames2) * EVENT_FRAME_MS * 2 / 1000.0
-    else:
-        total_s = len(frames) * EVENT_FRAME_MS / 1000.0
+        iv = EVENT_FRAME_MS * 2
+        frames, delays, gif = pack(bframes[::2], max(1, n_count // 2), iv)
+    total_s = sum(delays) / 1000.0
     sprite = _sprite_png(frames)
     if ru:
         day_label = "прошло" if days < 0 else plural_days(days, "ru")
@@ -787,7 +824,7 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     else:
         day_label = "passed" if days < 0 else plural_days(days, "en")
         ev_label = f"event “{event['name']}” · {day_label}"
-    return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": EVENT_FRAME_MS,
+    return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": iv,
             "total_s": total_s, "count_s": count_s, "title_s": title_s, "days": days,
             "phase": phase, "label": ev_label}
 

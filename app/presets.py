@@ -191,7 +191,8 @@ def quantize_rgb(img: Image.Image, palette: bytes) -> Image.Image:
     return img.convert("RGB").quantize(palette=_pal_ref(palette), dither=Image.Dither.NONE).convert("RGB")
 
 
-def _encode_gif_raw(frames: list[Image.Image], delay_cs: int, palette: bytes, use_delta: bool = False) -> bytes:
+def _encode_gif_raw(frames: list[Image.Image], delay_cs: int | list[int], palette: bytes, use_delta: bool = False) -> bytes:
+    """Encode full-frame GIF89a; `delay_cs` may be one delay or a per-frame list."""
     w, h = frames[0].size
     c = max(4, min(32, len(palette) // 3))
     ct_bits = c.bit_length() - 2
@@ -204,14 +205,18 @@ def _encode_gif_raw(frames: list[Image.Image], delay_cs: int, palette: bytes, us
     out = bytearray()
     out += b"GIF89a" + struct.pack("<HHBBB", w, h, 0x80 | 0x70 | ct_bits, 0, 0) + bytes(pal)
     out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    if isinstance(delay_cs, (list, tuple)):
+        delays_cs = [max(2, min(65535, int(d))) for d in delay_cs]
+    else:
+        delays_cs = None
+        fixed_delay_cs = max(2, min(65535, int(delay_cs)))
     disp_byte = 0x04 if use_delta else 0x08
-    gce = bytes([0x21, 0xF9, 0x04, disp_byte]) + struct.pack("<H", delay_cs) + b"\x00\x00"
 
     lzw_cache: dict[bytes, bytes] = {}
     q_cache: dict[bytes, bytes] = {}
     prev_idx: bytes | None = None
 
-    for fr in frames:
+    for fi, fr in enumerate(frames):
         rgb_bytes = fr.tobytes()
         idx_bytes = q_cache.get(rgb_bytes)
         if idx_bytes is None:
@@ -228,6 +233,8 @@ def _encode_gif_raw(frames: list[Image.Image], delay_cs: int, palette: bytes, us
         if lzw is None:
             lzw = _gif_lzw_encode(sub, mcs)
             lzw_cache[sub] = lzw
+        frame_dc = delays_cs[fi] if delays_cs is not None else fixed_delay_cs
+        gce = bytes([0x21, 0xF9, 0x04, disp_byte]) + struct.pack("<H", frame_dc) + b"\x00\x00"
         out += gce + struct.pack("<BHHHHB", 0x2C, x0, y0, dw, dh, 0) + lzw
 
     out.append(0x3B)
