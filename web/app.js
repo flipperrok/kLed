@@ -1,6 +1,8 @@
-(function () {
+(async function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
+  const uiLang = () => ((window.kledGetLang && window.kledGetLang()) || 'en');
+  const localizeDefaultName = (v, ru, en) => ((v === ru || v === en) ? (uiLang() === 'ru' ? ru : en) : (v || ''));
   const W = 64, H = 16, CELL = 10;
   const DEFAULT_SPEED = 25;
   const APP_VERSION = (document.querySelector('meta[name="kled-version"]') || {}).content || '';
@@ -1106,6 +1108,7 @@
       animation: cfg.animation || 'static',
       speed: String(S.speed),
       font: PRESET_UI.font || cfg.font || 'pixel',
+      lang: uiLang(),
       t: String(Date.now()),
     });
     if (id === 'busy_timer') { q.set('duration_min', String(cfg.duration_min || 25)); q.set('text', cfg.text || presetDefaultText()); }
@@ -1120,6 +1123,7 @@
       animation: cfg.animation || 'static',
       speed: String(S.speed),
       font: PRESET_UI.font || cfg.font || 'pixel',
+      lang: uiLang(),
       t: String(Date.now()),
     });
     if (id === 'busy_timer') {
@@ -1293,7 +1297,8 @@
     });
   }
   async function loadPresets() {
-    if (PRESET_UI.loaded) { presetPoll(); return; }
+    if (PRESET_UI.loaded && PRESET_UI.lang === uiLang()) { presetPoll(); return; }
+    PRESET_UI.lang = uiLang();
     try {
       const meta = await api('/api/presets');
       PRESET_UI.meta = meta;
@@ -1791,8 +1796,8 @@
     SETTINGS = st;
     const sel = $('tzSel');
     sel.innerHTML = '';
-    const pop = document.createElement('optgroup'); pop.label = 'Популярные';
-    const oth = document.createElement('optgroup'); oth.label = 'Все часовые пояса';
+    const pop = document.createElement('optgroup'); pop.setAttribute('label', 'Популярные');
+    const oth = document.createElement('optgroup'); oth.setAttribute('label', 'Все часовые пояса');
     st.zones.forEach((z) => {
       const o = document.createElement('option');
       o.value = z.id;
@@ -2345,7 +2350,7 @@
       const r = await api('/api/astro/prefs', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ screen_sec: sec }) });
       ASTRO_UI.screen_sec = (r && r.screen_sec != null) ? +r.screen_sec : sec;
       renderAstroTiming();
-      if ($('astroPreviewImg')) $('astroPreviewImg').src = '/api/astro/preview?t=' + Date.now();
+      if ($('astroPreviewImg')) $('astroPreviewImg').src = '/api/astro/preview?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
       const activeTab = document.querySelector('#tabs .tab.active');
       if (activeTab && activeTab.dataset.t === 'astro') loadAstroMainPreview();
       toast('Интервал смены экранов сохранён');
@@ -2354,7 +2359,7 @@
   }
   async function loadAstroMainPreview() {
     try {
-      const r = await fetch('/api/astro/sprite?t=' + Date.now());
+      const r = await fetch('/api/astro/sprite?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now());
       if (!r.ok) return;
       const n = parseInt(r.headers.get('X-Frames') || '1', 10) || 1;
       const iv = parseInt(r.headers.get('X-Interval') || '140', 10) || 140;
@@ -2394,7 +2399,7 @@
         $('astroDelta').className = 'astro-val ' + ((s.delta_s || 0) >= 0 ? 'pos' : 'neg');
       }
       if ($('astroMoonImg')) $('astroMoonImg').src = '/api/astro/moon.png?t=' + Date.now();
-      if ($('astroPreviewImg')) $('astroPreviewImg').src = '/api/astro/preview?t=' + Date.now();
+      if ($('astroPreviewImg')) $('astroPreviewImg').src = '/api/astro/preview?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
       loadAstroMainPreview();
       refreshModeStatus();
     } catch (e) {
@@ -2488,7 +2493,7 @@
   // ---------------------------------------------------------------- ecology (AQI / UV / Kp)
   async function loadEcoMainPreview() {
     try {
-      const r = await fetch('/api/eco/sprite?t=' + Date.now());
+      const r = await fetch('/api/eco/sprite?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now());
       if (!r.ok) return;
       const n = parseInt(r.headers.get('X-Frames') || '1', 10) || 1;
       const iv = parseInt(r.headers.get('X-Interval') || '140', 10) || 140;
@@ -2536,7 +2541,7 @@
         $('ecoKp').textContent = (s.kp != null ? ('Kp ' + s.kp.toFixed(1)) : '—') + (s.kp_short ? (' · ' + s.kp_short) : '');
         $('ecoKp').className = 'astro-val ' + (s.kp != null && s.kp >= 5 ? 'neg' : (s.kp != null && s.kp >= 4 ? 'sun-up' : 'pos'));
       }
-      if ($('ecoPreviewImg')) $('ecoPreviewImg').src = '/api/eco/preview?t=' + Date.now();
+      if ($('ecoPreviewImg')) $('ecoPreviewImg').src = '/api/eco/preview?lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
       loadEcoMainPreview();
       refreshModeStatus();
     } catch (e) {
@@ -2660,7 +2665,7 @@
       $('haNotifyCurl').textContent = "curl -X POST " + location.origin + "/api/notify -H 'Content-Type: application/json' -d '{\"text\":\"Печать завершена!\",\"icon\":\"print\",\"color\":\"00d4ff\",\"duration\":12}'";
     }
     try {
-      const [mr, sr] = await Promise.all([api('/api/mqtt'), api('/api/sensors')]);
+      const [mr, sr] = await Promise.all([api('/api/mqtt'), api('/api/sensors?lang=' + encodeURIComponent(uiLang()))]);
       const cfg = (mr && mr.config) || {};
       if ($('mqttEnabled')) $('mqttEnabled').checked = !!cfg.enabled;
       if ($('mqttHost')) $('mqttHost').value = cfg.host || '';
@@ -3202,7 +3207,7 @@
         return '<div class="ex-row">' +
           '<span class="ex-idx">' + (i + 1) + '</span>' +
           '<select data-ev-i="' + i + '" data-ev-f="icon" class="sm">' + EV_UI.icons.map((ic) => '<option value="' + ic + '"' + (ic === (ev.icon || 'gift') ? ' selected' : '') + '>' + ({ gift: 'Подарок', tree: 'Ёлка', cake: 'Торт', case: 'Чемодан', heart: 'Сердце', star: 'Звезда', balloon: 'Шар' }[ic] || ic) + '</option>').join('') + '</select>' +
-          '<input type="text" class="grow" placeholder="Название события" value="' + plEsc(ev.name || '') + '" data-ev-i="' + i + '" data-ev-f="name">' +
+          '<input type="text" class="grow" placeholder="Название события" value="' + plEsc(localizeDefaultName(ev.name, 'Новое событие', 'New event')) + '" data-ev-i="' + i + '" data-ev-f="name">' +
           '<input type="date" value="' + plEsc(ev.date || '') + '" data-ev-i="' + i + '" data-ev-f="date">' +
           '<input type="time" value="' + plEsc(ev.time || '00:00') + '" data-ev-i="' + i + '" data-ev-f="time" title="Время события">' +
           '<label class="ev-yearly' + (ev.yearly ? ' on' : '') + '" title="Повторять ежегодно — после 24 ч салюта дата сама перенесётся на следующий год"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="yearly"' + (ev.yearly ? ' checked' : '') + '>Ежегодно</label>' +
@@ -3213,7 +3218,7 @@
       }).join('');
     }
     const im = $('evPreviewImg');
-    if (im) im.src = EV_UI.items.length ? ('/api/events/preview?index=0&t=' + Date.now()) : '';
+    if (im) im.src = EV_UI.items.length ? ('/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now()) : '';
   }
   setInterval(() => {
     if (!EV_UI.items.length || !EV_UI.fetchedAt) return;
@@ -3232,7 +3237,7 @@
       const celTxt = window.tr ? window.tr('салют!') : 'салют!';
       if (i === 0 && prev !== celTxt && b.text === 'салют!') {
         const im = $('evPreviewImg');
-        if (im) im.src = '/api/events/preview?index=0&t=' + Date.now();
+        if (im) im.src = '/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
       }
     });
   }, 200);
@@ -3314,7 +3319,7 @@
       return '<div class="ex-row">' +
         '<label class="ex-toggle" title="Включить напоминание"><input type="checkbox" data-rem-i="' + i + '" data-rem-f="enabled"' + (it.enabled !== false ? ' checked' : '') + '>Вкл</label>' +
         extra +
-        '<input type="text" class="grow" placeholder="Текст напоминания" value="' + plEsc(it.text || '') + '" data-rem-i="' + i + '" data-rem-f="text">' +
+        '<input type="text" class="grow" placeholder="Текст напоминания" value="' + plEsc(localizeDefaultName(it.text, 'Новое напоминание', 'New reminder')) + '" data-rem-i="' + i + '" data-rem-f="text">' +
         '<select data-rem-i="' + i + '" data-rem-f="repeat" class="sm">' +
           [['daily', 'Ежедневно'], ['weekdays', 'По будням'], ['once', 'Один раз'], ['interval', 'Каждые N мин']].map(([v, n]) => '<option value="' + v + '"' + (rep === v ? ' selected' : '') + '>' + n + '</option>').join('') +
         '</select>' +
@@ -3381,7 +3386,7 @@
     });
   }
   $('remAdd').addEventListener('click', async () => {
-    REM_UI.items.push({ id: 'rem' + Date.now(), text: 'Новое напоминание', time: '12:00', repeat: 'daily', color: 'ffb020', duration: 45, enabled: true, font: REM_UI.font || 'pixel', interval_min: 120, window_start: '09:00', window_end: '21:00' });
+    REM_UI.items.push({ id: 'rem' + Date.now(), text: (window.tr ? window.tr('Новое напоминание') : 'Новое напоминание'), time: '12:00', repeat: 'daily', color: 'ffb020', duration: 45, enabled: true, font: REM_UI.font || 'pixel', interval_min: 120, window_start: '09:00', window_end: '21:00' });
     await remSave(true);
   });
   $('remDismiss').addEventListener('click', async () => {
@@ -3784,6 +3789,9 @@
   window.kledOnLangChange = function () {
     try { loadWebFlashCatalog(); } catch (e) { /* ignore */ }
     try { refreshClockPreviews(); fetchClockMain(); } catch (e) { /* ignore */ }
+    try { PRESET_UI.loaded = false; loadPresets(); } catch (e) { /* ignore */ }
+    try { LIVE.key = ''; pollLive(); refreshModeStatus(); } catch (e) { /* ignore */ }
+    try { loadGateway(true); } catch (e) { /* ignore */ }
     const active = document.querySelector('#tabs .tab.active');
     const tab = active ? active.dataset.t : '';
     try {
@@ -3792,9 +3800,8 @@
       else if (tab === 'sleep') slLoad();
       else if (tab === 'alarm') alLoad();
       else if (tab === 'events') evLoad();
+      else if (tab === 'ha') loadHaTab();
       else if (tab === 'presets') {
-        PRESET_UI.loaded = false;
-        loadPresets();
         const act = PRESET_UI.active;
         loadPresetMainPreview(act && act.active ? act.id : (PRESET_UI.mainId || 'busy'));
       }
@@ -3810,7 +3817,7 @@
   if (window.kledInitLangSelect) window.kledInitLangSelect();
   if (window.kledGetLang) {
     try {
-      fetch('/api/lang', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: window.kledGetLang() }) }).catch(() => {});
+      await fetch('/api/lang', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: window.kledGetLang() }) });
     } catch (e) { /* ignore */ }
   }
   const savedUI = restoreUI();

@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.16.0
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.16.1
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.16.0` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.16.1` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).

@@ -45,7 +45,7 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.16.0"
+APP_VERSION = "0.16.1"
 _ASSET_FILES = (
     "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
@@ -1951,8 +1951,8 @@ async def set_lang(req: LangReq):
     st = _load_settings()
     st["lang"] = val
     _save_settings(st)
-    synced = await _sync_lang_to_gateway(val)
-    return {"ok": True, "lang": val, "gateway_synced": synced}
+    asyncio.create_task(_sync_lang_to_gateway(val))
+    return {"ok": True, "lang": val}
 
 
 @app.put("/api/settings")
@@ -2553,14 +2553,15 @@ async def presets_stop():
 
 @app.get("/api/presets/{preset_id}/preview")
 async def preset_preview(preset_id: str, animation: str = "static", speed: Optional[int] = None,
-                         duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None):
+                         duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None,
+                         lang: Optional[str] = None):
     if preset_id not in spresets.DEF_BY_ID:
         raise HTTPException(404, "unknown preset")
     if animation not in spresets.ANIM_IDS:
         raise HTTPException(400, "unknown animation")
     sp = int(_load_settings().get("speed", 25)) if speed is None else int(speed)
     speed = max(0, min(100, sp))
-    data = _preset_preview_bytes(preset_id, animation, speed, duration_min, text, font)
+    data = _preset_preview_bytes(preset_id, animation, speed, duration_min, text, font, lang)
     return Response(content=data, media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
@@ -2620,11 +2621,12 @@ async def _apply_global_speed(speed: int) -> None:
 
 
 def _preset_preview_bytes(preset_id: str, animation: str, speed: int, duration_min: int = 25,
-                          text: Optional[str] = None, font: Optional[str] = None) -> bytes:
+                          text: Optional[str] = None, font: Optional[str] = None,
+                          lang: Optional[str] = None) -> bytes:
     d = spresets.DEF_BY_ID[preset_id]
     cfg_all = _load_preset_config()
     pfont = kfonts.normalize_font(font or cfg_all.get(preset_id, {}).get("font"))
-    lang = _ui_lang()
+    lang = _ui_lang(lang)
     if preset_id == "busy_timer":
         mins = max(1, min(1440, int(duration_min)))
         if text is None:
@@ -2642,7 +2644,8 @@ def _preset_preview_bytes(preset_id: str, animation: str, speed: int, duration_m
 
 @app.get("/api/presets/{preset_id}/sprite")
 async def preset_sprite(preset_id: str, animation: str = "static", speed: Optional[int] = None,
-                        duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None):
+                        duration_min: int = 25, text: Optional[str] = None, font: Optional[str] = None,
+                        lang: Optional[str] = None):
     """Horizontal PNG sprite of the preset preview frames + real GIF interval (for the main LED)."""
     if preset_id not in spresets.DEF_BY_ID:
         raise HTTPException(404, "unknown preset")
@@ -2650,7 +2653,7 @@ async def preset_sprite(preset_id: str, animation: str = "static", speed: Option
         raise HTTPException(400, "unknown animation")
     sp = int(_load_settings().get("speed", 25)) if speed is None else int(speed)
     sp = max(0, min(100, sp))
-    data = _preset_preview_bytes(preset_id, animation, sp, duration_min, text, font)
+    data = _preset_preview_bytes(preset_id, animation, sp, duration_min, text, font, lang)
     im = Image.open(io.BytesIO(data))
     n = getattr(im, "n_frames", 1)
     frames = []
@@ -2975,18 +2978,18 @@ async def astro_moon_png():
 
 
 @app.get("/api/astro/preview")
-async def astro_preview():
+async def astro_preview(lang: Optional[str] = None):
     city, tz_name = _astro_city_and_tz()
     st = astro.load_state()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(), astro.clamp_screen_sec(st.get("screen_sec")))
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(lang), astro.clamp_screen_sec(st.get("screen_sec")))
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/astro/sprite")
-async def astro_sprite():
+async def astro_sprite(lang: Optional[str] = None):
     city, tz_name = _astro_city_and_tz()
     st = astro.load_state()
-    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(), astro.clamp_screen_sec(st.get("screen_sec")))
+    media = await asyncio.to_thread(astro.build_media, city, tz_name, _now_local(), _ui_lang(lang), astro.clamp_screen_sec(st.get("screen_sec")))
     return Response(
         content=media["sprite"],
         media_type="image/png",
@@ -3078,17 +3081,17 @@ async def eco_stop():
 
 
 @app.get("/api/eco/preview")
-async def eco_preview():
+async def eco_preview(lang: Optional[str] = None):
     city, _ = _astro_city_and_tz()
-    summary = await eco.get_summary(city, lang=_ui_lang())
+    summary = await eco.get_summary(city, lang=_ui_lang(lang))
     media = await asyncio.to_thread(eco.build_media_from_summary, summary)
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/eco/sprite")
-async def eco_sprite():
+async def eco_sprite(lang: Optional[str] = None):
     city, _ = _astro_city_and_tz()
-    summary = await eco.get_summary(city, lang=_ui_lang())
+    summary = await eco.get_summary(city, lang=_ui_lang(lang))
     media = await asyncio.to_thread(eco.build_media_from_summary, summary)
     return Response(
         content=media["sprite"],
@@ -3295,17 +3298,25 @@ async def mqtt_put(payload: dict):
 
 
 @app.get("/api/sensors")
-async def sensors_get():
+async def sensors_get(lang: Optional[str] = None):
     st = ha_mqtt.load_sensors()
-    if _ui_lang() != "ru":
-        for c in st.get("cards") or []:
-            nm = str(c.get("name") or "").strip()
+    ru = _ui_lang(lang) == "ru"
+    for c in st.get("cards") or []:
+        nm = str(c.get("name") or "").strip()
+        if not ru:
             if nm == "Комната":
                 c["name"] = "Room"
             elif nm == "Улица":
                 c["name"] = "Outdoor"
             elif nm.startswith("Датчик "):
                 c["name"] = "Sensor " + nm[7:]
+        else:
+            if nm == "Room":
+                c["name"] = "Комната"
+            elif nm == "Outdoor":
+                c["name"] = "Улица"
+            elif nm.startswith("Sensor "):
+                c["name"] = "Датчик " + nm[7:]
     return {
         "state": st,
         "icons": ha_mqtt.SENSOR_ICONS,
@@ -4581,14 +4592,14 @@ async def events_stop():
 
 
 @app.get("/api/events/preview")
-async def events_preview(index: int = 0):
+async def events_preview(index: int = 0, lang: Optional[str] = None):
     st = extras.load_events()
     items = st.get("items") or []
     if not items:
         raise HTTPException(404, "no events")
     items = extras.sorted_events(items, _now_local())
     ev = items[index % len(items)]
-    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local(), False, _ui_lang())
+    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local(), False, _ui_lang(lang))
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
@@ -5039,9 +5050,9 @@ async def _live_panel_meta_raw() -> dict:
             extra = f"{pst.get('remaining') if pst.get('remaining') is not None else ''}:{int(bool(pst.get('fired')))}:{int(time.time())}"
             if pst.get("fired"):
                 extra = f"fired:{int(now // 0.25)}"
-            key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{pst.get('ends_at')}:{pst.get('next_block_start')}:{pst.get('text')}:{extra}"
+            key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{pst.get('ends_at')}:{pst.get('next_block_start')}:{pst.get('text')}:{_ui_lang()}:{extra}"
             return {"key": key, "label": label, "kind": "preset"}
-        key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{cfg.get(pid, {}).get('speed')}"
+        key = f"preset:{pid}:{pst.get('animation')}:{pst.get('speed')}:{cfg.get(pid, {}).get('speed')}:{_ui_lang()}"
         return {"key": key, "label": label, "kind": "preset"}
     clk = _load_clock()
     if clk.get("enabled"):
@@ -5253,12 +5264,14 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
             total = max(1, int(pst.get("total") or 1))
             remaining = max(0, int(math.ceil(float(pst.get("ends_at") or now) - now)))
             elapsed = max(0.0, now - float(pst.get("started_at") or now))
-            text = pst.get("text") or spresets.POMODORO_TEXT_DEFAULT
+            text = str(pst.get("text") or "").strip()
+            if text in ("", "ЗАНЯТ", "BUSY"):
+                text = spresets.preset_text("busy_timer", _ui_lang())
             data, _n, _iv = spresets.build_timed_block(remaining, total, color, pst.get("animation", "static"),
                                                         int(pst.get("speed", 0) or 0), elapsed, seconds=1, text=text, font=pfont)
             frames, iv = _decode_gif_frames(data)
             return await asyncio.to_thread(extras._sprite_png, frames), len(frames), iv, "пресет · ПОМОДОРО · " + timers.format_remaining(remaining)
-        text = d.get("text") or "ЗАНЯТ"
+        text = spresets.preset_text(pid, _ui_lang())
         data = spresets.build_status_gif(text, d.get("color", "ff453a"), pst.get("animation", "static"),
                                          int(pst.get("speed", 0) or 0), font=pfont)
         frames, iv = _decode_gif_frames(data)
