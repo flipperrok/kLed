@@ -1736,28 +1736,19 @@
     }
   }
   // ---------------------------------------------------------------- pixels
-  let pixActiveColor = '#00ff88';
-  const PIX_GAL = { items: [], currentId: null, loaded: false };
-
-  function renderPixPalette() {
-    const wrap = $('pixPalette');
-    if (!wrap) return;
-    wrap.innerHTML = paletteSwatchesHtml(pixActiveColor);
-  }
-  renderPixPalette();
-  if ($('pixPalette')) {
-    $('pixPalette').addEventListener('click', (e) => {
-      const sw = e.target.closest('.pix-swatch');
-      if (!sw) return;
-      pixActiveColor = sw.dataset.col;
+  // The editor uses the same shared color control/palette as the rest of the UI
+  // (input#pixColor + data-kcp-color), so colors, order, locale and keyboard behavior stay in sync.
+  const pixColorInput = $('pixColor');
+  let pixActiveColor = normColorHex(pixColorInput ? pixColorInput.value : '', '#00ff88');
+  if (pixColorInput) {
+    const onPixColor = () => {
+      pixActiveColor = normColorHex(pixColorInput.value, '#00ff88');
       if ($('pixEraser')) $('pixEraser').checked = false;
-      $('pixPalette').querySelectorAll('.pix-swatch').forEach((b) => {
-        const on = b === sw;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-checked', on ? 'true' : 'false');
-      });
-    });
+    };
+    pixColorInput.addEventListener('input', onPixColor);
+    pixColorInput.addEventListener('change', onPixColor);
   }
+  const PIX_GAL = { items: [], currentId: null, loaded: false };
 
   const pixEdit = $('pixEdit');
   const pctx = pixEdit.getContext('2d');
