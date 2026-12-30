@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.16.2
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.0
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.16.2` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.17.0` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).
@@ -183,7 +183,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
   - a day or more ahead — rotating icon, day count and event title;
   - within 24 hours — live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
   - at `00:00:00` — 24 hours of festive fireworks with a shimmering event title.
-- **Pixels & drawing gallery** — a `64×16` editor with a calibrated 16-color LED palette, server-side gallery (`pixel_gallery.json`), instant display on the panel and adding your drawings to the Playlist.
+- **Pixels & drawing gallery** — a `64×16` editor with a calibrated 16-color LED palette, server-side gallery (`pixel_gallery.json`), instant display on the panel and adding your drawings to the Playlist. The same **16-color palette picker** (4×4 grid, EN/RU) is now used for every color control in the web UI: Text, Clocks, Timer, Events, Reminders, Smart Home notifications and Home Sensors; saved custom colors keep rendering and can still be chosen via “Custom color…”.
 - **Playlist** — automatic carousel of modes with configurable step duration: clock, weather, astronomy, ecology, home sensors, events, finance, scenes, statuses and saved Pixel drawings.
 - **Scenes** — 18 seamless procedural `64×16` animations (Aurora, Plasma, Spiral, Nebula, Lava Lamp, Stripes, Equalizer, Radar, DNA, Heart, Bounce, Matrix, Stars, Fire, Thunderstorm, Snowfall, Meteors, Fireflies).
 - **Presets & Pomodoro** — quick statuses (*BUSY*, *MEETING*, *FREE*) and a *POMODORO* focus timer with editable status text and an automatic finish action.
@@ -214,6 +214,17 @@ firmware/       ESP32 gateway sources (PlatformIO) + clean public build script
 docs/images/    Screenshots and animated panel previews used in this README
 data/           Runtime data volume (settings, gallery, events, etc. — ignored by git)
 ```
+
+## Release history
+
+- **v0.17.0** — unified 16-color Pixels palette picker for every color control in the web UI (Text, Clocks, Timer, Events, Reminders, Smart Home notifications and Home Sensors), 4×4 grid, EN/RU, mobile-friendly, legacy custom colors preserved.
+- **v0.16.2** — Smart Home sensors deletion fix (saved empty list stays empty; rotation stops).
+- **v0.16.1** — EN/RU switching fixes for server previews, presets, sensors, events and playlist labels.
+- **v0.16.0** — configurable Weather & Astronomy screen interval in seconds.
+
+All releases and gateway firmware builds: [GitHub Releases](https://github.com/flipperrok/kLed/releases).
+
+---
 
 ## Privacy
 
