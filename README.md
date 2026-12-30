@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.2
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.3
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,10 +168,10 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.17.2` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.17.3` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
-- **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`Terminus Pixel Bold`), *Pixel Thin* (`Terminus Pixel Medium`), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`).
+- **Unified 1‑bit font renderer (`app/fonts.py`)** — 5 built-in pixel fonts with zero grey anti-aliasing across all text modes: *Pixel* (`TerminusPixel16-Bold`, size-only scaling), *Pixel Thin* (`TerminusPixel16-Medium`, size-only scaling), *Arcade* (`Press Start 2P`), *Bold* (`DejaVu Sans Bold`), *Regular* (`DejaVu Sans`). All system pixel text — clocks, weather, alarms, splash, presets, timers, previews and events — shares the same canonical Terminus Pixel 16 face; only the requested size changes.
 - **Text** — up to 600 characters, auto mode (short text is centered, long text scrolls smoothly), rainbow, loop / once, and 10 server-side effects (blink, typewriter, slide, decode, scanline, wave, pulse, glitch, hue, reveal).
 - **Clocks** — 6 pixel styles with tabular `Terminus Pixel Bold` digits: *Minimal*, *With seconds*, *Day of week*, *Seconds + day*, *Analog*, *Day progress*.
 - **Weather** — Open‑Meteo forecast (90+ built-in cities plus search for any city worldwide, localized results), alternating current temperature and daily max/min screens with the same animated current-weather icon. **Screen interval is configurable in seconds** (quick presets 5 / 8 / 12 / 20 s + custom 2–120 s, default 8 s) and applies to both the preview and the panel GIF.
@@ -183,6 +183,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
   - a day or more ahead — rotating event title first, then icon and day count;
   - within 24 hours — event title first, then live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
   - at `00:00:00` — 24 hours of festive fireworks with a shimmering event title;
+  - one font & strike for every Events surface — the event title, icon + day term and live `HH:MM:SS` countdown use the same configured event font and face; longer terms scroll in place instead of switching or shrinking fonts;
   - smooth panel transitions — the days screen holds its last frame while the next GIF uploads, finishes its full cycle before switching to the live `<24 h` countdown, and rotation to a countdown/celebrate event skips the preview GIF.
 - **Pixels & drawing gallery** — a `64×16` editor with a calibrated 16-color LED palette, server-side gallery (`pixel_gallery.json`), instant display on the panel and adding your drawings to the Playlist. The editor uses the same shared **16-color palette picker** (4×4 grid, EN/RU) as every color control in the web UI: Text, Clocks, Timer, Events, Reminders, Smart Home notifications and Home Sensors; saved custom colors keep rendering and can still be chosen via “Custom color…”.
 - **Playlist** — automatic carousel of modes with configurable step duration: clock, weather, astronomy, ecology, home sensors, events, finance, scenes, statuses and saved Pixel drawings.
@@ -218,6 +219,7 @@ data/           Runtime data volume (settings, gallery, events, etc. — ignored
 
 ## Release history
 
+- **v0.17.3** — unified system pixel text on the canonical `TerminusPixel16-Bold` / `TerminusPixel16-Medium` faces with size-only scaling (clocks, weather, alarms, splash, presets, timers, previews and events; no native-strike or Press Start fallback for small sizes); Events now render title, day term and live countdown in the same configured font and strike, with long terms scrolling instead of changing fonts; all v0.17.2 smooth transition fixes are preserved. Added `tests/test_font_unification.py` (26 tests total: event days, event transitions and font unification); gateway firmware remains v2.8.2.
 - **v0.17.2** — fixed abrupt transitions between Events informers on the panel: the days screen holds its last frame while the next GIF uploads (no lone-letter loop artifact), the `>=24 h` days screen completes its full cycle before the live `<24 h` per-second countdown, and rotation to a countdown/celebrate event skips the preview GIF. Added `tests/test_event_transitions.py` (17 tests total); gateway firmware remains v2.8.2.
 - **v0.17.1** — Pixels editor now uses the shared 16-color palette picker (same swatches, order, EN/RU labels and keyboard behavior as every other color control); Events show the title first, then icon and remaining term in the web UI and on the panel, with correct RU/EN day pluralization (1 день / 2 дня / 5 дней / 21 день, 1 day / 2 days).
 - **v0.17.0** — unified 16-color Pixels palette picker for every color control in the web UI (Text, Clocks, Timer, Events, Reminders, Smart Home notifications and Home Sensors), 4×4 grid, EN/RU, mobile-friendly, legacy custom colors preserved.
