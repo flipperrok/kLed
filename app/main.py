@@ -3615,7 +3615,7 @@ async def _push_events(force: bool = False) -> bool:
     if -180.0 <= extras.event_seconds_left(items[0], lead_dt) <= 60.0 and idx != 0:
         idx = 0
         st["idx"] = 0
-        st["sub_stage"] = "count"
+        st["sub_stage"] = "title"
         st["shown_at"] = 0.0
         st["cd_ticks"] = 0
         st["last_cd_val"] = -1
@@ -3629,14 +3629,24 @@ async def _push_events(force: bool = False) -> bool:
     target_ticks = max(extras.EVENT_MIN_SCREEN_S, int(round(count_s)))
     title_s = extras.event_title_duration(ev, st)
 
-    # ---- Phase 1: Live per-second HH:MM:SS countdown (< 24 h)
+    # ---- Phase 1: Live per-second HH:MM:SS countdown (< 24 h): title -> icon + countdown
     if phase == "countdown":
         title_scrolls = extras.event_title_mask(st, ev.get("name") or "").width > extras.W
-        sub = "count" if val <= 60 else (st.get("sub_stage") if st.get("sub_stage") in ("count", "title") else "count")
+        sub = "count" if val <= 60 else (st.get("sub_stage") if st.get("sub_stage") in ("title", "count") else "title")
         cd_ticks = int(st.get("cd_ticks") or 0)
         last_cd_val = int(st.get("last_cd_val") if st.get("last_cd_val") is not None else -1)
-        # Switch to the title ONLY after all N countdown seconds have completed their full 1.0 s tick
-        # (never cut off a freshly uploaded second after 0.2 s!).
+        # Show the event title first, then all N live countdown seconds (never cut off a fresh second).
+        if sub == "title" and shown > 0 and (now - shown) >= (title_s + (0.5 if title_scrolls else 0.0)):
+            sub = "count"
+            st["sub_stage"] = "count"
+            st["shown_at"] = 0.0
+            st["cd_ticks"] = 0
+            st["last_cd_val"] = -1
+            st["last_key"] = ""
+            st["last_attempt"] = 0
+            extras.save_events(st)
+            shown = 0.0
+        # After all countdown seconds completed their full 1.0 s tick -> next event starts with its title.
         count_done = (
             sub == "count"
             and val > 60
@@ -3647,19 +3657,9 @@ async def _push_events(force: bool = False) -> bool:
             )
         )
         if count_done:
-            sub = "title"
-            st["sub_stage"] = "title"
-            st["shown_at"] = 0.0
-            st["cd_ticks"] = 0
-            st["last_cd_val"] = -1
-            st["last_key"] = ""
-            st["last_attempt"] = 0
-            extras.save_events(st)
-            shown = 0.0
-        elif sub == "title" and shown > 0 and (now - shown) >= (title_s + (0.5 if title_scrolls else 0.0)):
             idx = (idx + 1) % len(items)
             st["idx"] = idx
-            st["sub_stage"] = "count"
+            st["sub_stage"] = "title"
             st["shown_at"] = 0.0
             st["cd_ticks"] = 0
             st["last_cd_val"] = -1
@@ -3669,7 +3669,7 @@ async def _push_events(force: bool = False) -> bool:
             shown = 0.0
             ev = items[idx]
             phase, val = extras.event_phase(ev, lead_dt)
-            sub = "count"
+            sub = "count" if val <= 60 else "title"
 
         if phase == "countdown" and sub == "count":
             sec_key = f"cd:{idx}:{ev['id']}:{val}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
@@ -3795,7 +3795,7 @@ async def _push_events(force: bool = False) -> bool:
         if len(items) > 1 and val > 180 and shown > 0 and (now - shown) >= 14.5:
             idx = (idx + 1) % len(items)
             st["idx"] = idx
-            st["sub_stage"] = "count"
+            st["sub_stage"] = "title"
             st["shown_at"] = 0.0
             st["last_key"] = ""
             st["last_attempt"] = 0
@@ -3831,11 +3831,11 @@ async def _push_events(force: bool = False) -> bool:
             extras.save_events(st)
             return True
 
-    # ---- Phase 3: Standard >= 24 h ("N дн.") or past ("ПРОШЛО") GIF rotation
+    # ---- Phase 3: Standard >= 24 h (title -> icon + N days) or past ("ПРОШЛО") GIF rotation
     if len(items) > 1 and shown > 0 and now - shown >= _event_total_s(items[idx], st) - 0.05:
         idx = (idx + 1) % len(items)
         st["idx"] = idx
-        st["sub_stage"] = "count"
+        st["sub_stage"] = "title"
         st["shown_at"] = 0.0
         st["last_key"] = ""
         st["last_attempt"] = 0
@@ -4562,7 +4562,10 @@ async def events_put(payload: dict):
     st["last_key"] = ""
     st["last_attempt"] = 0
     st["idx"] = 0
+    st["sub_stage"] = "title"
     st["shown_at"] = 0.0
+    st["cd_ticks"] = 0
+    st["last_cd_val"] = -1
     extras.save_events(st)
     # Do not block the UI on GIF rendering/BLE upload: the 0.2 s ticker pushes the update.
     return {"ok": True, "state": _events_public_state(st), "pushed": False}
@@ -4577,7 +4580,10 @@ async def events_show():
     st["active"] = True
     st["started_at"] = time.time()
     st["idx"] = 0
+    st["sub_stage"] = "title"
     st["shown_at"] = 0.0
+    st["cd_ticks"] = 0
+    st["last_cd_val"] = -1
     st["last_key"] = ""
     st["last_attempt"] = 0
     st["was_connected"] = False
@@ -5110,7 +5116,7 @@ async def _live_panel_meta_raw() -> dict:
         ev = items[idx]
         now_dt = _now_local()
         phase, val = extras.event_phase(ev, now_dt)
-        sub = est.get("sub_stage") or "count"
+        sub = est.get("sub_stage") or "title"
         if phase == "countdown":
             if sub == "title" and val > 60:
                 label = f"событие «{ev['name']}»"
@@ -5123,7 +5129,7 @@ async def _live_panel_meta_raw() -> dict:
             label = f"событие «{ev['name']}» · салют!"
             key = "events:cel:" + "|".join(str(x) for x in (idx, ev["id"], ev["name"], ev.get("color"), est.get("font"), est.get("color")))
         else:
-            label = f"событие «{ev['name']}» · " + ("прошло" if val < 0 else f"{val} дн.")
+            label = f"событие «{ev['name']}» · " + ("прошло" if val < 0 else extras.plural_days(val, _ui_lang()))
             key = "events:" + "|".join(str(x) for x in (idx, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"], ev.get("color"), est.get("font"), est.get("color"), est.get("duration"), val))
         return {"key": key, "label": label, "kind": "events"}
     fst = extras.load_finance()
@@ -5324,7 +5330,7 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
         idx = min(int(est.get("idx") or 0), len(items) - 1)
         ev = items[idx]
         phase, val = extras.event_phase(ev, now_dt)
-        sub = est.get("sub_stage") or "count"
+        sub = est.get("sub_stage") or "title"
         if phase == "countdown":
             if sub == "title" and val > 60:
                 if extras.event_title_mask(est, ev.get("name") or "").width <= extras.W:

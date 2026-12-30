@@ -399,6 +399,25 @@ def sorted_events(items, now: Optional[datetime] = None) -> list[dict]:
     return sorted([dict(e) for e in (items or [])], key=key)
 
 
+def plural_days(n: int, lang: str = "en") -> str:
+    """Localized day count: RU день / дня / дней, EN day / days."""
+    n = int(n)
+    a = abs(n)
+    ru = str(lang or "en").strip().lower() == "ru"
+    if ru:
+        if 11 <= a % 100 <= 14:
+            word = "дней"
+        elif a % 10 == 1:
+            word = "день"
+        elif a % 10 in (2, 3, 4):
+            word = "дня"
+        else:
+            word = "дней"
+    else:
+        word = "day" if a == 1 else "days"
+    return f"{n} {word}"
+
+
 def _draw_center(d, text, font, fill, x0=0, width=W, yoff=0):
     bb = d.textbbox((0, 0), text, font=font)
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
@@ -417,10 +436,8 @@ def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = Fa
         txt = "ПРОШЛО" if ru else "PASSED"
     elif days == 0 and target_today:
         txt = "СЕГОДНЯ!" if ru else "TODAY!"
-    elif ru:
-        txt = f"{days} дн." if days % 10 not in (1,) or days % 100 == 11 else f"{days} день"
     else:
-        txt = f"{days} d."
+        txt = plural_days(days, lang)
     fkey = kfonts.normalize_font(cfg.get("font"))
     mask = kfonts.fit_strip_mask(txt, font_key=fkey, max_w=47, panel_h=H, max_size=14)
     if mask.width > 47 and fkey != "pixel":
@@ -715,17 +732,16 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     title_s = event_title_duration(event, cfg)
     title_scrolls = event_title_mask(cfg, event.get("name") or "").width > W
     if phase == "countdown":
-        # Preview/sprite GIF showing real per-second HH:MM:SS ticks followed by the event title.
+        # Preview/sprite GIF: event title first, then real per-second HH:MM:SS ticks (icon + term).
         secs = max(3, min(10, int(round(count_s))))
-        frames: list[Image.Image] = []
+        bframes = _event_title_frames(event, cfg, title_s)
+        frames: list[Image.Image] = list(bframes)
+        if title_scrolls:
+            frames += [Image.new("RGB", (W, H), BLACK)] * 4
         per_sec = max(1, int(round(1000 / EVENT_FRAME_MS)))
         for s in range(secs):
             fr = render_event_countdown_frame(event, cfg, max(1, val - s))
             frames.extend([fr] * per_sec)
-        bframes = _event_title_frames(event, cfg, title_s)
-        frames += bframes
-        if title_scrolls:
-            frames += [Image.new("RGB", (W, H), BLACK)] * 4
         gif = _encode_gif(frames, EVENT_FRAME_MS)
         iv = EVENT_FRAME_MS
         if len(gif) > 25500 and len(frames) > 8:
@@ -749,20 +765,16 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     days = val
     a = _event_days_frame(event, cfg, days, False, lang)
     n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
-    frames = [a] * n_count
     bframes = _event_title_frames(event, cfg, title_s)
-    frames += bframes
-    # Hold the last title frame briefly ONLY when rotating across multiple events so BLE upload
-    # of the next event never wraps back to frame 0 — and NEVER flash black on 1-line titles!
-    tail_frames: list[Image.Image] = []
-    if multi and bframes:
-        tail_frames = ([Image.new("RGB", (W, H), BLACK)] * 6) if title_scrolls else ([bframes[-1]] * 6)
-    elif title_scrolls:
-        tail_frames = [Image.new("RGB", (W, H), BLACK)] * 4
+    # Consistent order everywhere: event title first, then icon + remaining term.
+    frames = list(bframes) + [a] * n_count
+    # Hold the last (icon + term) frame briefly ONLY when rotating across multiple events so
+    # BLE upload of the next event never wraps back to frame 0.
+    tail_frames: list[Image.Image] = ([a] * 6) if (multi and bframes) else []
     frames += tail_frames
     gif = _encode_gif(frames, EVENT_FRAME_MS)
     if len(gif) > 25500 and len(bframes) > 2:
-        frames2 = [a] * max(1, n_count // 2) + bframes[::2] + tail_frames[::2]
+        frames2 = bframes[::2] + [a] * max(1, n_count // 2) + (tail_frames[::2] if tail_frames else [])
         gif = _encode_gif(frames2, EVENT_FRAME_MS * 2)
         frames = frames2
         total_s = len(frames2) * EVENT_FRAME_MS * 2 / 1000.0
@@ -770,10 +782,10 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
         total_s = len(frames) * EVENT_FRAME_MS / 1000.0
     sprite = _sprite_png(frames)
     if ru:
-        day_label = "прошло" if days < 0 else f"{days} дн."
+        day_label = "прошло" if days < 0 else plural_days(days, "ru")
         ev_label = f"событие «{event['name']}» · {day_label}"
     else:
-        day_label = "passed" if days < 0 else f"{days} d."
+        day_label = "passed" if days < 0 else plural_days(days, "en")
         ev_label = f"event “{event['name']}” · {day_label}"
     return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": EVENT_FRAME_MS,
             "total_s": total_s, "count_s": count_s, "title_s": title_s, "days": days,

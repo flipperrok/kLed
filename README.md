@@ -180,8 +180,8 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 - **Home Assistant / MQTT Auto‑Discovery, webhooks & Home Sensors (`app/ha_mqtt.py`)** — a built-in async MQTT 3.1.1 client (no external libraries) registers the `kLed Panel` device in Home Assistant (power, brightness, active mode select, Wi‑Fi and BLE RSSI), accepts pop-up notifications over any active screen (`POST /api/notify` and MQTT topic `<prefix>/notify`) and shows up to 4 configurable room/outdoor sensor cards (also available as a Playlist step).
 - **One-click ESP32 flashing from the browser (`Web Serial` + `Improv Wi‑Fi Serial`)** — clean firmware `v2.8.2` images for all 5 board profiles are bundled into the container and flashed from the Settings tab with instant USB Wi‑Fi provisioning.
 - **Events** — countdowns with unified `14×14` icons (gift, tree, cake, case, heart, star, balloon) and yearly repeat (`Yearly` checkbox):
-  - a day or more ahead — rotating icon, day count and event title;
-  - within 24 hours — live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
+  - a day or more ahead — rotating event title first, then icon and day count;
+  - within 24 hours — event title first, then live per-second `Icon + HH:MM:SS` countdown aligned to the second boundary;
   - at `00:00:00` — 24 hours of festive fireworks with a shimmering event title.
 - **Pixels & drawing gallery** — a `64×16` editor with a calibrated 16-color LED palette, server-side gallery (`pixel_gallery.json`), instant display on the panel and adding your drawings to the Playlist. The same **16-color palette picker** (4×4 grid, EN/RU) is now used for every color control in the web UI: Text, Clocks, Timer, Events, Reminders, Smart Home notifications and Home Sensors; saved custom colors keep rendering and can still be chosen via “Custom color…”.
 - **Playlist** — automatic carousel of modes with configurable step duration: clock, weather, astronomy, ecology, home sensors, events, finance, scenes, statuses and saved Pixel drawings.

@@ -3367,11 +3367,24 @@
   // ---------------------------------------------------------------- events
   const EV_UI = { font: 'pixel', color: '#ffb020', duration: 5, items: [], fonts: [], icons: [], active: false, fetchedAt: 0 };
   function evColorHex(c) { const v = String(c || 'ffb020').replace('#', ''); return '#' + (/^[0-9a-fA-F]{6}$/.test(v) ? v : 'ffb020'); }
+  function evDaysText(n) {
+    const num = Math.trunc(Number(n) || 0);
+    const a = Math.abs(num);
+    if (uiLang() === 'ru') {
+      let word = 'дней';
+      if (!(a % 100 >= 11 && a % 100 <= 14)) {
+        if (a % 10 === 1) word = 'день';
+        else if (a % 10 >= 2 && a % 10 <= 4) word = 'дня';
+      }
+      return num + ' ' + word;
+    }
+    return num + (a === 1 ? ' day' : ' days');
+  }
   function evBadgeInfo(ev, elapsedSec) {
     if (ev.seconds_left != null) {
       const raw = ev.seconds_left - elapsedSec;
       const rem = raw > 0 ? Math.ceil(raw) : Math.floor(raw);
-      if (rem >= 86400) return { text: Math.floor(rem / 86400) + ' дн.', cls: '' };
+      if (rem >= 86400) return { text: evDaysText(Math.floor(rem / 86400)), cls: '' };
       if (rem > 0) {
         const hh = String(Math.floor(rem / 3600)).padStart(2, '0');
         const mm = String(Math.floor((rem % 3600) / 60)).padStart(2, '0');
@@ -3384,7 +3397,7 @@
     if (ev.days == null) return { text: '', cls: '' };
     if (ev.days < 0) return { text: 'прошло', cls: '' };
     if (ev.today) return { text: 'салют!', cls: ' cel' };
-    return { text: ev.days + ' дн.', cls: '' };
+    return { text: evDaysText(ev.days), cls: '' };
   }
   function evRender() {
     fillFontSelect($('evFont'), EV_UI.fonts.length ? EV_UI.fonts : UNIFIED_FONTS, EV_UI.font);
@@ -3399,13 +3412,13 @@
         const b = evBadgeInfo(ev, elapsed);
         return '<div class="ex-row">' +
           '<span class="ex-idx">' + (i + 1) + '</span>' +
-          '<select data-ev-i="' + i + '" data-ev-f="icon" class="sm">' + EV_UI.icons.map((ic) => '<option value="' + ic + '"' + (ic === (ev.icon || 'gift') ? ' selected' : '') + '>' + ({ gift: 'Подарок', tree: 'Ёлка', cake: 'Торт', case: 'Чемодан', heart: 'Сердце', star: 'Звезда', balloon: 'Шар' }[ic] || ic) + '</option>').join('') + '</select>' +
           '<input type="text" class="grow" placeholder="Название события" value="' + plEsc(localizeDefaultName(ev.name, 'Новое событие', 'New event')) + '" data-ev-i="' + i + '" data-ev-f="name">' +
-          '<input type="date" value="' + plEsc(ev.date || '') + '" data-ev-i="' + i + '" data-ev-f="date">' +
+          '<select data-ev-i="' + i + '" data-ev-f="icon" class="sm" title="Иконка">' + EV_UI.icons.map((ic) => '<option value="' + ic + '"' + (ic === (ev.icon || 'gift') ? ' selected' : '') + '>' + ({ gift: 'Подарок', tree: 'Ёлка', cake: 'Торт', case: 'Чемодан', heart: 'Сердце', star: 'Звезда', balloon: 'Шар' }[ic] || ic) + '</option>').join('') + '</select>' +
+          '<input type="date" value="' + plEsc(ev.date || '') + '" data-ev-i="' + i + '" data-ev-f="date" title="Дата события">' +
           '<input type="time" value="' + plEsc(ev.time || '00:00') + '" data-ev-i="' + i + '" data-ev-f="time" title="Время события">' +
+          '<span class="ev-days' + b.cls + '" data-ev-badge="' + i + '">' + b.text + '</span>' +
           '<label class="ev-yearly' + (ev.yearly ? ' on' : '') + '" title="Повторять ежегодно — после 24 ч салюта дата сама перенесётся на следующий год"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="yearly"' + (ev.yearly ? ' checked' : '') + '>Ежегодно</label>' +
           '<input type="hidden" value="' + evColorHex(ev.color || EV_UI.color) + '" data-ev-i="' + i + '" data-ev-f="color" data-kcp-color>' +
-          '<span class="ev-days' + b.cls + '" data-ev-badge="' + i + '">' + b.text + '</span>' +
           '<button type="button" class="ex-del" data-ev-del="' + i + '" title="Удалить">×</button>' +
           '</div>';
       }).join('');
