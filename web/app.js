@@ -83,6 +83,223 @@
     return data;
   }
 
+  // ---------------------------------------------------------------- shared 16-color palette
+  // Same 16 colors as the Pixels editor. Every color control in the web UI opens
+  // this palette (4x4 grid) and keeps an optional native picker as a fallback for
+  // legacy arbitrary colors saved in configs/JSON.
+  const COLOR_PALETTE = [
+    { hex: '#ffffff', name: 'Белый' },
+    { hex: '#9ca3af', name: 'Серый' },
+    { hex: '#ff3b30', name: 'Красный' },
+    { hex: '#ff6b6b', name: 'Коралловый' },
+    { hex: '#ff8c24', name: 'Оранжевый' },
+    { hex: '#ffb020', name: 'Янтарный' },
+    { hex: '#ffd60a', name: 'Жёлтый' },
+    { hex: '#a3e635', name: 'Лайм' },
+    { hex: '#00ff88', name: 'Изумрудный' },
+    { hex: '#16a34a', name: 'Зелёный' },
+    { hex: '#00e5ff', name: 'Голубой' },
+    { hex: '#2563eb', name: 'Синий' },
+    { hex: '#8b5cf6', name: 'Фиолетовый' },
+    { hex: '#d946ef', name: 'Пурпурный' },
+    { hex: '#ff4da6', name: 'Розовый' },
+    { hex: '#9a5b25', name: 'Коричневый' },
+  ];
+  function normColorHex(v, fb) {
+    let s = String(v == null ? '' : v).trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(s)) s = s.split('').map((ch) => ch + ch).join('');
+    if (/^[0-9a-fA-F]{6}$/.test(s)) return '#' + s.toLowerCase();
+    return fb || '';
+  }
+  function paletteSwatchesHtml(activeHex) {
+    const cur = normColorHex(activeHex, '');
+    return COLOR_PALETTE.map((c) =>
+      '<button type="button" class="pix-swatch' + (c.hex === cur ? ' active' : '') +
+      '" data-col="' + c.hex + '" style="--sw:' + c.hex + '" title="' + c.name + ' (' + c.hex + ')" role="radio" aria-checked="' + (c.hex === cur ? 'true' : 'false') + '" aria-label="' + c.name + '"></button>'
+    ).join('');
+  }
+
+  let kcpPop = null;
+  let kcpOpen = null;
+
+  function applyPickerColor(input, hex) {
+    const val = normColorHex(hex, '#00ff88');
+    input.value = val;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function closeColorPalette() {
+    if (!kcpOpen) return null;
+    const ref = kcpOpen;
+    kcpOpen = null;
+    if (ref.trigger) ref.trigger.setAttribute('aria-expanded', 'false');
+    if (kcpPop) kcpPop.classList.remove('open');
+    return ref;
+  }
+  function positionKcpPop() {
+    if (!kcpOpen || !kcpPop) return;
+    const r = kcpOpen.trigger.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const pw = kcpPop.offsetWidth, ph = kcpPop.offsetHeight;
+    let left = r.left;
+    if (left + pw > vw - 8) left = vw - pw - 8;
+    if (left < 8) left = 8;
+    let top = r.bottom + 6;
+    if (top + ph > vh - 8) top = r.top - ph - 6;
+    top = Math.max(8, Math.min(top, vh - ph - 8));
+    kcpPop.style.left = Math.round(left) + 'px';
+    kcpPop.style.top = Math.round(top) + 'px';
+  }
+  function openNativeCustomColor(input) {
+    const tmp = document.createElement('input');
+    tmp.type = 'color';
+    tmp.value = normColorHex(input.value, '#00ff88');
+    tmp.className = 'kcp-native-picker';
+    document.body.appendChild(tmp);
+    let done = false;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('focus', onFocus);
+      try { tmp.remove(); } catch (e) { /* ignore */ }
+    };
+    const onFocus = () => setTimeout(() => { if (!done) cleanup(); }, 400);
+    tmp.addEventListener('input', () => applyPickerColor(input, tmp.value));
+    tmp.addEventListener('change', () => { applyPickerColor(input, tmp.value); cleanup(); });
+    window.addEventListener('focus', onFocus);
+    try { tmp.click(); } catch (e) { cleanup(); }
+  }
+  function ensureKcpPop() {
+    if (kcpPop) return kcpPop;
+    kcpPop = document.createElement('div');
+    kcpPop.className = 'kcp-pop';
+    kcpPop.setAttribute('role', 'dialog');
+    kcpPop.setAttribute('aria-label', 'Палитра (16 цветов)');
+    kcpPop.addEventListener('click', (e) => {
+      if (!kcpOpen) return;
+      const sw = e.target.closest('.pix-swatch[data-col]');
+      if (sw) {
+        const ref = kcpOpen;
+        closeColorPalette();
+        if (!ref.input || !ref.input.isConnected) return;
+        applyPickerColor(ref.input, sw.dataset.col);
+        if (ref.trigger) ref.trigger.focus({ preventScroll: true });
+        return;
+      }
+      const custom = e.target.closest('[data-kcp-custom]');
+      if (custom) {
+        const ref = kcpOpen;
+        closeColorPalette();
+        if (ref.input && ref.input.isConnected) openNativeCustomColor(ref.input);
+      }
+    });
+    document.body.appendChild(kcpPop);
+    return kcpPop;
+  }
+  function openColorPalette(ref) {
+    if (!ref || !ref.input || !ref.input.isConnected) return;
+    if (kcpOpen && kcpOpen.input === ref.input) { closeColorPalette(); return; }
+    closeColorPalette();
+    const pop = ensureKcpPop();
+    const cur = normColorHex(ref.input.value, '#00ff88');
+    pop.innerHTML =
+      '<div class="kcp-pop-head">' +
+        '<span class="kcp-pop-title">Палитра (16 цветов)</span>' +
+        '<span class="kcp-pop-cur"><span class="kcp-dot" style="--sw:' + cur + '"></span><span class="kcp-hex" data-kcp-hex>' + cur + '</span></span>' +
+      '</div>' +
+      '<div class="kcp-grid" role="radiogroup" aria-label="Палитра 16 цветов">' + paletteSwatchesHtml(cur) + '</div>' +
+      '<div class="kcp-pop-foot">' +
+        '<button type="button" class="kcp-custom" data-kcp-custom>Другой цвет…</button>' +
+      '</div>';
+    kcpOpen = { input: ref.input, trigger: ref.trigger };
+    ref.trigger.setAttribute('aria-expanded', 'true');
+    pop.classList.add('open');
+    positionKcpPop();
+    const focusEl = pop.querySelector('.pix-swatch.active') || pop.querySelector('.pix-swatch');
+    if (focusEl) { try { focusEl.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+  }
+  document.addEventListener('click', (e) => {
+    if (!kcpOpen) return;
+    if (kcpPop && kcpPop.contains(e.target)) return;
+    if (kcpOpen.trigger && kcpOpen.trigger.contains(e.target)) return;
+    closeColorPalette();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!kcpOpen) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      const ref = closeColorPalette();
+      if (ref && ref.trigger) ref.trigger.focus({ preventScroll: true });
+      return;
+    }
+    const cur = e.target && e.target.closest ? e.target.closest('.kcp-pop .pix-swatch') : null;
+    if (cur && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const all = Array.from(kcpPop.querySelectorAll('.pix-swatch'));
+      const idx = all.indexOf(cur);
+      if (idx < 0) return;
+      const step = (e.key === 'ArrowLeft' || e.key === 'ArrowRight') ? 1 : 4;
+      const dir = (e.key === 'ArrowLeft' || e.key === 'ArrowUp') ? -1 : 1;
+      const next = all[(idx + dir * step + all.length) % all.length];
+      e.preventDefault();
+      if (next) next.focus();
+    }
+  });
+  window.addEventListener('resize', positionKcpPop);
+  window.addEventListener('scroll', () => { if (kcpOpen) positionKcpPop(); }, true);
+
+  function enhanceColorPickers(root) {
+    const scope = root || document;
+    const list = [];
+    if (scope.nodeType === 1 && scope.matches && scope.matches('[data-kcp-color]')) list.push(scope);
+    if (scope.querySelectorAll) scope.querySelectorAll('[data-kcp-color]').forEach((el) => list.push(el));
+    list.forEach((input) => {
+      if (!input || input.dataset.kcpReady === '1') return;
+      input.dataset.kcpReady = '1';
+      const wrap = document.createElement('span');
+      wrap.className = 'kcp';
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'kcp-trigger';
+      trigger.setAttribute('aria-haspopup', 'dialog');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.setAttribute('aria-label', 'Палитра (16 цветов)');
+      trigger.setAttribute('title', 'Палитра (16 цветов)');
+      if (input.id) trigger.id = input.id + 'PaletteBtn';
+      const sw = document.createElement('span');
+      sw.className = 'kcp-swatch';
+      trigger.appendChild(sw);
+      input.parentNode.insertBefore(wrap, input);
+      wrap.appendChild(trigger);
+      wrap.appendChild(input);
+      input.classList.add('kcp-input');
+      if (input.id) {
+        const lbl = document.querySelector('label[for="' + input.id + '"]');
+        if (lbl) lbl.htmlFor = trigger.id;
+      }
+      const valDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      function sync() {
+        const cur = normColorHex(valDesc.get.call(input), '#00ff88');
+        sw.style.setProperty('--sw', cur);
+        trigger.dataset.hex = cur;
+      }
+      Object.defineProperty(input, 'value', {
+        configurable: true,
+        get() { return valDesc.get.call(input); },
+        set(v) { valDesc.set.call(input, v); sync(); },
+      });
+      input.addEventListener('input', sync);
+      input.addEventListener('change', sync);
+      trigger.addEventListener('click', (e) => {
+        e.preventDefault();
+        openColorPalette({ input, trigger });
+      });
+      sync();
+    });
+    if (kcpOpen && (!kcpOpen.input || !kcpOpen.input.isConnected)) closeColorPalette();
+  }
+  enhanceColorPickers(document);
+
   // ---------------------------------------------------------------- preview
   let tmpCanvas = document.createElement('canvas');
   let tmpCtx = tmpCanvas.getContext('2d', { willReadFrequently: true });
@@ -1519,34 +1736,13 @@
     }
   }
   // ---------------------------------------------------------------- pixels
-  const PIX_PALETTE = [
-    { hex: '#ffffff', name: 'Белый' },
-    { hex: '#9ca3af', name: 'Серый' },
-    { hex: '#ff3b30', name: 'Красный' },
-    { hex: '#ff6b6b', name: 'Коралловый' },
-    { hex: '#ff8c24', name: 'Оранжевый' },
-    { hex: '#ffb020', name: 'Янтарный' },
-    { hex: '#ffd60a', name: 'Жёлтый' },
-    { hex: '#a3e635', name: 'Лайм' },
-    { hex: '#00ff88', name: 'Изумрудный' },
-    { hex: '#16a34a', name: 'Зелёный' },
-    { hex: '#00e5ff', name: 'Голубой' },
-    { hex: '#2563eb', name: 'Синий' },
-    { hex: '#8b5cf6', name: 'Фиолетовый' },
-    { hex: '#d946ef', name: 'Пурпурный' },
-    { hex: '#ff4da6', name: 'Розовый' },
-    { hex: '#9a5b25', name: 'Коричневый' },
-  ];
   let pixActiveColor = '#00ff88';
   const PIX_GAL = { items: [], currentId: null, loaded: false };
 
   function renderPixPalette() {
     const wrap = $('pixPalette');
     if (!wrap) return;
-    wrap.innerHTML = PIX_PALETTE.map((c) =>
-      '<button type="button" class="pix-swatch' + (c.hex === pixActiveColor ? ' active' : '') +
-      '" data-col="' + c.hex + '" style="--sw:' + c.hex + '" title="' + c.name + ' (' + c.hex + ')"></button>'
-    ).join('');
+    wrap.innerHTML = paletteSwatchesHtml(pixActiveColor);
   }
   renderPixPalette();
   if ($('pixPalette')) {
@@ -1555,7 +1751,11 @@
       if (!sw) return;
       pixActiveColor = sw.dataset.col;
       if ($('pixEraser')) $('pixEraser').checked = false;
-      $('pixPalette').querySelectorAll('.pix-swatch').forEach((b) => b.classList.toggle('active', b === sw));
+      $('pixPalette').querySelectorAll('.pix-swatch').forEach((b) => {
+        const on = b === sw;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', on ? 'true' : 'false');
+      });
     });
   }
 
@@ -2602,7 +2802,7 @@
               '<span class="lbl micro" style="margin:0;min-width:58px">Строка 1</span>' +
               '<input type="text" class="grow" placeholder="Текущее значение (+23.4°C)" value="' + plEsc(c.line1_value || '') + '" data-sn-i="' + i + '" data-sn-f="line1_value">' +
               '<input type="text" style="width:54px" placeholder="Суфф." title="Суффикс (°C, %)" value="' + plEsc(c.line1_suffix || '') + '" data-sn-i="' + i + '" data-sn-f="line1_suffix">' +
-              '<input type="color" value="' + sensColorHex(c.line1_color, 'ffd666') + '" data-sn-i="' + i + '" data-sn-f="line1_color">' +
+              '<input type="hidden" value="' + sensColorHex(c.line1_color, 'ffd666') + '" data-sn-i="' + i + '" data-sn-f="line1_color" data-kcp-color>' +
             '</div>' +
             '<div class="sens-line-row">' +
               '<input type="text" class="grow" placeholder="MQTT топик (опционально)" value="' + plEsc(c.line1_topic || '') + '" data-sn-i="' + i + '" data-sn-f="line1_topic">' +
@@ -2614,7 +2814,7 @@
               '<span class="lbl micro" style="margin:0;min-width:58px">Строка 2</span>' +
               '<input type="text" class="grow" placeholder="Текущее значение (CO2 610)" value="' + plEsc(c.line2_value || '') + '" data-sn-i="' + i + '" data-sn-f="line2_value">' +
               '<input type="text" style="width:54px" placeholder="Суфф." title="Суффикс (%, ppm)" value="' + plEsc(c.line2_suffix || '') + '" data-sn-i="' + i + '" data-sn-f="line2_suffix">' +
-              '<input type="color" value="' + sensColorHex(c.line2_color, '37eb91') + '" data-sn-i="' + i + '" data-sn-f="line2_color">' +
+              '<input type="hidden" value="' + sensColorHex(c.line2_color, '37eb91') + '" data-sn-i="' + i + '" data-sn-f="line2_color" data-kcp-color>' +
             '</div>' +
             '<div class="sens-line-row">' +
               '<input type="text" class="grow" placeholder="MQTT топик (опционально)" value="' + plEsc(c.line2_topic || '') + '" data-sn-i="' + i + '" data-sn-f="line2_topic">' +
@@ -2624,6 +2824,7 @@
         '</div>' +
       '</div>'
     ).join('');
+    enhanceColorPickers(box);
   }
   async function saveSensors(silent) {
     try {
@@ -3212,12 +3413,13 @@
           '<input type="date" value="' + plEsc(ev.date || '') + '" data-ev-i="' + i + '" data-ev-f="date">' +
           '<input type="time" value="' + plEsc(ev.time || '00:00') + '" data-ev-i="' + i + '" data-ev-f="time" title="Время события">' +
           '<label class="ev-yearly' + (ev.yearly ? ' on' : '') + '" title="Повторять ежегодно — после 24 ч салюта дата сама перенесётся на следующий год"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="yearly"' + (ev.yearly ? ' checked' : '') + '>Ежегодно</label>' +
-          '<input type="color" value="' + evColorHex(ev.color || EV_UI.color) + '" data-ev-i="' + i + '" data-ev-f="color" title="Цвет иконки и текста">' +
+          '<input type="hidden" value="' + evColorHex(ev.color || EV_UI.color) + '" data-ev-i="' + i + '" data-ev-f="color" data-kcp-color>' +
           '<span class="ev-days' + b.cls + '" data-ev-badge="' + i + '">' + b.text + '</span>' +
           '<button type="button" class="ex-del" data-ev-del="' + i + '" title="Удалить">×</button>' +
           '</div>';
       }).join('');
     }
+    enhanceColorPickers(box);
     const im = $('evPreviewImg');
     if (im) im.src = EV_UI.items.length ? ('/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now()) : '';
   }
@@ -3324,11 +3526,12 @@
         '<select data-rem-i="' + i + '" data-rem-f="repeat" class="sm">' +
           [['daily', 'Ежедневно'], ['weekdays', 'По будням'], ['once', 'Один раз'], ['interval', 'Каждые N мин']].map(([v, n]) => '<option value="' + v + '"' + (rep === v ? ' selected' : '') + '>' + n + '</option>').join('') +
         '</select>' +
-        '<input type="color" value="' + remColorHex(it.color) + '" data-rem-i="' + i + '" data-rem-f="color" title="Цвет">' +
+        '<input type="hidden" value="' + remColorHex(it.color) + '" data-rem-i="' + i + '" data-rem-f="color" data-kcp-color>' +
         '<label class="ex-toggle"><input type="number" min="5" max="300" value="' + (+it.duration || 45) + '" data-rem-i="' + i + '" data-rem-f="duration" class="xs"> с</label>' +
         '<button type="button" class="ex-del" data-rem-del="' + i + '" title="Удалить">×</button>' +
         '</div>';
     }).join('');
+    enhanceColorPickers(box);
   }
   async function remSave(silent) {
     try {

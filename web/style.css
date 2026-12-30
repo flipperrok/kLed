@@ -1175,3 +1175,68 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .timing-quick .al-day { height: 30px; min-width: 42px; padding: 0 8px; font-size: 11.5px; }
 .timing-custom { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: var(--text-2); }
 .timing-custom input[type="number"] { width: 74px; height: 32px; padding: 0 8px; text-align: center; font-family: var(--mono); font-size: 13px; }
+
+/* ---- shared palette picker (Палитра 16 цветов) for every color control */
+.kcp { position: relative; display: inline-flex; align-items: center; flex: none; }
+.kcp .kcp-input,
+.kcp .kcp-input[type="hidden"] {
+  position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none;
+  margin: 0; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0);
+}
+.kcp-trigger {
+  width: 44px; height: 38px; padding: 3px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  background: var(--recess); cursor: pointer;
+  display: flex; align-items: stretch; justify-content: stretch;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35);
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.kcp-trigger:hover { border-color: rgba(255, 255, 255, .28); }
+.kcp-trigger:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px rgba(255, 176, 32, .65); }
+.kcp-swatch {
+  flex: 1 1 auto; display: block; min-width: 0; border-radius: 3px;
+  background: var(--sw, #00ff88);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16);
+}
+.ex-row .kcp-trigger { width: 32px; height: 34px; padding: 2px; }
+.ha-notify-row .kcp-trigger { width: 40px; height: 36px; padding: 2px; border-radius: 8px; }
+.sens-line-row .kcp-trigger { width: 32px; height: 30px; padding: 1px; border-radius: 6px; }
+@media (max-width: 720px) {
+  .ex-row .kcp-trigger, .sens-line-row .kcp-trigger { width: 38px; height: 36px; }
+}
+.kcp-pop {
+  position: fixed; z-index: 1200;
+  width: min(232px, calc(100vw - 24px));
+  max-height: calc(100vh - 16px); overflow-y: auto;
+  display: none; flex-direction: column; gap: 8px;
+  padding: 10px; background: var(--surface-2);
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, .6), var(--hi);
+}
+.kcp-pop.open { display: flex; }
+.kcp-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.kcp-pop-title {
+  font-size: 10px; font-weight: 600; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--text-3); line-height: 1.2;
+}
+.kcp-pop-cur { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.kcp-dot {
+  width: 10px; height: 10px; border-radius: 3px; background: var(--sw, #00ff88);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18);
+}
+.kcp-hex { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+.kcp-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.kcp-grid .pix-swatch { min-height: 30px; }
+.kcp-pop-foot { border-top: 1px solid var(--line); padding-top: 8px; }
+.kcp-custom {
+  width: 100%; min-height: 30px; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line-strong); background: var(--recess); color: var(--text-2);
+  border-radius: 7px; padding: 0 8px; font-size: 12px; cursor: pointer;
+}
+.kcp-custom:hover { color: var(--text); border-color: rgba(255, 255, 255, .26); }
+.kcp-custom:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--surface-2), 0 0 0 4px rgba(255, 176, 32, .65); }
+.kcp-native-picker {
+  position: fixed !important; left: 0; top: 0;
+  width: 1px !important; height: 1px !important; padding: 0 !important; margin: 0 !important;
+  opacity: 0 !important; pointer-events: none; z-index: -1;
+}

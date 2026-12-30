@@ -174,7 +174,7 @@
           <div class="row control-row">
             <div class="field color-field">
               <label class="lbl micro" for="color">Цвет</label>
-              <input type="color" id="color" value="#00ff88">
+              <input type="hidden" id="color" value="#00ff88" data-kcp-color>
             </div>
             <label class="sw"><input type="checkbox" id="rainbow">Радуга</label>
           </div>
@@ -249,7 +249,7 @@
           <div class="row control-row clock-actions">
             <div class="field color-field">
               <label class="lbl micro" for="clockColor">Цвет</label>
-              <input type="color" id="clockColor" value="#00ff88">
+              <input type="hidden" id="clockColor" value="#00ff88" data-kcp-color>
             </div>
             <label class="sw"><input type="checkbox" id="clockH24" checked>24 часа</label>
             <span class="spacer"></span>
@@ -414,7 +414,7 @@
             <div class="field"><label class="lbl micro" for="tHours">Часы</label><input type="number" id="tHours" min="0" max="23" value="0"></div>
             <div class="field"><label class="lbl micro" for="tMinutes">Минуты</label><input type="number" id="tMinutes" min="0" max="59" value="5"></div>
             <div class="field"><label class="lbl micro" for="tSeconds">Секунды</label><input type="number" id="tSeconds" min="0" max="59" value="0"></div>
-            <div class="field color-field"><label class="lbl micro" for="tColor">Цвет</label><input type="color" id="tColor" value="#ff453a"></div>
+            <div class="field color-field"><label class="lbl micro" for="tColor">Цвет</label><input type="hidden" id="tColor" value="#ff453a" data-kcp-color></div>
             <div class="spacer"></div>
             <button class="btn primary" id="timerStart">Старт</button>
             <button class="btn" id="timerPause" disabled>Пауза</button>
@@ -467,7 +467,7 @@
           </div>
           <div class="row ex-settings">
             <div class="field"><label class="lbl micro" for="evFont">Шрифт</label><select id="evFont"></select></div>
-            <div class="field color-field"><label class="lbl micro" for="evColor">Цвет</label><input type="color" id="evColor" value="#ffb020"></div>
+            <div class="field color-field"><label class="lbl micro" for="evColor">Цвет</label><input type="hidden" id="evColor" value="#ffb020" data-kcp-color></div>
             <div class="field"><label class="lbl micro" for="evDuration">Отсчёт, с (мин. 5)</label><input type="number" id="evDuration" min="5" max="60" value="5"></div>
             <div class="field grow"><label class="lbl micro">Превью</label><div class="ex-mini"><img id="evPreviewImg" alt=""></div></div>
           </div>
@@ -667,7 +667,7 @@
                 <option value="none">Без иконки</option>
               </select>
               <input id="haNotifyText" type="text" class="grow" placeholder="Текст уведомления (например: Печать завершена!)" value="DONE!">
-              <input id="haNotifyColor" type="color" value="#30d158" title="Цвет иконки и текста">
+              <input id="haNotifyColor" type="hidden" value="#30d158" data-kcp-color>
               <input id="haNotifyDur" type="number" min="3" max="120" value="8" style="width:74px" title="Длительность, сек">
               <button class="btn primary" id="haNotifySend" type="button">Показать</button>
               <button class="btn ghost" id="haNotifyDismiss" type="button">Скрыть</button>
