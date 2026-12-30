@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.3
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.4
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.17.3` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.17.4` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Two-font pixel system (`app/fonts.py`)** — exactly two faces with zero grey anti-aliasing: the main system face *TerminusPixel16-Bold* at a fixed 16 px strike (clocks, weather, alarms, splash, presets, timers, previews, notifications, sensors, finance and events) and the compact 5×6 telemetry bitmap used only for the two telemetry lines in Astronomy and Ecology. Legacy font configs normalise to `pixel`; long lines never shrink or swap fonts — they scroll horizontally in place at a readable speed.
@@ -219,6 +219,7 @@ data/           Runtime data volume (settings, gallery, events, etc. — ignored
 
 ## Release history
 
+- **v0.17.4** — two-font pixel system: all system text uses the fixed 16 px `TerminusPixel16-Bold` face with horizontal scrolling for long lines (Events terms such as `365 дней` / `1298 дней`, reminders, presets, notifications, weather, finance), while the compact 5×6 bitmap is kept only for the Astronomy and Ecology telemetry lines; Astro/Eco labels are shown in full without abbreviations (full moon phase names, daylight/polar and eco hazard labels scroll when wider than the panel); Astro Russian quarter labels are short numbered forms (`1-я`–`4-я четверть`) with EN/RU i18n. Added `tests/test_scroll_fixed_font.py` (59 tests total); gateway firmware remains v2.8.2.
 - **v0.17.3** — unified system pixel text on the canonical `TerminusPixel16-Bold` / `TerminusPixel16-Medium` faces with size-only scaling (clocks, weather, alarms, splash, presets, timers, previews and events; no native-strike or Press Start fallback for small sizes); Events now render title, day term and live countdown in the same configured font and strike, with long terms scrolling instead of changing fonts; all v0.17.2 smooth transition fixes are preserved. Added `tests/test_font_unification.py` (26 tests total: event days, event transitions and font unification); gateway firmware remains v2.8.2.
 - **v0.17.2** — fixed abrupt transitions between Events informers on the panel: the days screen holds its last frame while the next GIF uploads (no lone-letter loop artifact), the `>=24 h` days screen completes its full cycle before the live `<24 h` per-second countdown, and rotation to a countdown/celebrate event skips the preview GIF. Added `tests/test_event_transitions.py` (17 tests total); gateway firmware remains v2.8.2.
 - **v0.17.1** — Pixels editor now uses the shared 16-color palette picker (same swatches, order, EN/RU labels and keyboard behavior as every other color control); Events show the title first, then icon and remaining term in the web UI and on the panel, with correct RU/EN day pluralization (1 день / 2 дня / 5 дней / 21 день, 1 day / 2 days).
