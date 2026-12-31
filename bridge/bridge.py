@@ -1025,10 +1025,7 @@ async def text(req: TextReq):
                 globals()["_active_img_name"] = name
                 globals()["_active_gif_name"] = ""
             else:
-                name = _next_gif_slot()
-                await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED, name=name)
-                globals()["_active_gif_name"] = name
-                globals()["_active_img_name"] = ""
+                await _show_gif_reliable(pj, payload, textfx.DEFAULT_GIF_SPEED)
             return total, mode, mkind, interval, n_frames, final_png
         # Only static short text uses native hardware text mode (perfectly still).
         style = P.TextStyle(color=color, rainbow=None, speed=0, font_mode=0)
@@ -1075,10 +1072,7 @@ async def text_fx(req: TextFxReq):
             globals()["_active_img_name"] = name
             globals()["_active_gif_name"] = ""
         else:
-            name = _next_gif_slot()
-            await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED, name=name)
-            globals()["_active_gif_name"] = name
-            globals()["_active_img_name"] = ""
+            await _show_gif_reliable(pj, payload, textfx.DEFAULT_GIF_SPEED)
         return mkind, interval, n_frames, final_png
 
     mkind, interval, n_frames, final_png = await panel.run(work)
@@ -1219,6 +1213,45 @@ def _prepare_gif(data: bytes, w: int, h: int) -> bytes:
     return textfx.encode_exact_gif(frames, textfx.HW_FRAME_MS, base_colors=32)
 
 
+async def _show_gif_reliable(pj: PixelJoy, out: bytes, speed: int) -> dict:
+    """Display a prepared GIF with an automatic first-frame SHOW_IMG prime whenever
+    leaving GIF mode (AC6951C ignores same-mode GIF->GIF SHOW_GIF) or uploading a
+    chunked GIF > 3500 B (so frame 0 appears on screen in ~120 ms instead of leaving
+    the previous screen frozen during a multi-chunk BLE transfer)."""
+    global _active_img_name, _active_gif_name
+    w, h = pj.model.width, pj.model.height
+    primed = False
+    prime_name = ""
+    if _active_gif_name or len(out) > 3500:
+        try:
+            prime_png = _gif_first_frame_png(out, w, h)
+        except Exception:  # noqa: BLE001
+            prime_png = b""
+        if prime_png:
+            prime_name = _next_img_slot()
+            show_png_fn = getattr(pj, "show_png", None)
+            if show_png_fn is not None:
+                await show_png_fn(prime_png, name=prime_name)
+            else:
+                await pj.upload(prime_name, prime_png)
+                await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(prime_name))
+            _active_img_name = prime_name
+            _active_gif_name = ""
+            _img_staged_at.pop(prime_name, None)
+            primed = True
+    name = _next_gif_slot()
+    show_gif_fn = getattr(pj, "show_gif", None)
+    if show_gif_fn is not None:
+        await show_gif_fn(out, speed, name=name)
+    else:
+        await pj.upload(name, out)
+        await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+    _active_gif_name = name
+    _active_img_name = ""
+    _gif_staged_at.pop(name, None)
+    return {"name": name, "primed": primed, "prime_name": prime_name or None}
+
+
 @app.post("/gif")
 async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = Form(False)):
     if not (0 <= speed <= 1050):
@@ -1228,7 +1261,6 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
         raise HTTPException(400, "empty file")
 
     async def work(pj: PixelJoy):
-        global _active_img_name, _active_gif_name
         if raw:
             out = data
         else:
@@ -1236,17 +1268,7 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
                 out = _prepare_gif(data, pj.model.width, pj.model.height)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(400, f"cannot read gif: {e}")
-        name = _next_gif_slot()
-        show_gif_fn = getattr(pj, "show_gif", None)
-        if show_gif_fn is not None:
-            await show_gif_fn(out, speed, name=name)
-        else:
-            await pj.upload(name, out)
-            await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
-        _active_gif_name = name
-        _active_img_name = ""
-        _gif_staged_at.pop(name, None)
-        return {"name": name}
+        return await _show_gif_reliable(pj, out, speed)
 
     res = await panel.run(work)
     return {"ok": True, "speed": speed, **(res or {})}

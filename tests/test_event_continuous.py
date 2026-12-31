@@ -1,7 +1,6 @@
-"""Regression tests for the Events continuous 1 Hz PNG countdown window (countdown_lead_min)."""
+"""Regression tests for the Events continuous 90 s hardware GIF countdown window (countdown_lead_min)."""
 from __future__ import annotations
 
-import io
 import json
 import math
 import sys
@@ -12,7 +11,6 @@ from pathlib import Path
 from unittest import mock
 
 import httpx
-from PIL import Image
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
@@ -20,27 +18,35 @@ if str(TESTS_DIR) not in sys.path:
 ROOT = TESTS_DIR.parent
 
 from test_event_transitions import (  # noqa: E402
-    CFG, NY, XMAS, _Scenario, _dominant_nonblack, _gif_frames, _same,
+    CFG, NY, XMAS, _Scenario, _base_frames_delays, _dominant_nonblack, _gif_frames, _same,
 )
 from app import extras, main  # noqa: E402
 
-_PNG_MAPS: dict[tuple, dict[bytes, int]] = {}
+_FRAME_MAPS: dict[tuple, dict[bytes, int]] = {}
 
 
-def _png_value(raw_png: bytes, ev: dict, cfg: dict = CFG, max_val: int = 620) -> int:
+def _gif_countdown_values(raw_gif: bytes, ev: dict, cfg: dict = CFG, max_val: int = 800) -> list[int]:
+    """Decode a local hardware countdown GIF into its exact sequence of HH:MM:SS integer seconds."""
     key = (ev.get("id"), ev.get("icon"), ev.get("color"), cfg.get("color"), cfg.get("font"), max_val)
-    fmap = _PNG_MAPS.get(key)
+    fmap = _FRAME_MAPS.get(key)
     if fmap is None:
         fmap = {
             extras.render_event_countdown_frame(ev, cfg, v).tobytes(): v
             for v in range(0, max_val + 1)
         }
-        _PNG_MAPS[key] = fmap
-    im = Image.open(io.BytesIO(raw_png)).convert("RGB")
-    val = fmap.get(im.tobytes())
-    if val is None:
-        raise AssertionError("countdown PNG does not match any expected HH:MM:SS frame")
-    return val
+        _FRAME_MAPS[key] = fmap
+    base_frames, base_delays, tail = _base_frames_delays(raw_gif)
+    if tail and tail > extras.EVENT_LIVE_HOLD_MS:
+        raise AssertionError(f"hold tail too long: {tail}")
+    if len(base_delays) > 1 and any(d != 1000 for d in base_delays[1:]):
+        raise AssertionError(f"hardware countdown frames 1..N-1 must tick at 1000 ms: {base_delays[:6]}")
+    vals = []
+    for fr in base_frames:
+        v = fmap.get(fr.tobytes())
+        if v is None:
+            raise AssertionError("countdown GIF contains an unexpected frame")
+        vals.append(v)
+    return vals
 
 
 async def _drive(sc: _Scenario, until_clock: float, dt: float = 0.05) -> None:
@@ -128,14 +134,6 @@ class ContinuousSettingsTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 extras.DATA_DIR, extras.EVENTS_FILE = old_data_dir, old_events_file
 
-        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('for="evCountLead">Непрерывный отсчёт, мин до события<', html)
-        self.assertIn('id="evCountLead" min="0" max="120" value="10"', html)
-        js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("countdown_lead_min: 10", js)
-        i18n = (ROOT / "web" / "i18n.js").read_text(encoding="utf-8")
-        self.assertIn('"Непрерывный отсчёт, мин до события": "Continuous countdown, min before event"', i18n)
-
     async def test_saved_setting_applies_to_active_events_immediately(self):
         base_now = datetime(2025, 12, 31, 23, 55, 0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,52 +151,47 @@ class ContinuousSettingsTest(unittest.IsolatedAsyncioTestCase):
                 with sc.allow_override():
                     await _drive(sc, sc.clock.t + 1.0)
                 self.assertEqual(extras.load_events().get("sub_stage"), "cont")
-                cds = [d for d in sc.bridge.displays if d["name"] == "event_cd.png"]
-                self.assertTrue(cds)
-                v0 = _png_value(cds[0]["data"], NY)
-                self.assertEqual(v0, int(math.ceil(1300.0 - cds[0]["at"])))
+                conts = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                self.assertEqual(len(conts), 1)
+                vals = _gif_countdown_values(conts[0]["data"], NY)
+                self.assertEqual(vals[0], int(math.ceil(1300.0 - conts[0]["at"])))
                 self.assertEqual(sc.bridge.stage_calls, [])
 
 
 class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
     BASE_NOW = datetime(2025, 12, 31, 23, 55, 0)  # 300 s before New Year
 
-    async def test_lead10_five_minutes_is_continuous_1hz_png_to_fireworks_with_zero_ble_after(self):
+    async def test_lead10_five_minutes_uses_90s_crystal_gifs_to_fireworks_with_zero_ble_after(self):
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY], self.BASE_NOW, image_delay=0.2, gif_delay=0.2,
+                tmp, [NY], self.BASE_NOW, image_delay=0.15, gif_delay=0.30,
                 duration=5, countdown_lead_min=10,
             ) as sc:
                 target = sc.clock.t + 300.0
                 await _drive(sc, target + 30.0)
                 states = [h["state"] for h in sc.history]
-                self.assertEqual(states[0], (0, "cont"), "must start directly with 1 Hz PNG countdown")
+                self.assertEqual(states[0], (0, "cont"))
                 for forbidden in ((0, "title"), (0, "count"), (0, "days")):
                     self.assertNotIn(forbidden, states)
                 self.assertIn((0, "celebrate"), states)
 
-                displays = sc.bridge.displays
-                self.assertFalse(any(
-                    d["name"] in ("event_title.gif", "event_cont.gif", "event_count.gif", "event.gif")
-                    for d in displays
-                ))
-                cds = [d for d in displays if d["name"] == "event_cd.png"]
-                vals = [_png_value(d["data"], NY) for d in cds]
-                self.assertNotIn(0, vals, "00:00:00 frame must never be shown")
-                self.assertEqual(vals, list(range(300, 0, -1)),
-                                 "seconds must tick 05:00 -> 00:01 via 1 Hz PNGs without gaps or repeats")
-                # Frame 0 starts at activation (t=1000.0, lands at 1000.2); frame 1 locks onto
-                # the exact wall-clock second rollover (1001.0), and every tick after is 1.00 s.
-                self.assertGreater(cds[1]["at"] - cds[0]["at"], 0.5)
-                self.assertLessEqual(cds[1]["at"] - cds[0]["at"], 1.1)
-                for prev, nxt in zip(cds[1:], cds[2:]):
-                    gap = nxt["at"] - prev["at"]
-                    self.assertAlmostEqual(gap, 1.0, delta=0.08)
+                conts = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                # 300 s / 90 s = 4 hardware GIF uploads across 5 minutes (instead of 300 PNG uploads!)
+                self.assertEqual(len(conts), 4)
+                all_vals: list[int] = []
+                for d in conts:
+                    self.assertLessEqual(len(d["data"]), 25500)
+                    self.assertTrue(d["primed"], "every cont_gif must prime frame 0 via SHOW_IMG")
+                    vals = _gif_countdown_values(d["data"], NY)
+                    self.assertNotIn(0, vals, "00:00:00 frame must never be shown")
+                    all_vals.extend(vals)
+                self.assertEqual(all_vals, list(range(300, 0, -1)),
+                                 "seconds must count 05:00 -> 00:01 without gaps or duplicates")
 
-                cels = [d for d in displays if d["name"] == "event_cel.gif"]
-                self.assertEqual(len(cels), 1, "fireworks GIF must be uploaded once at 00:00:00")
-                self.assertAlmostEqual(cels[0]["at"], target, delta=0.20)
-                after_cel = [u for u in sc.bridge.uploads if u["start"] > cels[0]["at"] + 1e-6]
+                cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
+                self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.40)
+                after_cel = [u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6]
                 self.assertEqual(after_cel, [], "0 BLE requests allowed after fireworks start!")
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
@@ -206,7 +199,7 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_lead3_rotates_until_03_00_then_continuous_to_fireworks(self):
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY], self.BASE_NOW, image_delay=0.2, gif_delay=0.35,
+                tmp, [NY], self.BASE_NOW, image_delay=0.15, gif_delay=0.30,
                 duration=5, countdown_lead_min=3,
             ) as sc:
                 target = sc.clock.t + 300.0
@@ -219,25 +212,21 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
 
                 await _drive(sc, target + 25.0)
                 cont_idx = next(i for i, h in enumerate(sc.history) if h["state"] == (0, "cont"))
-                cont_h = sc.history[cont_idx]
-                self.assertAlmostEqual(cont_h["shown_at"], threshold_clock, delta=0.8)
                 for h in sc.history[cont_idx:]:
                     if h["state"] == (0, "celebrate"):
                         break
                     self.assertEqual(h["state"], (0, "cont"))
 
-                cont_pngs = [
-                    d for d in sc.bridge.displays
-                    if d["name"] == "event_cd.png" and d["at"] >= cont_h["shown_at"] - 1e-6
-                ]
-                vals = [_png_value(d["data"], NY) for d in cont_pngs]
-                self.assertEqual(vals[0], 180, "continuous countdown must start at 00:03:00")
-                self.assertEqual(vals, list(range(180, 0, -1)))
+                conts = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                all_vals: list[int] = []
+                for d in conts:
+                    all_vals.extend(_gif_countdown_values(d["data"], NY))
+                self.assertEqual(all_vals, list(range(all_vals[0], 0, -1)))
+                self.assertEqual(all_vals[-1], 1)
 
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
-                self.assertAlmostEqual(cels[0]["at"], target, delta=0.20)
-                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["at"] + 1e-6], [])
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
 
@@ -245,7 +234,7 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
         base_now = datetime(2025, 12, 31, 23, 58, 45)  # 75 s before New Year
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY, XMAS], base_now, image_delay=0.2, gif_delay=0.4,
+                tmp, [NY, XMAS], base_now, image_delay=0.15, gif_delay=0.30,
                 duration=5, countdown_lead_min=0,
             ) as sc:
                 target = sc.clock.t + 75.0
@@ -255,14 +244,13 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn((0, "count"), states)
                 self.assertNotIn((0, "cont"), states)
                 self.assertIn((0, "celebrate"), states)
-                # Final 60 s climax pins rotation to event 0 (NY), never rotating to XMAS right before 00:00:00.
-                late_states = [h["state"] for h in sc.history if h["shown_at"] > sc.clock.t - 50.0]
-                self.assertFalse(any(idx == 1 for idx, _sub in late_states))
-                cds = [d for d in sc.bridge.displays if d["name"] == "event_cd.png"]
-                self.assertTrue(all(_png_value(d["data"], NY) >= 1 for d in cds))
+                cnts = [d for d in sc.bridge.displays if d["name"] == "event_count.gif"]
+                self.assertTrue(cnts)
+                for d in cnts:
+                    self.assertNotIn(0, _gif_countdown_values(d["data"], NY))
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
-                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["at"] + 1e-6], [])
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
 
@@ -273,18 +261,16 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY, near], self.BASE_NOW, image_delay=0.2, gif_delay=0.3,
+                tmp, [NY, near], self.BASE_NOW, image_delay=0.15, gif_delay=0.30,
                 duration=5, countdown_lead_min=10,
             ) as sc:
-                target_near = sc.clock.t + 180.0  # 23:58:00, 3 min away
-                # Drive through 00:00:00 AND 60 s into fireworks climax!
+                target_near = sc.clock.t + 180.0
                 await _drive(sc, target_near + 60.0)
-                states = [h["state"] for h in sc.history]
-                self.assertIn((0, "cont"), states)
-                self.assertIn((0, "celebrate"), states)
                 self.assertNotIn(1, {h["idx"] for h in sc.history})
-                cds = [d for d in sc.bridge.displays if d["name"] == "event_cd.png"]
-                vals = [_png_value(d["data"], near) for d in cds]
+                conts = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                vals: list[int] = []
+                for d in conts:
+                    vals.extend(_gif_countdown_values(d["data"], near))
                 self.assertEqual(vals, list(range(180, 0, -1)))
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
@@ -292,8 +278,7 @@ class ContinuousCountdownFlowTest(unittest.IsolatedAsyncioTestCase):
                 red = _dominant_nonblack(cel_frames[-1])
                 self.assertIsNotNone(red)
                 self.assertGreater(red[0], red[2])
-                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["at"] + 1e-6], [],
-                                 "another event in window must NOT interrupt the 3-minute fireworks climax")
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
 

@@ -78,6 +78,11 @@ async def call(method: str, path: str, **kw: Any) -> Any:
 
 
 async def status() -> dict:
+    if _use_embedded:
+        from bridge import bridge as embedded_bridge
+
+        embedded_bridge.ensure_started()
+        return embedded_bridge.panel.info()
     return await call("GET", "/status")
 
 

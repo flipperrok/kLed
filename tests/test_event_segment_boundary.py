@@ -1,4 +1,7 @@
-"""Hardware regression tests for AC6951C + ESP32 gateway v2.8.2 (owner 00:08:54 & fireworks freeze repros)."""
+"""Hardware regression tests for AC6951C + ESP32 gateway v2.8.2:
+- Owner 12-minute 'тестовый' repro (11:59 -> 10:59 -> 00:00:00) at countdown_lead_min=10 and 15
+- Owner 10-minute 09:54 -> 08:54 -> 05:54 -> 00:00:00 fireworks repro
+- Real bridge/bridge.py + strict AC6951C hardware simulator (both flash-upload freeze AND GIF->GIF ignored SHOW_GIF laws)"""
 from __future__ import annotations
 
 import asyncio
@@ -7,18 +10,29 @@ import io
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from test_event_transitions import (  # noqa: E402
-    CFG, NY, XMAS, W, H, _FakeBridge, _FakeTime, _Scenario,
+    CFG, NY, XMAS, W, H, _FakeBridge, _FakeTime, _Scenario, _base_frames_delays, _gif_frames,
 )
-from test_event_continuous import _png_value  # noqa: E402
-from app import extras, main  # noqa: E402
+from test_event_continuous import _gif_countdown_values  # noqa: E402
+from app import bridge as app_bridge, extras, main  # noqa: E402
+
+TESTOVY = {
+    "id": "ev_test",
+    "name": "тестовый",
+    "date": "2026-01-01",
+    "time": "00:00",
+    "icon": "gift",
+    "color": "ffb020",
+    "yearly": False,
+}
 
 
 async def _drive(sc: _Scenario, until_clock: float, dt: float = 0.05) -> None:
@@ -30,160 +44,214 @@ async def _drive(sc: _Scenario, until_clock: float, dt: float = 0.05) -> None:
 
 
 class AC6951CHardwareReproTest(unittest.IsolatedAsyncioTestCase):
-    async def test_ac6951c_model_detects_any_background_upload_freezing_active_gif(self):
-        """Sanity check: FakeBridge's AC6951C model immediately flags any BLE upload during a playing GIF."""
-        clk = _FakeTime()
-        br = _FakeBridge(clk, image_delay=0.2, gif_delay=0.4)
-        cel = extras.build_event_celebrate_media(NY, CFG, "ru")["gif"]
-        await br.call("POST", "/gif", files={"file": ("event_cel.gif", cel, "image/gif")},
-                      data={"speed": "600", "raw": "true"})
-        self.assertEqual(br.frozen_early, [])
-        # Simulate the old broken v0.17.12 background /stage arriving 1.5 s into fireworks:
-        clk.t += 1.5
-        png = extras._encode_png(extras.render_event_title_frame(NY, CFG))
-        await br.call("POST", "/stage", files={"file": ("next.png", png, "image/png")},
-                      data={"kind": "image"})
-        self.assertEqual(len(br.frozen_early), 1)
-        self.assertEqual(br.frozen_early[0]["anim_name"], "event_cel.gif")
-        self.assertEqual(len(br.stage_calls), 1)
+    async def test_owner_12min_testovy_repro_lead10_rotates_past_11_59_and_10_59_into_continuous_and_fireworks(self):
+        """Exact v0.17.15 owner repro #1: single event 'тестовый' (65 px scrolling title) starting
+        at 12:05 remaining with default countdown_lead_min=10 and duration=5.
+        Must rotate title_gif <-> 5s hardware count_gif smoothly across 11:59 and 10:59 without
+        hanging, switch at <=10:00 into 90s continuous segments, and launch uninterrupted fireworks at 00:00:00."""
+        base_now = datetime(2025, 12, 31, 23, 47, 55)  # 725 s (12:05) before 00:00:00
+        cfg5 = dict(CFG, duration=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(
+                tmp, [TESTOVY], base_now, image_delay=0.15, gif_delay=0.40,
+                duration=5, countdown_lead_min=10,
+            ) as sc:
+                target = sc.clock.t + 725.0
+                await _drive(sc, target + 90.0)
+
+                self.assertEqual(sc.bridge.stage_calls, [])
+                self.assertEqual(sc.bridge.frozen_early, [])
+
+                states = [h["state"] for h in sc.history]
+                # Outside 10 min (12:05 -> 10:00): rotates title <-> count, never stuck on count!
+                self.assertIn((0, "title"), states)
+                self.assertIn((0, "count"), states)
+                self.assertIn((0, "cont"), states)
+                self.assertIn((0, "celebrate"), states)
+
+                count_gifs = [d for d in sc.bridge.displays if d["name"] == "event_count.gif"]
+                self.assertGreaterEqual(len(count_gifs), 8, "must rotate multiple times between 12:05 and 10:00")
+                for cg in count_gifs:
+                    self.assertTrue(cg["primed"], "title_gif -> count_gif must prime via SHOW_IMG")
+
+                cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                cont_vals: list[int] = []
+                for cg in cont_gifs:
+                    self.assertTrue(cg["primed"], "every cont_gif transition must prime via SHOW_IMG")
+                    cont_vals.extend(_gif_countdown_values(cg["data"], TESTOVY, cfg5, max_val=750))
+                self.assertEqual(cont_vals, list(range(cont_vals[0], 0, -1)),
+                                 "continuous window must tick contiguously down to 00:00:01")
+                self.assertEqual(cont_vals[-1], 1)
+
+                cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
+                self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.45)
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
+
+    async def test_owner_12min_testovy_repro_lead15_continuous_across_11_59_and_10_59_to_fireworks(self):
+        """Exact v0.17.15 owner repro #2: single event 'тестовый' at 12:05 remaining with
+        countdown_lead_min=15. Must run 90 s crystal GIF segments continuously across 11:59 (719)
+        and 10:59 (659) down to 00:01 -> 00:00:00 fireworks without a single skipped/repeated second."""
+        base_now = datetime(2025, 12, 31, 23, 47, 55)  # 725 s (12:05) before 00:00:00
+        cfg5 = dict(CFG, duration=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(
+                tmp, [TESTOVY], base_now, image_delay=0.15, gif_delay=0.45,
+                duration=5, countdown_lead_min=15,
+            ) as sc:
+                target = sc.clock.t + 725.0
+                await _drive(sc, target + 60.0)
+
+                self.assertEqual(sc.bridge.stage_calls, [])
+                self.assertEqual(sc.bridge.frozen_early, [])
+                cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                # 725 s / 90 s = only 9 BLE GIF uploads across 12+ minutes!
+                self.assertEqual(len(cont_gifs), 9)
+                vals: list[int] = []
+                for cg in cont_gifs:
+                    self.assertLessEqual(len(cg["data"]), 25500)
+                    vals.extend(_gif_countdown_values(cg["data"], TESTOVY, cfg5, max_val=750))
+                self.assertIn(719, vals, "must pass 11:59")
+                self.assertIn(659, vals, "must pass 10:59")
+                self.assertEqual(vals, list(range(725, 0, -1)))
+                cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
+                self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.45)
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
 
     async def test_owner_10min_repro_09_54_through_08_54_and_05_54_to_uninterrupted_fireworks(self):
-        """Exact owner repro: 00:09:54 remaining with countdown_lead_min=10.
-        Must tick every single second through 00:08:54, 00:05:54 down to 00:00:01 via 1 Hz PNG,
-        never show 00:00:00, switch at 00:00:00 to event_cel.gif, and make 0 BLE calls during fireworks."""
         base_now = datetime(2025, 12, 31, 23, 50, 6)  # 594 s (00:09:54) before 00:00:00
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY], base_now, image_delay=0.18, gif_delay=0.45,
+                tmp, [NY], base_now, image_delay=0.15, gif_delay=0.40,
                 duration=8, countdown_lead_min=10,
             ) as sc:
                 target = sc.clock.t + 594.0
-                # Run the entire 9m54s countdown PLUS 120 s of fireworks!
                 await _drive(sc, target + 120.0)
-
-                self.assertEqual(sc.bridge.stage_calls, [], "POST /stage and /show are completely banned")
-                self.assertEqual(sc.bridge.frozen_early, [], "no animated GIF may ever be frozen early")
-
-                states = [h["state"] for h in sc.history]
-                self.assertEqual(states[0], (0, "cont"))
-                self.assertIn((0, "celebrate"), states)
-
-                cds = [d for d in sc.bridge.displays if d["name"] == "event_cd.png"]
-                vals = [_png_value(d["data"], NY) for d in cds]
-                self.assertEqual(vals[0], 594, "must start at 00:09:54")
-                self.assertIn(534, vals, "must pass 00:08:54")
-                self.assertIn(533, vals, "must continue past 00:08:54 to 00:08:53 without freezing")
-                self.assertIn(354, vals, "must pass 00:05:54")
-                self.assertEqual(vals[-1], 1, "must end countdown on 00:00:01, never 00:00:00")
-                self.assertEqual(vals, list(range(594, 0, -1)),
-                                 "all 594 seconds 09:54 -> 00:01 must tick 1:1 without skips or duplicates")
-
-                cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
-                self.assertEqual(len(cels), 1, "event_cel.gif must be sent once at 00:00:00")
-                self.assertAlmostEqual(cels[0]["at"], target, delta=0.35)
-
-                ble_after_fireworks = [u for u in sc.bridge.uploads if u["start"] > cels[0]["at"] + 1e-6]
-                self.assertEqual(
-                    ble_after_fireworks, [],
-                    "0 BLE requests may touch the panel while fireworks play!",
-                )
-
-    async def test_slow_ble_non_zero_second_countdown_and_long_days_scroll_never_freeze(self):
-        base_now = datetime(2025, 12, 31, 23, 56, 53)  # 187 s (00:03:07) before target
-        long_days_ev = {
-            "id": "e_long", "name": "Юбилей компании", "date": "2027-01-01", "time": "00:00",
-            "icon": "gift", "color": "ff8840", "yearly": False,
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            async with _Scenario(
-                tmp, [NY, long_days_ev], base_now,
-                image_delay=0.35, gif_delay=0.95, duration=6, countdown_lead_min=2,
-            ) as sc:
-                target = sc.clock.t + 187.0
-                # First 67 s rotate between NY and long_days_ev ("365 дней" scrolling days_gif),
-                # then last 120 s count down continuously to fireworks + 190 s (post-climax rotation).
-                await _drive(sc, target + 195.0)
                 self.assertEqual(sc.bridge.stage_calls, [])
-                self.assertEqual(sc.bridge.frozen_early, [],
-                                 "neither scrolling '365 дней' nor titles nor fireworks may freeze early")
-                cont_h = next(h for h in sc.history if h["state"] == (0, "cont"))
-                cont_pngs = [
-                    d for d in sc.bridge.displays
-                    if d["name"] == "event_cd.png" and d["at"] >= cont_h["shown_at"] - 1e-6
-                ]
-                vals = [_png_value(d["data"], NY) for d in cont_pngs]
-                self.assertEqual(vals, list(range(vals[0], 0, -1)))
-                self.assertEqual(vals[-1], 1)
+                self.assertEqual(sc.bridge.frozen_early, [])
+                cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
+                self.assertEqual(len(cont_gifs), 7, "594 s in 90 s segments = 7 uploads across 10 min")
+                vals: list[int] = []
+                for cg in cont_gifs:
+                    vals.extend(_gif_countdown_values(cg["data"], NY, dict(CFG, duration=8)))
+                self.assertEqual(vals, list(range(594, 0, -1)))
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
-                self.assertGreaterEqual(len(cels), 1)
-                # Zero BLE calls during the 180 s fireworks climax window [cels[0]["at"], target + 180].
-                during_climax = [
-                    u for u in sc.bridge.uploads
-                    if cels[0]["at"] + 1e-6 < u["start"] < target + 180.0 - 1e-3
-                ]
-                self.assertEqual(during_climax, [], "0 BLE traffic during 3-minute climax!")
+                self.assertEqual(len(cels), 1)
+                self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
 
 
-class GatewayPanelClientV282CompatTest(unittest.IsolatedAsyncioTestCase):
-    """Verify GatewayPanelClient uses only ESP32 gateway v2.8.2 RPCs and clean GIF->GIF slot rotation."""
+class RealBridgeAC6951CLawsEndToEndTest(unittest.IsolatedAsyncioTestCase):
+    """Drives app/main.py through the REAL bridge/bridge.py against a strict AC6951C simulator
+    that enforces BOTH hardware laws:
+      1) Any SEND_FILE upload while a GIF is playing freezes the GIF decoder (frozen_early if premature).
+      2) Any SHOW_GIF arriving while AC6951C is still in GIF mode (without an intervening SHOW_IMG!)
+         is silently ignored by AC6951C (recorded in ignored_same_mode_gif)."""
 
-    async def test_gateway_panel_client_png_and_gif_rpc_sequence(self):
+    async def test_end_to_end_real_bridge_obeys_both_ac6951c_laws(self):
         from bridge import bridge as b
         from pixeljoy import protocol as P
 
-        calls: list[tuple[str, dict]] = []
+        clk = _FakeTime()
 
-        class _FakeGatewayConn:
-            async def call(self, op: str, timeout: float = 10.0, **params):
-                calls.append((op, params))
-                return {"ok": True}
+        class _StrictAC6951CPanel:
+            def __init__(self):
+                self.model = type("M", (), {"width": W, "height": H, "pid": "P0AE", "chip": "AC6951C"})()
+                self.files: dict[str, bytes] = {}
+                self.mode: str = ""  # "img" | "gif"
+                self.active_img: str = ""
+                self.active_gif: str = ""
+                self.anim_until: float = 0.0
+                self.anim_name: str = ""
+                self.frozen_early: list[dict] = []
+                self.ignored_same_mode_gif: list[str] = []
+                self.slot_collisions: list[str] = []
+                self.shown_gifs: list[bytes] = []
 
-            async def _call_timed(self, op: str, timeout: float = 10.0, **params):
-                calls.append((op, params))
-                if op in ("upload_small", "upload_end"):
-                    res = {"ok": True, "payload": base64.b64encode(b"\x01").decode("ascii")}
-                    if "after_cmd" in params:
-                        res["shown_ack"] = True
-                    return res
-                return {"ok": True, "got": 4096}
+            def _on_upload(self, name: str, data: bytes) -> None:
+                t0 = clk.t
+                if self.mode == "gif" and self.anim_until > 0 and t0 < self.anim_until - 1e-3:
+                    self.frozen_early.append({"gif": self.anim_name, "at": t0, "until": self.anim_until, "by": name})
+                # Flash write stops GIF decoder on AC6951C, but mode register stays "gif" until SHOW_IMG!
+                self.anim_until = 0.0
+                clk.t += 0.12 if len(data) <= 3500 else 0.40
+                self.files[name] = data
 
-        b._reset_slot_state()
-        try:
-            model = P.load_models()[0]
-            gw = b.GatewayPanelClient(_FakeGatewayConn(), model, mtu=512)
+            async def show_png(self, png: bytes, name: str | None = None) -> None:
+                nm = name or "img000001"
+                self._on_upload(nm, png)
+                if nm == self.active_img and self.mode == "img":
+                    self.slot_collisions.append(nm)
+                self.mode = "img"
+                self.active_img = nm
 
-            # 1) 1 Hz countdown PNG -> single combined upload_small + after_cmd=SHOW_IMG (0x0B)
-            png = extras._encode_png(extras.render_event_countdown_frame(NY, CFG, 534))
-            await gw.show_png(png)
-            self.assertEqual([op for op, _ in calls], ["upload_small"])
-            self.assertEqual(calls[0][1]["name"], "img000001")
-            self.assertEqual(calls[0][1]["after_cmd"], P.Cmd.SHOW_IMG)
+            async def show_gif(self, gif: bytes, speed: int = 600, name: str | None = None) -> None:
+                nm = name or "dyn000001"
+                self._on_upload(nm, gif)
+                if self.mode == "gif":
+                    # Real AC6951C hardware law: GIF->GIF SHOW_GIF without SHOW_IMG is ignored!
+                    self.ignored_same_mode_gif.append(nm)
+                    return
+                if nm == self.active_gif:
+                    self.slot_collisions.append(nm)
+                self.mode = "gif"
+                self.active_gif = nm
+                self.shown_gifs.append(gif)
+                _bf, base_d, _tail = _base_frames_delays(gif)
+                self.anim_name = nm
+                self.anim_until = clk.t + sum(base_d) / 1000.0
 
-            # 2) Compact RLE static days GIF (~537 B <= 3500 B) -> upload_small + send_cmd(SHOW_GIF), NO expect!
-            calls.clear()
-            small_gif = extras.build_event_days_screen_media(XMAS, CFG, 7, False, "ru")["gif"]
-            self.assertLessEqual(len(small_gif), 3500)
-            await gw.show_gif(small_gif, 600)
-            self.assertEqual([op for op, _ in calls], ["upload_small", "send_cmd"])
-            self.assertEqual(calls[0][1]["name"], "dyn000001")
-            self.assertEqual(calls[1][1]["cmd"], P.Cmd.SHOW_GIF)
+        hw = _StrictAC6951CPanel()
+        old_pj, old_found, old_lock = b.panel.pj, b.panel.found, b.panel.lock
+        old_data_dir, old_events_file = extras.DATA_DIR, extras.EVENTS_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                b.panel.pj = hw
+                b.panel.found = type("F", (), {"model": hw.model, "name": "P0AE_E721", "address": "a4:00:00:00:00:01"})()
+                b.panel.lock = asyncio.Lock()
+                b._reset_slot_state()
+                extras.DATA_DIR = Path(tmp)
+                extras.EVENTS_FILE = Path(tmp) / "events.json"
+                main._reset_event_prefetch_cache()
+                main._event_gif_upload_s = 0.0
+                main._event_small_gif_upload_s = 0.0
+                main._event_img_upload_s = 0.0
 
-            # 3) GIF -> GIF transition to compact fireworks GIF (~10.6 KB > 3500 B) -> rotates to dyn000002,
-            # uses chunked upload_begin/upload_chunk/upload_end + send_cmd(SHOW_GIF), NO expect timeout!
-            calls.clear()
-            cel_gif = extras.build_event_celebrate_media(NY, CFG, "ru")["gif"]
-            self.assertGreater(len(cel_gif), 3500)
-            self.assertLessEqual(len(cel_gif), 12000)
-            await gw.show_gif(cel_gif, 600)
-            ops = [op for op, _ in calls]
-            self.assertEqual(ops[0], "upload_begin")
-            self.assertTrue(all(op == "upload_chunk" for op in ops[1:-2]))
-            self.assertEqual(ops[-2:], ["upload_end", "send_cmd"])
-            self.assertEqual(calls[0][1]["name"], "dyn000002", "GIF->GIF must rotate to next dyn slot")
-            self.assertEqual(calls[-1][1]["cmd"], P.Cmd.SHOW_GIF)
-            self.assertNotIn("expect", ops, "SHOW_GIF must never block ESP32 on a 600ms opExpect")
-        finally:
-            b._reset_slot_state()
+                # Start 2 min 15 s (135 s) before target with countdown_lead_min=2 (120 s):
+                # exercises title_gif -> count_gif -> cont_gif seg 1 (90s) -> cont_gif seg 2 (30s) -> celebrate_gif!
+                base_now = datetime(2025, 12, 31, 23, 57, 45)
+                extras.save_events({
+                    "active": True, "font": "pixel", "color": "ffb020",
+                    "duration": 5, "countdown_lead_min": 2,
+                    "items": [dict(TESTOVY), dict(XMAS)],
+                })
+                fake_clock = mock.Mock()
+                fake_clock.time.side_effect = clk.time
+                fake_clock.perf_counter.side_effect = clk.perf_counter
+                with mock.patch.object(main, "time", fake_clock), \
+                        mock.patch.object(main, "_now_local", lambda: base_now + timedelta(seconds=clk.t - 1000.0)), \
+                        mock.patch.object(main, "_ui_lang", lambda *a: "ru"), \
+                        mock.patch.object(main, "_splash_active", lambda: False), \
+                        mock.patch.object(app_bridge, "_use_embedded", True), \
+                        mock.patch.object(main, "_event_last_yearly_sync", 0.0):
+                    target = 1000.0 + 135.0
+                    while clk.t < target + 30.0:
+                        await main._push_events()
+                        task = main._event_prefetch_task
+                        if task is not None and not task.done():
+                            await asyncio.shield(task)
+                        clk.t += 0.05
+
+                self.assertEqual(hw.frozen_early, [], "no active GIF was ever frozen early by SEND_FILE")
+                self.assertEqual(hw.ignored_same_mode_gif, [], "every GIF switch primed SHOW_IMG before SHOW_GIF")
+                self.assertEqual(hw.slot_collisions, [], "rotating 4 slots never collided")
+                self.assertGreaterEqual(len(hw.shown_gifs), 4)
+                self.assertEqual(extras.load_events()["sub_stage"], "celebrate")
+            finally:
+                main._reset_event_prefetch_cache()
+                b.panel.pj, b.panel.found, b.panel.lock = old_pj, old_found, old_lock
+                b._reset_slot_state()
+                extras.DATA_DIR, extras.EVENTS_FILE = old_data_dir, old_events_file
 
 
 if __name__ == "__main__":

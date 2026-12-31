@@ -560,7 +560,7 @@
   let livePollTimer = null;
   function scheduleNextLivePoll() {
     clearTimeout(livePollTimer);
-    livePollTimer = setTimeout(pollLive, LIVE.fast ? 180 : 800);
+    livePollTimer = setTimeout(pollLive, LIVE.fast ? 250 : 800);
   }
   async function pollLive() {
     if (LIVE.loading) return;

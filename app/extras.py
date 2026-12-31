@@ -261,7 +261,7 @@ EVENT_DEFAULT_SCREEN_S = 8
 EVENT_MIN_COUNTDOWN_LEAD_MIN = 0     # 0 = continuous countdown disabled (legacy rotation)
 EVENT_MAX_COUNTDOWN_LEAD_MIN = 120   # last N minutes before an event are a continuous countdown
 EVENT_DEFAULT_COUNTDOWN_LEAD_MIN = 10
-EVENT_CONT_SEGMENT_S = 60   # one panel GIF segment of a long countdown (<= 25.5 KB, 1 s/frame)
+EVENT_CONT_SEGMENT_S = 90   # 90 s local hardware countdown GIF (<= 22 KB, exact 1000 ms/frame, 0 BLE traffic)
 EVENT_SCROLL_MARGIN = 4     # extra 4 px of travel: 2 px before entering, 2 px after leaving
 EVENT_COUNT_STEP_MS = 50    # 20 fps grid for exact 20 px/s marquee travel
 EVENTS_FILE = DATA_DIR / "events.json"
@@ -653,14 +653,15 @@ def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = F
 
 
 def build_event_days_screen_media(event: dict, cfg: dict, days: int, target_today: bool = False,
-                                  lang: str = "en", hold_tail: bool = True) -> dict:
+                                  lang: str = "en", hold_tail: bool = True,
+                                  include_sprite: bool = True) -> dict:
     """GIF for one "N days" screen (used by the live rotation FSM)."""
     base_frames, base_delays, dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
     frames, delays, gif = _pack_timed_gif(base_frames, base_delays,
                                           hold_ms=EVENT_ROTATE_HOLD_MS if hold_tail else 0)
     return {
         "gif": gif,
-        "sprite": _sprite_png(frames),
+        "sprite": _sprite_png(frames) if include_sprite else b"",
         "frames": len(frames),
         "interval_ms": EVENT_FRAME_MS,
         "total_s": sum(delays) / 1000.0,
@@ -905,7 +906,8 @@ def _event_title_timed_frames(event: dict, cfg: dict) -> tuple[list[Image.Image]
     return frames, [base_ms] * n, sum([base_ms] * n) / 1000.0
 
 
-def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en") -> dict:
+def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en",
+                                 include_sprite: bool = True) -> dict:
     """Title-only GIF used before the live local '< 24h' countdown interval."""
     base_frames, base_delays, dur = _event_title_timed_frames(event, cfg)
     frames, delays, gif = _pack_timed_gif(
@@ -915,7 +917,7 @@ def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True,
     total_s = sum(delays) / 1000.0
     return {
         "gif": gif,
-        "sprite": _sprite_png(frames),
+        "sprite": _sprite_png(frames) if include_sprite else b"",
         "frames": len(frames),
         "interval_ms": EVENT_FRAME_MS,
         "total_s": total_s,
@@ -940,20 +942,33 @@ def _event_countdown_timed_frames(event: dict, cfg: dict, start_val: int,
     return frames, [1000] * n
 
 
-def build_event_countdown_media(event: dict, cfg: dict, start_val: int, count_s: int,
-                                lang: str = "en", hold_tail: bool = True) -> dict:
-    """Pre-rendered live countdown GIF for the panel (ticks locally at exactly 1 s)."""
+def build_event_countdown_media(
+    event: dict,
+    cfg: dict,
+    start_val: int,
+    count_s: int,
+    lang: str = "en",
+    hold_tail: bool = True,
+    first_delay_ms: Optional[int] = None,
+    include_sprite: bool = True,
+) -> dict:
+    """Pre-rendered live countdown GIF for the panel (ticks locally on AC6951C crystal at 1.000 s)."""
     base_frames, base_delays = _event_countdown_timed_frames(event, cfg, start_val, count_s)
+    if first_delay_ms is not None and base_delays:
+        base_delays[0] = max(100, min(1500, int(round(first_delay_ms))))
     frames, delays, gif = _pack_timed_gif(
         base_frames, base_delays,
         hold_ms=EVENT_LIVE_HOLD_MS if hold_tail else 0,
     )
-    logical_s = len(base_frames) * 1.0
+    logical_s = sum(base_delays) / 1000.0
     total_s = sum(delays) / 1000.0
     return {
         "gif": gif,
-        "sprite": _sprite_png(frames),
+        "sprite": _sprite_png(frames) if include_sprite else b"",
         "frames": len(frames),
+        "n_ticks": len(base_frames),
+        "start_val": max(1, min(86399, int(start_val))),
+        "end_val": max(1, max(1, min(86399, int(start_val))) - len(base_frames) + 1),
         "interval_ms": 1000,
         "total_s": total_s,
         "screen_s": logical_s,
@@ -963,7 +978,8 @@ def build_event_countdown_media(event: dict, cfg: dict, start_val: int, count_s:
     }
 
 
-def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dict:
+def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en",
+                                include_sprite: bool = True) -> dict:
     """Салют 1 (event arrived!): full-screen fireworks bursts <-> crisp event title with sparkles."""
     ru = normalize_lang(lang) == "ru"
     accent = _rgb(event.get("color") or cfg.get("color"), (255, 210, 60))
@@ -1012,7 +1028,7 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
     total_s = len(frames) * iv / 1000.0
     return {
         "gif": gif,
-        "sprite": _sprite_png(frames),
+        "sprite": _sprite_png(frames) if include_sprite else b"",
         "frames": len(frames),
         "interval_ms": iv,
         "total_s": total_s,
