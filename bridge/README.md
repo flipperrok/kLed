@@ -42,6 +42,8 @@ All bodies are JSON unless noted. Errors: `409` not connected, `502` BLE/panel e
 | POST | `/text` | `{text, color: "00ff88", speed: 0..255, rainbow?: 0..255, font_path?: bold\|regular\|narrow, font_size?: 6..16}` | scrolling text (≤600 chars, Cyrillic) |
 | POST | `/image` | multipart `file`, `fit=stretch|contain|cover` | PNG/JPG, resized to the panel |
 | POST | `/gif` | multipart `file`, `speed=0..1050` | GIF, frames resized to the panel |
+| POST | `/stage` | multipart `file`, `kind=image\|gif`, `fit`, `speed`, `raw` | upload into an inactive panel slot WITHOUT changing the visible screen; returns `{kind, name, bytes}` |
+| POST | `/show` | `{kind: "image"\|"gif", name, speed?}` | atomically display media already uploaded with `/stage` (tiny SHOW_IMG/SHOW_GIF command) |
 | POST | `/text/preview` | `{text, color, rainbow?, font_path?, font_size?}` | PNG strip rendered exactly as sent |
 | POST | `/clock` | `{style: 0..9, h24, date, color}` | firmware clock (web uses its own styles) |
 | POST | `/raw` | `{cmd: 0..255, payload: "hex", wait: 1}` | raw `A0` frame, returns replies |

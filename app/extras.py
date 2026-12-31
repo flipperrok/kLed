@@ -269,14 +269,16 @@ EVENTS_DEFAULT = {
 
 
 EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after target moment
-# Loop guard for the final frame: while the next GIF/PNG is uploaded over BLE
-# (typically 1-4 s) the panel must keep the last frame instead of wrapping the GIF back
-# to frame 0 (which made the title restart from a lone "Н"). Each hold frame uses a
-# 2.4 s delay (within the hardware-verified <=254 cs range) so decoders that clamp long
-# GIF delays still hold long enough.
-EVENT_LIVE_HOLD_MS = 3000   # after the live (< 24 h) title, before the first countdown PNG
-EVENT_ROTATE_HOLD_MS = 12000  # after icon + term, while the next event GIF is uploading
-EVENT_HOLD_STEP_MS = 2400
+# Tiny wrap guard for the final frame. The Events runtime now uploads (stages) the next
+# screen to the panel's flash slot while the current local GIF is playing and switches it
+# with a tiny SHOW_IMG/SHOW_GIF command at the screen boundary. The old 3 s / 12 s hold
+# tails looked like a frozen screen whenever a slow BLE upload arrived late; only a short
+# 200 ms guard remains so a show command delayed by BLE jitter cannot wrap the GIF to
+# frame 0 (which visually restarted the title from a lone "Н"). It is not part of the
+# logical screen duration.
+EVENT_LIVE_HOLD_MS = 200   # safety tail after the live countdown screen GIF
+EVENT_ROTATE_HOLD_MS = 200  # safety tail after a days/title GIF (and legacy preview hold)
+EVENT_HOLD_STEP_MS = 200
 
 
 def normalize_event_screen_s(value, default: int = EVENT_DEFAULT_SCREEN_S) -> int:
@@ -826,7 +828,7 @@ def _event_title_timed_frames(event: dict, cfg: dict) -> tuple[list[Image.Image]
 
 
 def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en") -> dict:
-    """Title-only GIF used before the live per-second '< 24h' countdown interval."""
+    """Title-only GIF used before the live local '< 24h' countdown interval."""
     base_frames, base_delays, dur = _event_title_timed_frames(event, cfg)
     frames, delays, gif = _pack_timed_gif(
         base_frames, base_delays,
@@ -839,8 +841,47 @@ def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True,
         "frames": len(frames),
         "interval_ms": EVENT_FRAME_MS,
         "total_s": total_s,
+        "screen_s": dur,
         "title_s": dur,
         "label": f"событие «{event.get('name') or ''}»" if normalize_lang(lang) == "ru" else f"event “{event.get('name') or ''}”",
+    }
+
+
+def _event_countdown_timed_frames(event: dict, cfg: dict, start_val: int,
+                                  count_s: int) -> tuple[list[Image.Image], list[int]]:
+    """Local countdown frames: one HH:MM:SS frame per second, no BLE traffic per tick.
+
+    The panel's GIF player honors per-frame GIF delays, so the whole configured screen
+    (N seconds, capped to the remaining integer seconds before the target) is encoded
+    once as N frames with 1000 ms delays. The GIF never includes a 00:00:00 frame: the
+    runtime shows the celebration media at the exact target boundary instead.
+    """
+    start_val = max(1, min(86399, int(start_val)))
+    n = max(1, min(int(count_s), start_val))
+    frames = [render_event_countdown_frame(event, cfg, start_val - k) for k in range(n)]
+    return frames, [1000] * n
+
+
+def build_event_countdown_media(event: dict, cfg: dict, start_val: int, count_s: int,
+                                lang: str = "en", hold_tail: bool = True) -> dict:
+    """Pre-rendered live countdown GIF for the panel (ticks locally at exactly 1 s)."""
+    base_frames, base_delays = _event_countdown_timed_frames(event, cfg, start_val, count_s)
+    frames, delays, gif = _pack_timed_gif(
+        base_frames, base_delays,
+        hold_ms=EVENT_LIVE_HOLD_MS if hold_tail else 0,
+    )
+    logical_s = len(base_frames) * 1.0
+    total_s = sum(delays) / 1000.0
+    return {
+        "gif": gif,
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": 1000,
+        "total_s": total_s,
+        "screen_s": logical_s,
+        "frames_delays_ms": list(delays),
+        "label": f"событие «{event.get('name') or ''}» · отсчёт" if normalize_lang(lang) == "ru"
+                 else f"event “{event.get('name') or ''}” · countdown",
     }
 
 
@@ -936,15 +977,13 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     title_s = event_title_duration(event, cfg)
     title_frames, title_delays, _title_dur = _event_title_timed_frames(event, cfg)
     if phase == "countdown":
-        # Preview GIF: exact title screen, then N live per-second HH:MM:SS frames.
+        # Preview GIF: exact title screen, then N live per-second HH:MM:SS frames with
+        # 1000 ms GIF delays (the same local timing the panel uses).
         frames: list[Image.Image] = list(title_frames)
         delays: list[int] = list(title_delays)
-        per_sec = max(1, int(round(1000 / EVENT_FRAME_MS)))
-        secs = max(1, int(round(count_s)))
-        for s in range(secs):
-            fr = render_event_countdown_frame(event, cfg, max(1, val - s))
-            frames.extend([fr] * per_sec)
-            delays.extend([EVENT_FRAME_MS] * per_sec)
+        cnt_frames, cnt_delays = _event_countdown_timed_frames(event, cfg, val, int(round(count_s)))
+        frames.extend(cnt_frames)
+        delays.extend(cnt_delays)
         enc_frames, enc_delays, gif = _encode_timed_gif(frames, delays)
         hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
         return {

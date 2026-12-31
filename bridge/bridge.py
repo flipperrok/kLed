@@ -339,6 +339,28 @@ class Panel:
 
 panel = Panel()
 
+# Rotating slot names shared by every image/GIF upload (direct and staged). The panel's
+# AC6951C ignores SHOW_IMG when the name equals the currently displayed image, so each
+# upload uses the next slot and a staged upload never overwrites the playing file.
+_IMG_SLOTS = ("img000001", "img000002", "img000003", "img000004")
+_GIF_SLOTS = ("dyn000001", "dyn000002", "dyn000003", "dyn000004")
+_img_slot_seq = 0
+_gif_slot_seq = 0
+
+
+def _next_img_slot() -> str:
+    global _img_slot_seq
+    name = _IMG_SLOTS[_img_slot_seq % len(_IMG_SLOTS)]
+    _img_slot_seq += 1
+    return name
+
+
+def _next_gif_slot() -> str:
+    global _gif_slot_seq
+    name = _GIF_SLOTS[_gif_slot_seq % len(_GIF_SLOTS)]
+    _gif_slot_seq += 1
+    return name
+
 _LEGACY_BRIDGE_STATE_FILE = Path(__file__).resolve().parent / "bridge_state.json"
 _DATA_DIR_ENV = (os.environ.get("DATA_DIR") or "").strip()
 BRIDGE_STATE_FILE = (
@@ -558,29 +580,26 @@ class GatewayPanelClient:
             log.warning("gateway upload %s: SHOW_IMG was not acked by panel", name)
         return combined
 
-    # Reuse fixed file names instead of a fresh random name every upload: a new random
-    # file each second (clock) fills the panel's flash directory and its writes degrade to
-    # ~7 s each. Overwriting a small fixed set keeps the directory tiny and writes fast.
-    _GIF_NAMES = ("dyn000001", "dyn000002", "dyn000003", "dyn000004")
-    # Never reuse the *currently displayed* image filename: AC6951C ignores SHOW_IMG(name)
-    # when `name` equals the active image and only reloads it on its 3-second loop timer
-    # (which made seconds jump by 3-4 s: 45 -> 48 -> 52 -> 57 -> 00 -> 03 -> 06).
-    # Rotating 4 app-style names forces an immediate frame swap every second while keeping
-    # the panel's flash directory bounded to 4 tiny files.
-    _IMG_NAMES = ("img000001", "img000002", "img000003", "img000004")
+    # Reuse fixed rotating slot names instead of a fresh random name every upload: a new
+    # random file each second fills the panel's flash directory and its writes degrade to
+    # ~7 s each. Never reuse the *currently displayed* image filename: AC6951C ignores
+    # SHOW_IMG(name) when `name` equals the active image and only reloads it on its
+    # 3-second loop timer. Four rotating app-style slots force an immediate swap and leave
+    # room for one preloaded (staged) file while the current GIF/PNG is still playing.
+    _GIF_NAMES = _GIF_SLOTS
+    _IMG_NAMES = _IMG_SLOTS
 
     async def show_png(self, png: bytes, name: Optional[str] = None) -> None:
         if not name:
-            name = self._IMG_NAMES[self._img_i % len(self._IMG_NAMES)]
-            self._img_i += 1
+            name = _next_img_slot()
         show_pl = P.show_img_payload(name)
         sent = await self.upload(name, png, after_cmd=P.Cmd.SHOW_IMG, after_payload=show_pl)
         if not sent:
             await self._send_cmd(P.Cmd.SHOW_IMG, show_pl)
 
     async def show_gif(self, gif: bytes, speed: int = 600, name: Optional[str] = None) -> None:
-        name = self._GIF_NAMES[self._gif_i % len(self._GIF_NAMES)]
-        self._gif_i += 1
+        if not name:
+            name = _next_gif_slot()
         await self.upload(name, gif)
         await self._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
 
@@ -1043,7 +1062,7 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
         try:
             img = Image.open(io.BytesIO(data))
             if fit == "stretch" and img.format == "PNG" and img.mode == "RGB" and img.size == (w, h):
-                await pj.show_png(data)
+                await pj.show_png(data, name=_next_img_slot())
                 return
             img.load()
         except Exception as e:  # noqa: BLE001
@@ -1060,7 +1079,7 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
             out.paste(copy, ((w - copy.width) // 2, (h - copy.height) // 2))
         buf = io.BytesIO()
         out.save(buf, "PNG")
-        await pj.show_png(buf.getvalue())
+        await pj.show_png(buf.getvalue(), name=_next_img_slot())
 
     await panel.run(work)
     return {"ok": True, "fit": fit}
@@ -1095,10 +1114,95 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
                 out = _prepare_gif(data, pj.model.width, pj.model.height)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(400, f"cannot read gif: {e}")
-        await pj.show_gif(out, speed)
+        await pj.show_gif(out, speed, name=_next_gif_slot())
 
     await panel.run(work)
     return {"ok": True, "speed": speed}
+
+
+class ShowReq(BaseModel):
+    kind: str = "image"
+    name: str
+    speed: int = Field(default=600, ge=0, le=1050)
+
+
+@app.post("/stage")
+async def stage(file: UploadFile = File(...), kind: str = Form("image"),
+                fit: str = Form("stretch"), speed: int = Form(600), raw: bool = Form(False)):
+    """Upload media into an inactive panel flash slot WITHOUT changing the visible screen.
+
+    The panel keeps playing the currently displayed GIF/PNG while the upload runs. The
+    caller later switches at the exact boundary with the tiny POST /show command, so a
+    1-4 s BLE upload never freezes or restarts the screen that is still playing.
+    """
+    if kind not in ("image", "gif"):
+        raise HTTPException(400, "kind must be image or gif")
+    if fit not in {"stretch", "contain", "cover"}:
+        raise HTTPException(400, "fit must be stretch, contain or cover")
+    if not (0 <= speed <= 1050):
+        raise HTTPException(400, "speed must be 0..1050")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "empty file")
+
+    async def work(pj: PixelJoy):
+        w, h = pj.model.width, pj.model.height
+        if kind == "image":
+            try:
+                img = Image.open(io.BytesIO(data))
+                if fit == "stretch" and img.format == "PNG" and img.mode == "RGB" and img.size == (w, h):
+                    payload = data
+                else:
+                    img.load()
+                    img = img.convert("RGB")
+                    if fit == "stretch":
+                        out = img if img.size == (w, h) else img.resize((w, h), Image.LANCZOS)
+                    elif fit == "cover":
+                        out = ImageOps.fit(img, (w, h), Image.LANCZOS)
+                    else:
+                        out = Image.new("RGB", (w, h), (0, 0, 0))
+                        copy = img.copy()
+                        copy.thumbnail((w, h), Image.LANCZOS)
+                        out.paste(copy, ((w - copy.width) // 2, (h - copy.height) // 2))
+                    buf = io.BytesIO()
+                    out.save(buf, "PNG")
+                    payload = buf.getvalue()
+            except HTTPException:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(400, f"cannot read image: {e}")
+            name = _next_img_slot()
+        else:
+            if raw:
+                payload = data
+            else:
+                try:
+                    payload = _prepare_gif(data, w, h)
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(400, f"cannot read gif: {e}")
+            name = _next_gif_slot()
+        await pj.upload(name, payload)
+        return {"ok": True, "kind": kind, "name": name, "bytes": len(payload), "speed": speed}
+
+    return await panel.run(work)
+
+
+@app.post("/show")
+async def show_staged(req: ShowReq):
+    """Atomically display media already uploaded with POST /stage (tiny BLE command)."""
+    if req.kind not in ("image", "gif"):
+        raise HTTPException(400, "kind must be image or gif")
+    if not re.fullmatch(r"(?:img|dyn)\d{6}", req.name):
+        raise HTTPException(400, "bad staged media name")
+
+    async def work(pj: PixelJoy):
+        if req.kind == "gif":
+            await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(req.name, req.speed))
+        else:
+            await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(req.name))
+        return {"ok": True, "kind": req.kind, "name": req.name}
+
+    return await panel.run(work)
 
 
 @app.post("/clock")
