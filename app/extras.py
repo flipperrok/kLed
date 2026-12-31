@@ -1049,6 +1049,38 @@ def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Im
     return frames
 
 
+def _encode_segmented_timed_gif(
+    segments: list[tuple[list[Image.Image], list[int]]],
+    hold_ms: int = 0,
+    max_bytes: int = 25500,
+) -> tuple[list[Image.Image], list[int], bytes]:
+    """Encode multi-screen preview GIFs while subsampling each screen independently so every
+    scrolling title/term preserves its final full-exit blank frame before the next screen."""
+    active_segs = [(fs, ds) for fs, ds in segments if fs]
+    if not active_segs:
+        blank = Image.new("RGB", (W, H), BLACK)
+        return [blank], [EVENT_FRAME_MS], _encode_gif([blank], EVENT_FRAME_MS, n_colors=4)
+    last_out: tuple[list[Image.Image], list[int], bytes] | None = None
+    for stride in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64):
+        frames: list[Image.Image] = []
+        delays: list[int] = []
+        for seg_f, seg_d in active_segs:
+            # Keep 1 Hz per-second countdown ticks untouched unless extreme downsampling is needed.
+            seg_stride = 1 if (stride < 8 and all(d >= 1000 for d in seg_d)) else stride
+            sf, sd = _subsample_timed(seg_f, seg_d, seg_stride)
+            frames.extend(sf)
+            delays.extend(sd)
+        if hold_ms > 0:
+            _append_event_hold(frames, delays, hold_ms)
+        for colors in (16, 8, 4):
+            gif = _encode_gif(frames, EVENT_FRAME_MS, n_colors=colors, delays_ms=delays)
+            last_out = (frames, delays, gif)
+            if len(gif) <= max_bytes:
+                return last_out
+    assert last_out is not None
+    return last_out
+
+
 def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False, lang: str = "en") -> dict:
     now = now or datetime.now()
     ru = normalize_lang(lang) == "ru"
@@ -1059,21 +1091,18 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     title_s = event_title_duration(event, cfg)
     title_frames, title_delays, _title_dur = _event_title_timed_frames(event, cfg)
     if phase == "countdown":
-        # Preview GIF: exact title screen, then N live per-second HH:MM:SS frames with
-        # 1000 ms GIF delays (the same local timing the panel uses). Inside the continuous
-        # countdown window the runtime stays on the countdown screen, so preview mirrors it.
+        # Preview GIF: exact title screen (never cut short by duration when scrolling), then N
+        # per-second HH:MM:SS frames with 1000 ms GIF delays. Inside the continuous countdown
+        # window the runtime stays on the countdown screen, so preview mirrors it.
         lead = normalize_event_countdown_lead_min(cfg.get("countdown_lead_min"))
         continuous = False
         try:
             continuous = lead > 0 and 0.0 < event_seconds_left(event, now) <= lead * 60.0 + 1e-6
         except Exception:  # noqa: BLE001
             continuous = False
-        frames: list[Image.Image] = [] if continuous else list(title_frames)
-        delays: list[int] = [] if continuous else list(title_delays)
         cnt_frames, cnt_delays = _event_countdown_timed_frames(event, cfg, val, int(round(count_s)))
-        frames.extend(cnt_frames)
-        delays.extend(cnt_delays)
-        enc_frames, enc_delays, gif = _encode_timed_gif(frames, delays)
+        segs = [(cnt_frames, cnt_delays)] if continuous else [(title_frames, title_delays), (cnt_frames, cnt_delays)]
+        enc_frames, enc_delays, gif = _encode_segmented_timed_gif(segs)
         hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
         return {
             "gif": gif,
@@ -1092,13 +1121,10 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
 
     days = val
     day_frames, day_delays, _day_dur = _event_days_timed_frames(event, cfg, days, False, lang)
-    frames = list(title_frames) + list(day_frames)
-    delays = list(title_delays) + list(day_delays)
-    if multi:
-        # Preview multi-event GIFs keep the guard tail used by legacy callers; the live
-        # FSM schedules the next screen explicitly instead of relying on it.
-        _append_event_hold(frames, delays, EVENT_ROTATE_HOLD_MS)
-    enc_frames, enc_delays, gif = _encode_timed_gif(frames, delays)
+    enc_frames, enc_delays, gif = _encode_segmented_timed_gif(
+        [(title_frames, title_delays), (day_frames, day_delays)],
+        hold_ms=EVENT_ROTATE_HOLD_MS if multi else 0,
+    )
     total_s = sum(enc_delays) / 1000.0
     sprite = _sprite_png(enc_frames)
     if ru:
@@ -1947,6 +1973,7 @@ def alarm_media(variant: str, time_text: str, sunrise_min: int, target_brightnes
 PLAYLIST_FILE = DATA_DIR / "playlist.json"
 PLAYLIST_STEP_TYPES = [
     {"id": "clock", "name": "Часы"},
+    {"id": "text", "name": "Текст"},
     {"id": "weather", "name": "Погода"},
     {"id": "astro", "name": "Астрономия"},
     {"id": "eco", "name": "Экология"},
@@ -1975,6 +2002,19 @@ def load_playlist() -> dict:
         except (TypeError, ValueError):
             dur = 10
         step = {"type": typ, "duration": dur}
+        if typ == "text":
+            step["text"] = str(s.get("text") or "").strip()[:600]
+            if s.get("color"):
+                step["color"] = str(s.get("color") or "").strip().lstrip("#")[:6]
+            if s.get("speed") is not None:
+                try:
+                    step["speed"] = max(0, min(100, int(s.get("speed"))))
+                except (TypeError, ValueError):
+                    pass
+            if "rainbow" in s:
+                step["rainbow"] = bool(s.get("rainbow"))
+            if s.get("effect"):
+                step["effect"] = str(s.get("effect"))
         if typ == "scene":
             step["id"] = str(s.get("id") or "storm")
         if typ == "preset":

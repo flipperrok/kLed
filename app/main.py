@@ -1138,6 +1138,11 @@ async def _clock_ticker() -> None:
                 await _push_events()
             except Exception:  # noqa: BLE001
                 pass
+            if not run_slow and _playlist_is_active_fast:
+                try:
+                    await _playlist_tick()
+                except Exception:  # noqa: BLE001
+                    pass
             if run_slow:
                 try:
                     await _push_scene()
@@ -3561,6 +3566,8 @@ async def _handle_mqtt_command(cmd: str, msg: str) -> None:
 _events_lock = asyncio.Lock()
 _finance_lock = asyncio.Lock()
 _playlist_lock = asyncio.Lock()
+_playlist_is_active_fast: bool = False
+_playlist_text_state: dict = {"started_at": 0.0, "scrolls": False, "cycle_s": 0.0, "text": ""}
 _alarm_holding = False
 _sleep_holding = False
 _reminder_task: asyncio.Task | None = None
@@ -3582,6 +3589,8 @@ def _finance_off() -> None:
 
 
 def _playlist_off() -> None:
+    global _playlist_is_active_fast
+    _playlist_is_active_fast = False
     st = extras.load_playlist()
     if st.get("active"):
         st["active"] = False
@@ -4514,6 +4523,10 @@ async def _push_events(force: bool = False) -> bool:
                 continue
             eff_ticks = max(1, cd_ticks)
             boundary = screen_start + float(eff_ticks)
+            if _playlist_waiting_for_events_boundary(now, now_dt):
+                # Playlist step duration already elapsed: finish the N-th countdown second
+                # cleanly without launching the next event's title right before step switch.
+                return False
             remaining = max(0.0, boundary - now)
             predicted_local = now_dt + timedelta(seconds=remaining + _EVENT_TARGET_EPS)
             items_cur = extras.sorted_events(st_cur.get("items") or [], predicted_local)
@@ -4536,6 +4549,10 @@ async def _push_events(force: bool = False) -> bool:
     # ---- Title / days / celebrate screens:
     # Animated GIFs (scrolling title_gif, scrolling days_gif, celebrate_gif) MUST play to
     # full completion (lead = 0.0) so zero BLE uploads touch the panel during animation.
+    if stage in ("days", "celebrate") and _playlist_waiting_for_events_boundary(now, now_dt):
+        # Playlist step duration already elapsed: let this days/celebrate screen complete its
+        # full natural duration and yield to Playlist at boundary without starting a new title.
+        return False
     next_spec = _event_media_spec(st, items_pred, idx_pred, predicted_local, lang)
     if next_spec is None:
         return False
@@ -4685,10 +4702,189 @@ async def _check_reminders() -> None:
 
 # ---- playlist orchestration
 
+def _text_scroll_cycle_info(text: str, speed: int, effect: str = "auto",
+                            res: Optional[dict] = None) -> tuple[bool, float]:
+    """Return (is_scrolling, one_full_pass_seconds) for a text screen."""
+    txt = str(text or "").strip()
+    if not txt:
+        return False, 0.0
+    tw = kfonts.render_strip_mask(txt, size=kfonts.FIXED_FONT_SIZE, panel_h=extras.H).width
+    spd = max(0, min(100, int(speed)))
+    eff = str(effect or "auto").strip().lower()
+    scrolls = spd > 0 and (eff in ("scroll_left", "scroll_right") or (eff == "auto" and tw > extras.W))
+    if not scrolls:
+        return False, 0.0
+    if isinstance(res, dict):
+        if res.get("cycle_s") is not None:
+            try:
+                cyc = float(res["cycle_s"])
+                if cyc > 0.2:
+                    return True, cyc
+            except (TypeError, ValueError):
+                pass
+        if res.get("frames") and res.get("interval"):
+            try:
+                cyc = float(res["frames"]) * float(res["interval"]) / 1000.0
+                if cyc > 0.2:
+                    return True, cyc
+            except (TypeError, ValueError):
+                pass
+    pps = 2.0 + 0.48 * max(1.0, min(100.0, float(spd)))
+    return True, float(extras.W + tw) / pps
+
+
+def _events_priority_window_active(est: Optional[dict] = None,
+                                   now_dt: Optional[datetime] = None) -> tuple[bool, float]:
+    """True when an event is inside its continuous countdown window (countdown_lead_min > 0)
+    or inside the first 3 minutes of celebration climax (-180 <= seconds_left <= 0)."""
+    est = est if isinstance(est, dict) else extras.load_events()
+    items = est.get("items") or []
+    if not items:
+        return False, 1e9
+    now_dt = now_dt or _now_local()
+    choice = extras.event_continuous_choice(items, now_dt, est)
+    if choice is not None:
+        return True, float(choice[2])
+    lead_min = extras.normalize_event_countdown_lead_min(est.get("countdown_lead_min"))
+    if lead_min > 0 or bool(est.get("active")):
+        for ev in items:
+            if not isinstance(ev, dict):
+                continue
+            try:
+                ds = extras.event_seconds_left(ev, now_dt)
+            except Exception:  # noqa: BLE001
+                continue
+            if -180.0 <= ds <= _EVENT_TARGET_EPS:
+                return True, 0.0
+    return False, 1e9
+
+
+def _playlist_waiting_for_events_boundary(now: Optional[float] = None,
+                                          now_dt: Optional[datetime] = None) -> bool:
+    """True when an active multi-step Playlist's events step duration has expired and
+    Playlist is waiting for the current event's paired screen (count/days) to finish."""
+    pl = extras.load_playlist()
+    if not pl.get("active"):
+        return False
+    steps = pl.get("steps") or []
+    if len(steps) <= 1:
+        return False
+    cur = int(pl.get("current", 0)) % len(steps)
+    step = steps[cur]
+    if step.get("type") != "events":
+        return False
+    dur = int(step.get("duration") or 0)
+    started = float(pl.get("step_started_at") or 0.0)
+    now_val = time.time() if now is None else float(now)
+    if dur <= 0 or started <= 0 or (now_val - started) < dur:
+        return False
+    prio, _ds = _events_priority_window_active(now_dt=now_dt)
+    return not prio
+
+
+def _aligned_screen_done(anchor: float, period_s: float, min_end: float,
+                         now: float, max_extra_s: float = 15.0) -> bool:
+    if period_s <= 0.2 or anchor <= 0:
+        return True
+    k = max(1, int(math.ceil(max(0.01, (min_end - anchor) - 0.15) / period_s)))
+    boundary = min(min_end + max_extra_s, anchor + k * period_s)
+    return now >= boundary - 0.001
+
+
+def _playlist_step_can_finish(step: dict, started: float, now: float, now_dt: datetime) -> bool:
+    """Enforce 'do not start the next step until the current screen/scroll finishes'."""
+    typ = step.get("type")
+    dur = float(int(step.get("duration") or 0))
+    min_end = started + dur
+
+    if typ == "events":
+        prio, _ds = _events_priority_window_active(now_dt=now_dt)
+        if prio:
+            return False
+        est = extras.load_events()
+        raw_items = est.get("items") or []
+        if not est.get("active") or not raw_items:
+            return True
+        shown = float(est.get("shown_at") or 0.0)
+        last_key = str(est.get("last_key") or "")
+        if shown <= 0 or not last_key:
+            # Allow progressing only if the panel is disconnected / never pushed.
+            return (now - started) >= (dur + 1.0) and not bool(est.get("was_connected"))
+        stage = str(est.get("sub_stage") or "title")
+        if stage in ("title", "cont"):
+            # Never cut a title mid-scroll or leave a title without showing its count/days screen.
+            return False
+        items = extras.sorted_events(raw_items, now_dt)
+        if not items:
+            return True
+        idx = _event_resolve_idx(est, items)
+        ev = items[idx]
+        lang = _ui_lang()
+        if stage == "count":
+            s_dur = _event_screen_duration(est, ev, idx, "count", now_dt, lang)
+            n_ticks = max(1, int(round(s_dur if s_dur is not None else extras.normalize_event_screen_s(est.get("duration")))))
+            cd_ticks = int(est.get("cd_ticks") or 0)
+            return cd_ticks >= n_ticks and now >= (shown + float(cd_ticks) - 0.001)
+        if stage == "days":
+            s_dur = _event_screen_duration(est, ev, idx, "days", now_dt, lang)
+            req_s = float(s_dur if s_dur is not None else extras.normalize_event_screen_s(est.get("duration")))
+            return now >= (shown + req_s - 0.001)
+        if stage == "celebrate":
+            s_dur = _event_screen_duration(est, ev, idx, "celebrate", now_dt, lang)
+            req_s = float(s_dur if s_dur is not None else 14.5)
+            return now >= (shown + req_s - 0.001)
+        return True
+
+    if typ == "text":
+        if bool(_playlist_text_state.get("scrolls")):
+            cyc = float(_playlist_text_state.get("cycle_s") or 0.0)
+            t0 = float(_playlist_text_state.get("started_at") or started)
+            if cyc > 0.2:
+                passes = max(1, int(math.ceil(max(0.01, (min_end - t0) - 0.15) / cyc)))
+                return now >= (t0 + passes * cyc - 0.001)
+        return True
+
+    if typ == "weather":
+        wst = weather.load_state()
+        sec = float(weather.clamp_screen_sec(wst.get("screen_sec")))
+        return _aligned_screen_done(float(wst.get("last_push") or started), sec, min_end, now, 15.0)
+
+    if typ == "astro":
+        ast = astro.load_state()
+        sec = float(astro.clamp_screen_sec(ast.get("screen_sec")))
+        return _aligned_screen_done(float(ast.get("last_push") or started), sec, min_end, now, 15.0)
+
+    if typ == "eco":
+        ecst = eco.load_state()
+        sec = float(eco.SCREEN_FRAMES * eco.FRAME_MS / 1000.0)
+        return _aligned_screen_done(float(ecst.get("last_push") or started), sec, min_end, now, 15.0)
+
+    if typ == "sensors":
+        sst = ha_mqtt.load_sensors()
+        cards = [c for c in (sst.get("cards") or []) if c.get("enabled")]
+        if not cards:
+            return True
+        rot = float(max(3, min(60, int(sst.get("rotate_s") or 6))))
+        return _aligned_screen_done(float(sst.get("started_at") or started), rot, min_end, now, 60.0)
+
+    if typ == "finance":
+        fst = extras.load_finance()
+        fitems = [it for it in (fst.get("items") or []) if it.get("enabled")]
+        if not fitems:
+            return True
+        rot = float(max(2, int(fst.get("rotate_s", 5))))
+        return _aligned_screen_done(float(fst.get("started_at") or started), rot, min_end, now, 30.0)
+
+    return True
+
+
 async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool = False) -> None:
+    global _playlist_text_state, _playlist_is_active_fast
     if not ignore_gate and (_splash_active() or _alarm_holding):
         return
+    _playlist_is_active_fast = True
     typ = step.get("type")
+    prev_ps = _load_panel_state()
     _clock_off()
     _weather_off()
     _astro_off()
@@ -4701,6 +4897,7 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
     _timer_off()
     _stop_stream()
     _stop_text_loop()
+    _playlist_text_state = {"started_at": 0.0, "scrolls": False, "cycle_s": 0.0, "text": ""}
     _cancel_once_task()
     _cancel_restore_task()
     now = time.time()
@@ -4717,6 +4914,27 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
                      "last_push": 0, "last_key": "", "last_attempt": 0})
         _save_panel_state({"kind": "clock", "style": style, "color": color, "h24": h24})
         await _push_clock(force=True)
+    elif typ == "text":
+        saved_payload = (prev_ps.get("payload") or {}) if isinstance(prev_ps, dict) and prev_ps.get("kind") == "text" else {}
+        txt = str(step.get("text") or saved_payload.get("text") or "kLed").strip() or "kLed"
+        color = str(step.get("color") or saved_payload.get("color") or "ffb020").lstrip("#")[:6] or "ffb020"
+        speed = (
+            max(0, min(100, int(step["speed"])))
+            if step.get("speed") is not None
+            else int(saved_payload.get("speed") if saved_payload.get("speed") is not None else _load_settings().get("speed", 25))
+        )
+        rainbow = bool(step["rainbow"]) if "rainbow" in step else bool(saved_payload.get("rainbow", False))
+        effect = str(step.get("effect") or saved_payload.get("effect") or "auto")
+        req = TextReq(text=txt, color=color, speed=speed, rainbow=rainbow, effect=effect, once=False)
+        res = None
+        try:
+            res = await _deliver_text(req)
+        except Exception:  # noqa: BLE001
+            pass
+        t_after = time.time()
+        scrolls, cycle_s = _text_scroll_cycle_info(txt, speed, effect, res if isinstance(res, dict) else None)
+        _playlist_text_state = {"started_at": t_after, "scrolls": scrolls, "cycle_s": cycle_s, "text": txt}
+        _save_panel_state({"kind": "text", "payload": req.model_dump()})
     elif typ == "weather":
         st = weather.load_state()
         st["active"] = True
@@ -4752,9 +4970,10 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
         await _push_sensors(force=True)
     elif typ == "events":
         st = extras.load_events()
+        n_ev = len(st.get("items") or [])
         st["active"] = True
         st["started_at"] = now
-        st["idx"] = 0
+        st["idx"] = (int(st.get("idx") or 0) % n_ev) if n_ev > 0 else 0
         st["sub_stage"] = "title"
         st["event_id"] = ""
         st["cont_event_id"] = ""
@@ -4818,22 +5037,50 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
 
 
 async def _playlist_tick() -> None:
+    global _playlist_is_active_fast
     if _splash_active() or _alarm_holding:
         return
     async with _playlist_lock:
         st = extras.load_playlist()
         if not st.get("active"):
+            _playlist_is_active_fast = False
             return
+        _playlist_is_active_fast = True
         steps = st.get("steps") or []
         if not steps:
             st["active"] = False
+            _playlist_is_active_fast = False
             extras.save_playlist(st)
             return
         now = time.time()
+        now_dt = _now_local()
         cur = int(st.get("current", 0)) % len(steps)
         if st.get("current") != cur:
             st["current"] = cur
         started = float(st.get("step_started_at") or 0)
+
+        # Priority takeover for Events continuous countdown window (countdown_lead_min) and
+        # first 3 minutes of celebration climax when Playlist includes an "events" step.
+        ev_step_idx = next((i for i, s in enumerate(steps) if s.get("type") == "events"), None)
+        if ev_step_idx is not None:
+            prio, min_ds = _events_priority_window_active(now_dt=now_dt)
+            if prio and steps[cur].get("type") != "events":
+                wait_scroll = False
+                if (started > 0 and steps[cur].get("type") == "text"
+                        and min_ds > 15.0 and bool(_playlist_text_state.get("scrolls"))):
+                    cyc = float(_playlist_text_state.get("cycle_s") or 0.0)
+                    t0 = float(_playlist_text_state.get("started_at") or started)
+                    if cyc > 0.2:
+                        passes_done = max(1, int(math.ceil(max(0.01, now - t0) / cyc)))
+                        if now < (t0 + passes_done * cyc - 0.001):
+                            wait_scroll = True
+                if not wait_scroll:
+                    st["current"] = ev_step_idx
+                    st["step_started_at"] = now
+                    extras.save_playlist(st)
+                    await _playlist_activate(steps[ev_step_idx], force=True)
+                    return
+
         if started <= 0:
             st["step_started_at"] = now
             extras.save_playlist(st)
@@ -4841,6 +5088,17 @@ async def _playlist_tick() -> None:
             return
         dur = int(steps[cur].get("duration") or 0)
         if dur > 0 and now - started >= dur:
+            if len(steps) <= 1:
+                return
+            if not _playlist_step_can_finish(steps[cur], started, now, now_dt):
+                return
+            if steps[cur].get("type") == "events":
+                est = extras.load_events()
+                n_ev = len(est.get("items") or [])
+                if n_ev > 1:
+                    est["idx"] = (int(est.get("idx") or 0) + 1) % n_ev
+                    est["event_id"] = ""
+                    extras.save_events(est)
             nxt = (cur + 1) % len(steps)
             st["current"] = nxt
             st["step_started_at"] = now
@@ -5614,13 +5872,23 @@ async def playlist_start():
     old = extras.load_playlist()
     resume = old.get("resume") if old.get("active") else _panel_resume_snapshot()
     _modes_off()
+    est = extras.load_events()
+    if est.get("idx"):
+        est["idx"] = 0
+        est["event_id"] = ""
+        extras.save_events(est)
     st = extras.load_playlist()
+    steps = st["steps"]
+    start_idx = 0
+    ev_step_idx = next((i for i, s in enumerate(steps) if s.get("type") == "events"), None)
+    if ev_step_idx is not None and _events_priority_window_active(est=est)[0]:
+        start_idx = ev_step_idx
     st["active"] = True
-    st["current"] = 0
+    st["current"] = start_idx
     st["step_started_at"] = time.time()
     st["resume"] = resume
     extras.save_playlist(st)
-    await _playlist_activate(st["steps"][0], force=True)
+    await _playlist_activate(steps[start_idx], force=True)
     return {"ok": True, "state": st}
 
 

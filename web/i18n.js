@@ -648,6 +648,7 @@
   "Скачивание бэкапа началось": "Backup download started",
   "Сначала подключите USB‑порт платы": "Connect the board USB port first",
   "События · по очереди": "Events · in rotation",
+  "Бегущая строка или текст…": "Scrolling line or text…",
   "События на панели": "Events on panel",
   "События сохранены": "Events saved",
   "Сохранено в коллекцию: «": "Saved to gallery: “",

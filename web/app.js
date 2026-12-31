@@ -3267,6 +3267,9 @@
   function plEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function plTypeOptions(sel) { return PL_UI.types.map((t) => '<option value="' + t.id + '"' + (t.id === sel ? ' selected' : '') + '>' + plEsc(t.name) + '</option>').join(''); }
   function plSubSelect(st, i) {
+    if (st.type === 'text') {
+      return '<input type="text" data-pl-i="' + i + '" data-pl-f="text" value="' + plEsc(st.text || '') + '" placeholder="Бегущая строка или текст…" maxlength="600" style="flex:1;min-width:140px;width:auto">';
+    }
     if (st.type === 'scene') {
       return '<select data-pl-i="' + i + '" data-pl-f="id" style="flex:1;min-width:130px;width:auto">' + PL_UI.scenes.map((s) => '<option value="' + s.id + '"' + ((st.id || 'storm') === s.id ? ' selected' : '') + '>' + plEsc(s.name) + '</option>').join('') + '</select>';
     }
