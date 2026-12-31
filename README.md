@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.4
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.5
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.17.4` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.17.5` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Two-font pixel system (`app/fonts.py`)** — exactly two faces with zero grey anti-aliasing: the main system face *TerminusPixel16-Bold* at a fixed 16 px strike (clocks, alarms, splash, presets, timers, previews, notifications, sensors, finance and events) and the compact 5×6 telemetry bitmap used only for the two telemetry lines in Astronomy and Ecology. Weather is the one exception: it keeps the compact v0.17.3 strikes of *TerminusPixel16-Bold* (14 px temperature, 12 px daily max/min), stays centered and never scrolls. Legacy font configs normalise to `pixel`; long lines in other sections never shrink or swap fonts — they scroll horizontally in place at a readable speed.
@@ -219,6 +219,7 @@ data/           Runtime data volume (settings, gallery, events, etc. — ignored
 
 ## Release history
 
+- **v0.17.5** — weather returns to the compact static `TerminusPixel16-Bold` strikes from v0.17.3 (14 px current temperature, 12 px daily max/min) with centred text and no horizontal scrolling; extreme two-digit ranges drop degree signs to fit instead of scrolling. Astronomy day-length and daily-delta telemetry labels are compact 5×6 forms that always fit without scrolling (`5ч58м` / `5h58m`, `+3м` / `+3m`, `+45с` / `+45s`, `24ч00м` / `24h00m`), including polar day/night and a proper minus sign; all other sections keep the fixed 16 px face with scrolling. Added regression tests in `tests/test_scroll_fixed_font.py` (63 tests total); gateway firmware remains v2.8.2.
 - **v0.17.4** — two-font pixel system: all system text uses the fixed 16 px `TerminusPixel16-Bold` face with horizontal scrolling for long lines (Events terms such as `365 дней` / `1298 дней`, reminders, presets, notifications, weather, finance), while the compact 5×6 bitmap is kept only for the Astronomy and Ecology telemetry lines; Astro/Eco labels are shown in full without abbreviations (full moon phase names, daylight/polar and eco hazard labels scroll when wider than the panel); Astro Russian quarter labels are short numbered forms (`1-я`–`4-я четверть`) with EN/RU i18n. Added `tests/test_scroll_fixed_font.py` (59 tests total); gateway firmware remains v2.8.2.
 - **v0.17.3** — unified system pixel text on the canonical `TerminusPixel16-Bold` / `TerminusPixel16-Medium` faces with size-only scaling (clocks, weather, alarms, splash, presets, timers, previews and events; no native-strike or Press Start fallback for small sizes); Events now render title, day term and live countdown in the same configured font and strike, with long terms scrolling instead of changing fonts; all v0.17.2 smooth transition fixes are preserved. Added `tests/test_font_unification.py` (26 tests total: event days, event transitions and font unification); gateway firmware remains v2.8.2.
 - **v0.17.2** — fixed abrupt transitions between Events informers on the panel: the days screen holds its last frame while the next GIF uploads (no lone-letter loop artifact), the `>=24 h` days screen completes its full cycle before the live `<24 h` per-second countdown, and rotation to a countdown/celebrate event skips the preview GIF. Added `tests/test_event_transitions.py` (17 tests total); gateway firmware remains v2.8.2.
