@@ -205,10 +205,11 @@ class EventFlowRotationTest(unittest.IsolatedAsyncioTestCase):
                     # Start on Christmas (idx 1, days away): strict FSM starts with its own
                     # full-exit title GIF, then (after the full scroll) the days screen.
                     await main._push_events(force=True)
-                    self.assertEqual(len(fake_bridge.calls), 1)
-                    self.assertEqual(fake_bridge.calls[0][0], "/gif")
-                    self.assertEqual(fake_bridge.calls[0][1], "event_title.gif")
-                    frames, _ = _gif_frames(fake_bridge.calls[0][2])
+                    # Starting a scrolling title sends its first frame as a PNG lead
+                    # calibration, then uploads the full title GIF.
+                    self.assertEqual([(c[0], c[1]) for c in fake_bridge.calls],
+                                     [("/image", "event_first.png"), ("/gif", "event_title.gif")])
+                    frames, _ = _gif_frames(fake_bridge.calls[1][2])
                     colors = [c for c in (_dominant_nonblack(fr) for fr in frames) if c]
                     self.assertTrue(colors)
                     self.assertTrue(all(c[0] > c[2] for c in colors), "Christmas title must be red")
@@ -577,7 +578,8 @@ class EventStrictFsmTest(unittest.IsolatedAsyncioTestCase):
                         break
                     sc.clock.t += 0.05
                 self.assertIsNotNone(days_call, "days screen never started")
-                title_call = sc.bridge.timeline[0]
+                title_call = next(c for c in sc.bridge.timeline
+                                  if c["path"] == "/gif" and c["name"] == "event_title.gif")
                 self.assertEqual((title_call["path"], title_call["name"]), ("/gif", "event_title.gif"))
                 title_dur = extras.event_title_duration(XMAS, CFG)
                 self.assertAlmostEqual(title_dur, (64 + extras.event_title_mask(CFG, "Рождество").width + 4) / 20.0, places=6)
@@ -695,6 +697,8 @@ class EventStrictFsmTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Math.max(5, Math.min(60, +EV_UI.duration || 8))", js)
         i18n = (ROOT / "web" / "i18n.js").read_text(encoding="utf-8")
         self.assertIn('"Смена экранов, с": "Screen interval, s"', i18n)
+        # After a language switch + reload the Russian UI must not keep html lang="en".
+        self.assertIn("document.documentElement.lang = curLang", i18n)
 
 
     async def test_events_started_as_playlist_step_rotates_from_title(self):
@@ -761,6 +765,113 @@ class EventStrictFsmTest(unittest.IsolatedAsyncioTestCase):
                 main._event_media_cache.clear()
                 (extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE,
                  main.DATA_DIR, main.PANEL_STATE_FILE) = old
+
+
+class EventInitialCountdownLeadTest(unittest.IsolatedAsyncioTestCase):
+    """First live countdown frame after a long scrolling title lands on the title boundary."""
+
+    BASE_NOW = datetime(2025, 12, 31, 12, 0)
+    THIRD = {
+        "id": "e3", "name": "Старт", "date": "2026-01-08", "time": "00:00",
+        "icon": "balloon", "color": "40ff80", "yearly": False,
+    }
+
+    async def _drive(self, sc, pred, max_ticks: int = 2400) -> bool:
+        for _ in range(max_ticks):
+            await main._push_events()
+            if pred(extras.load_events()):
+                return True
+            sc.clock.t += 0.05
+        return False
+
+    def _assert_first_tick_on_boundary(self, timeline: list[dict], where: str):
+        title_call = next(c for c in timeline
+                          if c["path"] == "/gif" and c["name"] == "event_title.gif")
+        boundary = title_call["end"] + extras.event_title_duration(NY, CFG)
+        first_cd_i = next(i for i, c in enumerate(timeline) if c["name"] == "event_cd.png")
+        first_cd = timeline[first_cd_i]
+        offset = first_cd["end"] - boundary
+        self.assertGreaterEqual(offset, -0.002,
+                                f"{where}: countdown started {abs(offset):.3f}s before title end")
+        self.assertLessEqual(offset, 0.12,
+                             f"{where}: first countdown frame delayed by {offset:.3f}s")
+        self.assertGreater(first_cd["start"], title_call["end"], where)
+        return title_call, boundary, first_cd, first_cd_i
+
+    async def test_first_countdown_after_long_title_two_events(self):
+        for image_delay, gif_delay in (
+            (0.1, 0.1), (0.3, 0.3), (0.5, 0.5), (1.0, 1.0),
+            # GIF upload latency must not be used as the PNG lead-time.
+            (0.1, 1.0), (0.3, 1.0),
+        ):
+            where = f"image={image_delay} gif={gif_delay}"
+            with self.subTest(where):
+                with tempfile.TemporaryDirectory() as tmp:
+                    async with _Scenario(tmp, [NY, XMAS], self.BASE_NOW,
+                                         image_delay=image_delay, gif_delay=gif_delay,
+                                         duration=5) as sc:
+                        ok = await self._drive(
+                            sc, lambda st: st.get("idx") == 1 and st.get("sub_stage") == "days")
+                        self.assertTrue(ok, f"{where}: did not reach Christmas days screen")
+                        timeline = sc.bridge.timeline
+                        # The scrolling title starts with its first-frame PNG calibration.
+                        self.assertEqual((timeline[0]["path"], timeline[0]["name"]),
+                                         ("/image", "event_first.png"), where)
+                        _title, _boundary, first_cd, _i = self._assert_first_tick_on_boundary(
+                            timeline, where)
+
+                        cds = [c for c in timeline if c["name"] == "event_cd.png"]
+                        self.assertEqual(len(cds), 5, f"{where}: expected 5 countdown ticks")
+                        for a, b in zip(cds, cds[1:]):
+                            self.assertAlmostEqual(b["end"] - a["end"], 1.0, delta=0.06,
+                                                   msg=f"{where}: countdown ticks must be 1.0 s apart")
+
+                        next_title = next(c for c in timeline
+                                          if c["path"] == "/gif" and c["name"] == "event_title.gif"
+                                          and c is not _title)
+                        self.assertAlmostEqual(
+                            next_title["end"] - first_cd["end"], 5.0, delta=0.15,
+                            msg=f"{where}: countdown screen must last exactly 5 s")
+                        self.assertTrue(any(c["path"] == "/gif" and c["name"] == "event.gif"
+                                            for c in timeline), f"{where}: Christmas days GIF missing")
+                        st = extras.load_events()
+                        self.assertEqual((st.get("idx"), st.get("sub_stage")), (1, "days"))
+
+    async def test_first_countdown_after_long_title_three_events(self):
+        events = [NY, XMAS, self.THIRD]
+        for image_delay, gif_delay in (
+            (0.1, 0.1), (0.3, 0.3), (0.5, 0.5), (1.0, 1.0),
+        ):
+            where = f"3 events image={image_delay} gif={gif_delay}"
+            with self.subTest(where):
+                with tempfile.TemporaryDirectory() as tmp:
+                    async with _Scenario(tmp, events, self.BASE_NOW,
+                                         image_delay=image_delay, gif_delay=gif_delay,
+                                         duration=5) as sc:
+                        transitions = []
+                        last = None
+
+                        def pred(st):
+                            nonlocal last
+                            cur = (st.get("idx"), st.get("sub_stage"))
+                            if cur != last:
+                                transitions.append(cur)
+                                last = cur
+                            return cur == (2, "days")
+
+                        ok = await self._drive(sc, pred)
+                        self.assertTrue(ok, f"{where}: did not reach the third event days screen")
+                        self._assert_first_tick_on_boundary(sc.bridge.timeline, where)
+                        # At ~1 s BLE latency the per-second countdown frames can be
+                        # uploaded back-to-back inside one tick, so verify countdown by
+                        # its media rather than by polling transitions.
+                        for expected in ((0, "title"), (1, "title"), (1, "days"),
+                                         (2, "title"), (2, "days")):
+                            self.assertIn(expected, transitions, f"{where}: missing {expected}")
+                        names = [c["name"] for c in sc.bridge.timeline]
+                        self.assertEqual(names.count("event_title.gif"), 2, where)  # NY + XMAS
+                        self.assertEqual(names.count("event.gif"), 2, where)  # XMAS + THIRD
+                        self.assertEqual(names.count("event_cd.png"), 5, where)
 
 
 if __name__ == "__main__":

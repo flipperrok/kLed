@@ -939,6 +939,9 @@
     } catch (e) { return 'en'; }
   }
   let curLang = getSavedLang();
+  // Keep <html lang> in sync on the initial page load / reload, not only after a manual
+  // language switch (otherwise the Russian UI still advertises lang="en" from index.html).
+  try { document.documentElement.lang = curLang; } catch (e) { /* ignore */ }
 
   function tr(str) {
     if (str == null) return '';

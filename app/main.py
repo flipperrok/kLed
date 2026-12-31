@@ -3889,11 +3889,13 @@ async def _upload_event_spec(spec: dict, allow_fallback: bool = True) -> tuple[b
     """Upload screen media; return (ok, first_frame_landed_at, used_first_png_fallback)."""
     try:
         media = await _get_event_transition_media(spec)
-        if (allow_fallback and media.get("path") == "/gif" and _event_gif_upload_s <= 0
+        if (allow_fallback and media.get("path") == "/gif"
+                and (_event_gif_upload_s <= 0 or _event_img_upload_s <= 0)
                 and media.get("first_png")):
-            # First GIF upload of this process: show its first frame immediately as a
-            # small PNG so the new screen replaces the old one on time, then upload the
-            # prepared GIF for the full animation.
+            # First GIF upload of this process, or the first time we need a PNG lead:
+            # show its first frame immediately as a small PNG so the new screen replaces
+            # the old one on time (and the PNG upload latency is measured before the
+            # first live countdown frame), then upload the prepared GIF for the animation.
             first = {
                 "kind": "title_png", "path": "/image", "filename": "event_first.png",
                 "mime": "image/png", "data": media["first_png"], "params": {"fit": "stretch"},
@@ -4036,7 +4038,10 @@ async def _event_start_screen() -> bool:
         ph, val = extras.event_phase(ev, lead_dt)
         stage = "celebrate" if ph == "celebrate" else "title"
         spec = _event_target_spec(st, ev, idx, stage, ph, val, now_dt, _ui_lang(), len(items) > 1)
-        ok_up, _first_land, _used_fb = await _upload_event_spec(spec, allow_fallback=False)
+        # Allow the first-frame PNG fallback on start too: for a scrolling title it both
+        # shows frame 0 (blank entry) immediately and measures the real PNG/BLE latency
+        # before the title -> countdown boundary needs it.
+        ok_up, _first_land, _used_fb = await _upload_event_spec(spec, allow_fallback=True)
         if not ok_up:
             return False
         now_after = time.time()
