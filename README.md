@@ -28,7 +28,7 @@ The BLE bridge that talks to the ESP32 gateway is **built into the container** (
 **Pull the prebuilt image from Docker Hub** (`linux/amd64` + `linux/arm64`, public — no login needed):
 
 ```bash
-docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.10
+docker pull flipperrok/kled:latest        # or pin a release: flipperrok/kled:v0.17.11
 docker run -d --name kled --restart unless-stopped \
   -p 8088:8080 \
   -e BLE_BRIDGE_URL=embedded -e DATA_DIR=/data \
@@ -168,7 +168,7 @@ Set `BLE_BRIDGE_URL: http://host.docker.internal:8765` in `docker-compose.yml` a
 
 ---
 
-## Features (`kLed v0.17.10` · gateway firmware `v2.8.2`)
+## Features (`kLed v0.17.11` · gateway firmware `v2.8.2`)
 
 - **Bilingual UI (English primary)** — an `EN / RU` selector in the header, remembered in `localStorage` and saved on the server; Russian is shown only after explicit selection. The language is synced to the ESP32 gateway (`set_lang` over `/gateway/lang`), so the e‑paper/OLED dashboard, captive portal and server-rendered panel labels (weekday, Astro, Eco, events, status presets) default to English and switch to Russian on demand.
 - **Two-font pixel system (`app/fonts.py`)** — exactly two faces with zero grey anti-aliasing: the main system face *TerminusPixel16-Bold* and the compact 5×6 telemetry bitmap used only for the two telemetry lines in Astronomy and Ecology, which always fit and never scroll. Horizontal scrolling in *TerminusPixel16-Bold* is used only by Text, Events, Reminders and Home Assistant notifications; every other surface (clocks, timer, presets and Pomodoro, home sensors, finance, weather, astronomy, ecology, alarms/splash) fits statically, using the compact strikes of the same face (16/14/12/10/8 px) when a line is wider than 64 px; weather keeps the compact v0.17.3 strikes (14 px temperature, 12 px daily max/min). Legacy font configs normalise to `pixel`; all glyphs and colons keep at least one blank column so text never sticks together.
@@ -219,6 +219,7 @@ data/           Runtime data volume (settings, gallery, events, etc. — ignored
 
 ## Release history
 
+- **v0.17.11** — fixed the Events countdown freezing at the end: the live `<24 h` countdown is now a single pre-rendered GIF with one `HH:MM:SS` frame per second (1000 ms per frame, 200 ms anti-wrap hold tail instead of the old 3 s/12 s tails), and the next screen is prefetched and uploaded into the panel's inactive flash slot via the embedded bridge `POST /stage`, then switched at the exact boundary with a tiny `POST /show` command (`POST /image` and `/gif` still work in direct mode). Added look-ahead prefetching, screen trimming to the event target/24 h boundary and suppression of the `00:00:00` frame so fireworks take over exactly at the target. Changed `app/extras.py`, `app/main.py`, `bridge/bridge.py`, `bridge/README.md` and `tests/test_event_transitions.py`; all 110 unit tests pass; gateway firmware remains v2.8.2.
 - **v0.17.10** — fixed the first Events countdown after a long scrolling title and synced `<html lang>` with the saved UI language: the BLE lead before the first countdown frame is now calibrated for the actual PNG upload latency (the first-frame PNG fallback runs on the initial title upload too, and on any first GIF upload), so at 0.1/0.3/0.5/1.0 s BLE latency the first countdown frame lands on the title boundary with 0.000 s delay and countdown ticks stay exactly 1.0 s apart; `web/i18n.js` applies the saved language to `<html lang>` on initial load/reload, not only after a manual EN/RU switch. Expanded `tests/test_event_transitions.py` (99 tests total); gateway firmware remains v2.8.2.
 - **v0.17.9** — fixed Events localization and icon/text centring: `ru`, `ru-RU` and `ru_RU` now all render Russian day forms (e.g. `7 дней` for Christmas instead of English `7 days`), and `/api/lang` invalidates the prefetched Events cache by language and epoch so switching EN/RU never serves stale-language media. The event icon cell is `x=0..13`, the text box is `x=15..62` with a blank column at `x=14` and a matching right margin at `x=63`, and `EVENT_TEXT_Y=1` optically centres the text against the icon while keeping the 16 px face, full scrolling for long terms and 1/1 margins on `7 дней` / `7 days`. Added `tests/test_event_localization_layout.py` (97 tests total); gateway firmware remains v2.8.2.
 - **v0.17.8** — redesigned the Events section to the approved preview: the **Screen interval, s** setting (5–60 s, default 8 s, EN/RU) governs every screen; long titles scroll until completely gone; a strict finite state machine `title → count/days → next event` prevents early switching; the live `HH:MM:SS` countdown runs for exactly N seconds; background prefetch/cache and measured BLE upload lead make transitions seamless; starting Events as a Playlist step resets the FSM to the title. Expanded `tests/test_event_days.py` and `tests/test_event_transitions.py` (85 tests total); gateway firmware remains v2.8.2.
