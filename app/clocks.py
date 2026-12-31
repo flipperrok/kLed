@@ -1,9 +1,8 @@
 """Clock styles designed for this project (server-rendered crisp 1-bit pixel font).
 
-Each style is drawn into the panel-size bitmap using the single bundled Terminus Pixel 16
-Bold face at its fixed 16 px strike (1-bit, zero grey AA) with tabular digit cells so digits
-stay razor-sharp at any brightness and never shift as seconds tick. If a clock line is
-wider than the panel it is scrolled horizontally instead of shrinking the face.
+Each style is drawn statically into the panel-size bitmap using the single bundled
+Terminus Pixel 16 Bold face at its fixed 16 px strike (1-bit, zero grey AA) with
+tabular digit cells and clear gaps around digits/colons. Clocks never scroll.
 """
 from __future__ import annotations
 
@@ -107,7 +106,7 @@ def _tabular_items(text: str, strike: int, colon_pad: int):
     items: list[tuple[str, int, tuple[Image.Image, int] | None]] = []
     for ch in text:
         if ch == " ":
-            items.append(("space", 4, None))
+            items.append(("space", 3, None))
         elif ch == ":":
             items.append(("colon", 2 + colon_pad * 2, None))
         elif ch.isdigit():
@@ -143,17 +142,13 @@ def _draw_tabular(
     colon_pad: int = 2,
     scroll_offset: int = 0,
 ) -> None:
-    """Draw 1-bit pixel text with fixed-width digit cells (centered; scrolls if wider)."""
+    """Draw 1-bit pixel text with fixed-width digit cells, centered and static."""
     w = img.width
     d = ImageDraw.Draw(img)
     items, gaps, total, t_min, b_max = _tabular_items(text, strike, colon_pad)
     ink_h = b_max - t_min
 
-    if total <= w:
-        x = (w - total) // 2
-    else:
-        span = total - w
-        x = -max(0, min(span, int(scroll_offset)))
+    x = (w - total) // 2
     y_base = y_top - t_min
     mid_y = y_top + ink_h // 2
     for i, (kind, iw, data) in enumerate(items):
@@ -182,12 +177,8 @@ def _draw_tabular_scrolled(
     colon_pad: int = 2,
     scroll_t: float = 0.0,
 ) -> None:
-    total = _tabular_width(text, strike, colon_pad)
-    off = 0
-    if total > img.width:
-        off = kfonts.pingpong_offset(total - img.width, scroll_t)
-    _draw_tabular(img, text, strike, y_top, col, colon_vis=colon_vis,
-                  colon_pad=colon_pad, scroll_offset=off)
+    """Backward-compatible name: clocks/timers are static and never scroll."""
+    _draw_tabular(img, text, strike, y_top, col, colon_vis=colon_vis, colon_pad=colon_pad)
 
 
 def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
@@ -206,7 +197,7 @@ def render_frame(style: str, now: datetime, w: int = 64, h: int = 16,
     elif style == "weekday":
         days = WEEKDAYS if str(lang).lower() == "ru" else WEEKDAYS_EN
         s = f"{days[now.weekday()]} {_time(now, h24)}"
-        _draw_tabular_scrolled(img, s, FIXED_STRIKE, (h - 10) // 2, col, colon_pad=2, scroll_t=scroll_t)
+        _draw_tabular_scrolled(img, s, FIXED_STRIKE, (h - 10) // 2, col, colon_pad=1, scroll_t=scroll_t)
 
     elif style == "secondsbar":
         _draw_tabular_scrolled(img, _time(now, h24, True), FIXED_STRIKE, 1, col, colon_pad=2, scroll_t=scroll_t)

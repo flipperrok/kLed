@@ -125,7 +125,7 @@ class CanonicalFontFaceTest(unittest.TestCase):
         for style, expected_text, colon_pad in (
             ("minimal", "12:34", 3),
             ("seconds", "12:34:56", 2),
-            ("weekday", "WED 12:34", 2),
+            ("weekday", "WED 12:34", 1),
             ("secondsbar", "12:34:56", 2),
             ("blink", "12:34", 3),
             ("daybar", "12:34", 2),

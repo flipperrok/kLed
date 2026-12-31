@@ -370,64 +370,121 @@ def _sensor_chars(card: dict):
     return chars
 
 
-def _sensor_strip(card: dict) -> Image.Image:
-    chars = _sensor_chars(card)
-    masks = [(kfonts.render_strip_mask(ch, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H), col)
-             for ch, col in chars]
-    total = sum(m.width for m, _ in masks) + max(0, len(masks) - 1)
-    strip = Image.new("RGB", (max(1, total), H), BLACK)
-    x = 0
-    for m, col in masks:
-        kfonts.paste_strip(strip, m, x, col)
-        x += m.width + 1
+SENSOR_TEXT_X0 = 19
+SENSOR_TEXT_W = W - 1 - SENSOR_TEXT_X0  # x = 19..62 inside the safe frame
+SENSOR_SIZES = (16, 14, 12, 10, 8)
+SENSOR_TWO_LINE_SIZES = (10, 8)
+
+
+def _sensor_strip_sized(chars, size: int, panel_h: int = H) -> Image.Image:
+    text = "".join(ch for ch, _ in chars)
+    glyphs = kfonts.rasterize_compact_glyph_rows(text, size=size, font_key="pixel", panel_h=panel_h)
+    widths = [len(g[0]) if g else 0 for g in glyphs]
+    total = sum(widths) + max(0, len(chars) - 1)
+    strip = Image.new("RGB", (max(1, total), panel_h), BLACK)
+    px = strip.load()
+    x0 = 0
+    for g, col, gw in zip(glyphs, (c for _, c in chars), widths):
+        for y, row in enumerate(g):
+            if 0 <= y < panel_h:
+                for x, bit in enumerate(row):
+                    if bit:
+                        px[x0 + x, y] = col
+        x0 += gw + 1
     return strip
 
 
-SENSOR_TEXT_X0 = 19
-SENSOR_TEXT_W = W - 1 - SENSOR_TEXT_X0  # x = 19..62 inside the safe frame
+def _sensor_strip(card: dict) -> Image.Image:
+    rows = _sensor_layout(card)
+    return rows[0][0]
+
+
+def _sensor_tokens(chars):
+    tokens: list[list[tuple[str, tuple[int, int, int]]]] = []
+    cur: list[tuple[str, tuple[int, int, int]]] = []
+    for ch, col in chars:
+        if ch == " ":
+            if cur:
+                tokens.append(cur)
+                cur = []
+        else:
+            cur.append((ch, col))
+    if cur:
+        tokens.append(cur)
+    return tokens
+
+
+def _sensor_wrap_tokens(tokens, size: int, max_rows: int = 2):
+    rows: list[list[tuple[str, tuple[int, int, int]]]] = []
+    cur: list[tuple[str, tuple[int, int, int]]] = []
+    for tok in tokens:
+        if _sensor_strip_sized(tok, size, panel_h=8).width > SENSOR_TEXT_W:
+            return None
+        cand = cur + ([(" ", (255, 255, 255))] if cur else []) + tok
+        if cur and _sensor_strip_sized(cand, size, panel_h=8).width > SENSOR_TEXT_W:
+            rows.append(cur)
+            cur = list(tok)
+            if len(rows) >= max_rows:
+                return None
+        else:
+            cur = cand
+    if cur:
+        rows.append(cur)
+    return rows if len(rows) <= max_rows else None
+
+
+def _sensor_layout(card: dict) -> list[tuple[Image.Image, int]]:
+    """Static sensor layout: single line if it fits, otherwise two readable wrap rows."""
+    chars = _sensor_chars(card)
+    for size in SENSOR_SIZES:
+        strip = _sensor_strip_sized(chars, size, panel_h=H)
+        if strip.width <= SENSOR_TEXT_W:
+            return [(strip, H)]
+    tokens = _sensor_tokens(chars)
+    for size in SENSOR_TWO_LINE_SIZES:
+        rows = _sensor_wrap_tokens(tokens, size, max_rows=2)
+        if rows:
+            return [(_sensor_strip_sized(r, size, panel_h=8), 8) for r in rows]
+    # Extreme values: keep all chars visible without scrolling by wrapping at 8 px.
+    tokens = []
+    for tok in _sensor_tokens(chars):
+        chunk: list[tuple[str, tuple[int, int, int]]] = []
+        for item in tok:
+            cand = chunk + [item]
+            if chunk and _sensor_strip_sized(cand, 8, panel_h=8).width > SENSOR_TEXT_W:
+                tokens.append(chunk)
+                chunk = [item]
+            else:
+                chunk = cand
+        if chunk:
+            tokens.append(chunk)
+    rows = _sensor_wrap_tokens(tokens, 8, max_rows=2)
+    if not rows:
+        rows = [tokens[0]] if tokens else []
+    return [(_sensor_strip_sized(r, 8, panel_h=8), 8) for r in rows]
 
 
 def render_sensor_card_frame(card: dict[str, Any], scroll_offset: int = 0) -> Image.Image:
-    """Render one 64x16 Home Sensor card in the fixed 16 px system font; long lines scroll."""
+    """Render one 64x16 Home Sensor card statically (compact canonical face, no scroll)."""
     im = Image.new("RGB", (W, H), BLACK)
     _draw_sensor_icon(im, str(card.get("icon") or "home"))
-    strip = _sensor_strip(card)
-    tw = strip.width
-    if tw <= SENSOR_TEXT_W:
-        x = SENSOR_TEXT_X0 + (SENSOR_TEXT_W - tw) // 2
-    else:
-        x = SENSOR_TEXT_X0 - max(0, min(tw - SENSOR_TEXT_W, int(scroll_offset)))
-    clip_x0 = max(0, SENSOR_TEXT_X0 - x)
-    clip_x1 = min(tw, clip_x0 + SENSOR_TEXT_W)
-    if clip_x1 > clip_x0:
-        im.paste(strip.crop((clip_x0, 0, clip_x1, H)), (max(SENSOR_TEXT_X0, x), 0))
+    rows = _sensor_layout(card)
+    for idx, (strip, row_h) in enumerate(rows):
+        x = SENSOR_TEXT_X0 + max(0, (SENSOR_TEXT_W - strip.width) // 2)
+        y = 0 if len(rows) == 1 else idx * 8
+        im.paste(strip, (x, y))
     return im
 
 
 def build_sensor_media(card: dict[str, Any]) -> dict[str, Any]:
-    """Scrolling GIF/sprite for a Home Sensor card (single frame when it fits)."""
-    strip = _sensor_strip(card)
-    tw = strip.width
-    if tw <= SENSOR_TEXT_W:
-        frames = [render_sensor_card_frame(card)]
-        return {
-            "gif": scene_presets._encode_gif_raw(frames, 2, scene_presets.make_palette(frames, 16), use_delta=False),
-            "sprite": _sprite_png_sensor(frames),
-            "frames": 1,
-            "interval_ms": 0,
-            "scrolls": False,
-        }
-    frame_ms = 100
-    offsets = kfonts.scroll_offsets(tw, SENSOR_TEXT_W, frame_ms=frame_ms)
-    frames = [render_sensor_card_frame(card, scroll_offset=o) for o in offsets]
-    pal = scene_presets.make_palette(frames, 16)
-    gif = scene_presets._encode_gif_raw(frames, 10, pal, use_delta=False)
+    """Static single-frame Home Sensor media (values fit statically, never scroll)."""
+    frames = [render_sensor_card_frame(card)]
     return {
-        "gif": gif,
+        "gif": scene_presets._encode_gif_raw(frames, 2, scene_presets.make_palette(frames, 16), use_delta=False),
         "sprite": _sprite_png_sensor(frames),
-        "frames": len(frames),
-        "interval_ms": frame_ms,
-        "scrolls": True,
+        "frames": 1,
+        "interval_ms": 0,
+        "scrolls": False,
     }
 
 

@@ -125,14 +125,15 @@ def _text_width_5x6(text: str) -> int:
     return sum(len(_glyph_5x6(ch)[0]) for ch in text) + max(0, len(text) - 1)
 
 
+ECO_TEXT_X = 16  # 12px icon/art ends by x=14; x=15 stays blank, text gets 47 px (x=16..62)
+
+
 def draw_5x6(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
              scroll_offset: int = 0) -> int:
-    """Draw 5x6 text strictly inside safe panel area (x = 1..62, y = 1..14); long lines scroll."""
+    """Draw static 5x6 text strictly inside the safe panel area (x = 1..62, y = 1..14)."""
     px = im.load()
     total = _text_width_5x6(text)
-    view_w = W - 1 - x
-    off = max(0, min(max(0, total - view_w), int(scroll_offset))) if total > view_w else 0
-    cx = x - off
+    cx = x
     for ch in text:
         g = _glyph_5x6(ch)
         gw = len(g[0])
@@ -148,12 +149,8 @@ def draw_5x6(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, in
 
 def draw_5x6_line(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
                   step: int = 0, frame_ms: int = FRAME_MS, speed: float = kfonts.SCROLL_SPEED) -> int:
-    """Draw a 5x6 telemetry line and scroll it horizontally when it is wider than viewport."""
-    total = _text_width_5x6(text)
-    view_w = W - 1 - x
-    offsets = kfonts.scroll_offsets(total, view_w, frame_ms=frame_ms, speed=speed)
-    off = offsets[int(step) % len(offsets)]
-    return draw_5x6(im, x, y, text, col, scroll_offset=off)
+    """Draw a static 5x6 telemetry line (Eco never scrolls; labels fit x=16..62)."""
+    return draw_5x6(im, x, y, text, col)
 
 
 def _get_json(url: str, timeout: float = 8.0):
@@ -167,51 +164,54 @@ def _is_ru(lang: str) -> bool:
 
 
 def classify_aqi(eaqi: Optional[int], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    """Return (full label for UI, compact full-word panel label <=47 px, colour)."""
     ru = _is_ru(lang)
     if eaqi is None:
-        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет" if ru else "No data", (160, 170, 190))
     v = int(eaqi)
     if v <= 25:
-        return ("Отличный" if ru else "Excellent", "Отличный" if ru else "Excellent", COL_GREEN)
+        return ("Отличный" if ru else "Excellent", "Отличный" if ru else "Great", COL_GREEN)
     if v <= 50:
         return ("Хороший" if ru else "Good", "Хороший" if ru else "Good", COL_GREEN)
     if v <= 75:
-        return ("Умеренный" if ru else "Moderate", "Умеренный" if ru else "Moderate", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "Умеренно" if ru else "Moderate", COL_YELLOW)
     if v <= 100:
         return ("Средний" if ru else "Fair", "Средний" if ru else "Fair", COL_ORANGE)
     return ("Плохой" if ru else "Poor", "Плохой" if ru else "Poor", COL_RED)
 
 
 def classify_uv(uv: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    """Return (full label for UI, compact full-word panel label <=47 px, colour)."""
     ru = _is_ru(lang)
     if uv is None:
-        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет" if ru else "No data", (160, 170, 190))
     v = float(uv)
     if v < 3.0:
         return ("Низкий" if ru else "Low", "Низкий" if ru else "Low", COL_GREEN)
     if v < 6.0:
-        return ("Умеренный" if ru else "Moderate", "Умеренный" if ru else "Moderate", COL_YELLOW)
+        return ("Умеренный" if ru else "Moderate", "Умеренно" if ru else "Moderate", COL_YELLOW)
     if v < 8.0:
         return ("Высокий" if ru else "High", "Высокий" if ru else "High", COL_ORANGE)
     return ("Опасный" if ru else "Extreme", "Опасный" if ru else "Extreme", COL_RED)
 
 
 def classify_kp(kp: Optional[float], lang: str = "en") -> tuple[str, str, tuple[int, int, int]]:
+    """Return (full label for UI, compact full-word panel label <=47 px, colour)."""
     ru = _is_ru(lang)
     if kp is None:
-        return ("Нет данных" if ru else "No data", "Нет данных" if ru else "No data", (160, 170, 190))
+        return ("Нет данных" if ru else "No data", "Нет" if ru else "No data", (160, 170, 190))
     v = float(kp)
     if v < 4.0:
         return ("Спокойно" if ru else "Quiet", "Спокойно" if ru else "Quiet", COL_GREEN)
     if v < 5.0:
-        return ("Возмущённо" if ru else "Unsettled", "Возмущённо" if ru else "Unsettled", COL_YELLOW)
+        return ("Возмущённо" if ru else "Unsettled", "Волнение" if ru else "Active", COL_YELLOW)
     if v < 6.0:
-        return ("Магнитная буря G1" if ru else "Storm G1", "Магнитная буря G1" if ru else "Storm G1", COL_ORANGE)
+        return ("Магнитная буря G1" if ru else "Storm G1", "Буря G1" if ru else "Storm G1", COL_ORANGE)
     if v < 7.0:
-        return ("Магнитная буря G2" if ru else "Storm G2", "Магнитная буря G2" if ru else "Storm G2", COL_RED)
+        return ("Магнитная буря G2" if ru else "Storm G2", "Буря G2" if ru else "Storm G2", COL_RED)
     if v < 8.0:
-        return ("Сильная буря G3" if ru else "Strong storm G3", "Сильная буря G3" if ru else "Strong storm G3", COL_RED)
-    return ("Шторм G4+" if ru else "Storm G4+", "Шторм G4+" if ru else "Storm G4+", COL_RED)
+        return ("Сильная буря G3" if ru else "Strong storm G3", "Буря G3" if ru else "Storm G3", COL_RED)
+    return ("Шторм G4+" if ru else "Storm G4+", "Буря G4+" if ru else "Storm 4+", COL_RED)
 
 
 def _fetch_air_sync(lat: float, lon: float) -> dict:
@@ -337,14 +337,15 @@ async def get_summary(city: dict, force: bool = False, lang: str = "en") -> dict
             return d
         # Safe offline fallback so panel/UI never breaks without internet
         no_net = "Нет сети" if ru else "No network"
+        no_net_panel = "Нет сети" if ru else "Offline"
         return {
             "fetched_at": now,
             "lang": lang,
             "city": {"name": city.get("name", "Москва" if ru else "Moscow"), "country": city.get("country", "")},
-            "eaqi": None, "us_aqi": None, "aqi_label": no_net, "aqi_short": "—",
+            "eaqi": None, "us_aqi": None, "aqi_label": no_net, "aqi_short": no_net_panel,
             "pm2_5": None, "pm10": None,
-            "uv": None, "uv_label": no_net, "uv_short": "—",
-            "kp": None, "kp_label": no_net, "kp_short": "—",
+            "uv": None, "uv_label": no_net, "uv_short": no_net_panel,
+            "kp": None, "kp_label": no_net, "kp_short": no_net_panel,
             "stale": True,
         }
     with _lock:
@@ -386,12 +387,12 @@ def _screen_aqi(summary: dict, step: int) -> Image.Image:
                 px[2 + rx, 2 + ry] = hi
             elif ch == "S":
                 px[2 + rx, 2 + ry] = st_col
-    # Breeze particles drifting strictly inside x=11..15, y=10..13
-    bx = 12 + (step % 4)
-    if 1 <= bx <= 15:
+    # Breeze particles drifting strictly inside x=11..14, y=10..13 (x=15 stays clear of text)
+    bx = 11 + (step % 4)
+    if 1 <= bx <= 14:
         px[bx, 11] = (120, 230, 255)
-    bx2 = 11 + ((step + 2) % 4)
-    if 1 <= bx2 <= 15:
+    bx2 = 10 + ((step + 2) % 4)
+    if 1 <= bx2 <= 14:
         px[bx2, 13] = (70, 175, 225)
 
     l1 = f"AQI {eaqi}" if eaqi is not None else "AQI —"
@@ -400,8 +401,8 @@ def _screen_aqi(summary: dict, step: int) -> Image.Image:
         l2 = f"PM {pm_txt}"
     else:
         l2 = "PM —"
-    draw_5x6_line(im, 19, 1, l1, col, step)
-    draw_5x6_line(im, 19, 9, l2, (185, 222, 206), step)
+    draw_5x6_line(im, ECO_TEXT_X, 1, l1, col, step)
+    draw_5x6_line(im, ECO_TEXT_X, 9, l2, (185, 222, 206), step)
     return im
 
 
@@ -427,8 +428,8 @@ def _screen_uv(summary: dict, step: int) -> Image.Image:
         l1 = f"УФ {uv:.1f}" if uv is not None else "УФ —"
     else:
         l1 = f"UV {uv:.1f}" if uv is not None else "UV —"
-    draw_5x6_line(im, 19, 1, l1, col, step)
-    draw_5x6_line(im, 19, 9, short, (214, 210, 184), step)
+    draw_5x6_line(im, ECO_TEXT_X, 1, l1, col, step)
+    draw_5x6_line(im, ECO_TEXT_X, 9, short, (214, 210, 184), step)
     return im
 
 
@@ -450,7 +451,7 @@ def _screen_kp(summary: dict, step: int) -> Image.Image:
         px[ax, ay] = pc
 
     l1 = f"Kp {kp:.1f}" if kp is not None else "Kp —"
-    draw_5x6_line(im, 19, 1, l1, col, step)
+    draw_5x6_line(im, ECO_TEXT_X, 1, l1, col, step)
     # 9-segment Kp scale bar at x = 19..53, y = 10..14 (strictly inside y=1..14, x=1..62)
     lit = 0 if kp is None else max(1, min(9, int(round(kp))))
     for b in range(1, 10):

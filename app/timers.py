@@ -1,7 +1,7 @@
 """Countdown timer rendered on the server with the same crisp 1-bit tabular digits as Clocks.
 
-Uses the single system TerminusPixel16-Bold 16 px strike at every length; lines wider
-than the panel scroll horizontally instead of shrinking the font.
+Uses the single system TerminusPixel16-Bold 16 px strike statically: timer strings up to
+24:00:00 fit 64 px and never scroll.
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def render_running(remaining: int, duration: int, color="00ff88", w: int = 64, h
     long_fmt = len(text) > 5
     strike = clocks.FIXED_STRIKE
     colon_pad = 2 if long_fmt else 3
-    clocks._draw_tabular_scrolled(img, text, strike, 1, col, colon_pad=colon_pad, scroll_t=scroll_t)
+    clocks._draw_tabular(img, text, strike, 1, col, colon_pad=colon_pad)
     # progress bar at the bottom: filled part = time left
     d.rectangle([2, 13, w - 3, 14], fill=_dim(col, 0.28))
     frac = max(0.0, min(1.0, remaining / duration))

@@ -1126,10 +1126,16 @@ def _price_candidates(item: dict, value: float) -> list[str]:
     return [f"{v:.2f}", f"{v:.1f}", f"{v:.0f}"]
 
 
-def _finance_chars(item: dict, price: Optional[float], change: Optional[float], stale: bool):
+FINANCE_SIZES = (16, 14, 12, 10, 8)
+
+
+def _finance_chars(item: dict, price: Optional[float], change: Optional[float], stale: bool,
+                   price_text: Optional[str] = None):
     ticker = str(item.get("code") or "?")[:4]
     tcol = CYAN if item.get("type") == "currency" else GOLD
-    if price is None:
+    if price_text is not None:
+        ptxt = price_text
+    elif price is None:
         ptxt = "--"
     else:
         ptxt = _price_candidates(item, float(price))[0]
@@ -1144,60 +1150,63 @@ def _finance_chars(item: dict, price: Optional[float], change: Optional[float], 
     return chars
 
 
-def _finance_strip(item: dict, price: Optional[float], change: Optional[float], stale: bool) -> Image.Image:
-    chars = _finance_chars(item, price, change, stale)
-    masks = [(kfonts.render_strip_mask(ch, size=kfonts.FIXED_FONT_SIZE, font_key="pixel", panel_h=H), col)
-             for ch, col in chars]
-    total = sum(m.width for m, _ in masks) + max(0, len(masks) - 1)
+def _finance_strip_sized(chars, size: int) -> Image.Image:
+    text = "".join(ch for ch, _ in chars)
+    glyphs = kfonts.rasterize_compact_glyph_rows(text, size=size, font_key="pixel", panel_h=H)
+    widths = [len(g[0]) if g else 0 for g in glyphs]
+    total = sum(widths) + max(0, len(chars) - 1)
     strip = Image.new("RGB", (max(1, total), H), BLACK)
-    x = 0
-    for m, col in masks:
-        kfonts.paste_strip(strip, m, x, col)
-        x += m.width + 1
+    px = strip.load()
+    x0 = 0
+    for g, col, gw in zip(glyphs, (c for _, c in chars), widths):
+        for y, row in enumerate(g):
+            if 0 <= y < H:
+                for x, bit in enumerate(row):
+                    if bit:
+                        px[x0 + x, y] = col
+        x0 += gw + 1
     return strip
+
+
+def _finance_layout(item: dict, price: Optional[float], change: Optional[float],
+                    stale: bool) -> tuple[Image.Image, int]:
+    """Largest static finance layout that fits 64 px (same canonical font, compact strikes)."""
+    candidates = ["--"] if price is None else _price_candidates(item, float(price))
+    best: tuple[Image.Image, int] | None = None
+    for ptxt in candidates:
+        chars = _finance_chars(item, price, change, stale, price_text=ptxt)
+        for size in FINANCE_SIZES:
+            strip = _finance_strip_sized(chars, size)
+            best = (strip, size)
+            if strip.width <= W:
+                return best
+    return best or (Image.new("RGB", (1, H), BLACK), FINANCE_SIZES[-1])
+
+
+def _finance_strip(item: dict, price: Optional[float], change: Optional[float], stale: bool) -> Image.Image:
+    return _finance_layout(item, price, change, stale)[0]
 
 
 def render_finance_frame(item: dict, price: Optional[float], change: Optional[float],
                          stale: bool = False, scroll_offset: int = 0) -> Image.Image:
-    """Finance ticker line in the fixed 16 px system font; long lines scroll across 64 px."""
+    """Static finance line fitted in the canonical face (never scrolls)."""
     img = Image.new("RGB", (W, H), BLACK)
     strip = _finance_strip(item, price, change, stale)
-    tw = strip.width
-    if tw <= W:
-        x = (W - tw) // 2
-    else:
-        x = -max(0, min(tw - W, int(scroll_offset)))
-    clip_x0 = max(0, -x)
-    clip_x1 = min(tw, clip_x0 + W)
-    if clip_x1 > clip_x0:
-        img.paste(strip.crop((clip_x0, 0, clip_x1, H)), (max(0, x), 0))
+    x = (W - strip.width) // 2
+    img.paste(strip, (x, 0))
     return img
 
 
 def build_finance_media(item: dict, price: Optional[float], change: Optional[float],
                         stale: bool = False) -> dict:
-    """Scrolling GIF/sprite for a finance ticker item (single frame when it fits)."""
-    strip = _finance_strip(item, price, change, stale)
-    tw = strip.width
-    if tw <= W:
-        frames = [render_finance_frame(item, price, change, stale)]
-        return {
-            "gif": _encode_gif(frames, 120),
-            "sprite": _sprite_png(frames),
-            "frames": 1,
-            "interval_ms": 0,
-            "scrolls": False,
-            "label": finance_label(item, price, change),
-        }
-    frame_ms = 100
-    offsets = kfonts.scroll_offsets(tw, W, frame_ms=frame_ms)
-    frames = [render_finance_frame(item, price, change, stale, scroll_offset=o) for o in offsets]
+    """Static single-frame finance media (no horizontal scroll)."""
+    frames = [render_finance_frame(item, price, change, stale)]
     return {
-        "gif": _encode_gif(frames, frame_ms),
+        "gif": _encode_gif(frames, 120),
         "sprite": _sprite_png(frames),
-        "frames": len(frames),
-        "interval_ms": frame_ms,
-        "scrolls": True,
+        "frames": 1,
+        "interval_ms": 0,
+        "scrolls": False,
         "label": finance_label(item, price, change),
     }
 

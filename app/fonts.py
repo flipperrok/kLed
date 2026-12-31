@@ -1,13 +1,14 @@
 """Unified pixel font engine shared by app and BLE bridge.
 
 kLed has exactly two text faces:
-  * the single main system face — TerminusPixel16-Bold at a fixed 16 px strike;
+  * the single main system face — TerminusPixel16-Bold (16 px default; compact
+    14/12/10/8 px strikes of the same file only on non-scrolling surfaces that
+    must fit statically);
   * the tiny 5x6 telemetry bitmap used only for the two telemetry lines in
     Astronomy and Ecology (astro._draw_tiny / eco.draw_5x6).
 
-Every regular text surface uses TerminusPixel16-Bold at 16 px, 1-bit crisp
-rasterization and never shrinks or swaps the face to fit a line. Strings wider
-than their viewport are horizontally scrolled instead (see the scroll helpers).
+Horizontal scrolling is allowed only in Text, Events, Reminders and Home
+Assistant notifications. Every other surface fits its text statically.
 """
 from __future__ import annotations
 
@@ -262,6 +263,41 @@ def render_compact_strip_mask(
         _compact_strip_cache.clear()
     _compact_strip_cache[ck] = mask
     return mask
+
+
+def rasterize_compact_glyph_rows(
+    text: str,
+    size: int,
+    font_key: Optional[str] = DEFAULT_FONT,
+    panel_h: int = 16,
+) -> list[list[list[int]]]:
+    """Per-character bitmaps at a compact canonical strike, aligned on a common baseline."""
+    font_file = resolve_font(font_key)
+    if not font_file:
+        return []
+    return _rasterize_glyph_rows_at(font_file, int(size), text or " ", int(panel_h))
+
+
+def fit_compact_strip_mask(
+    text: str,
+    max_w: int,
+    *,
+    sizes: tuple[int, ...] = (16, 14, 12, 10, 8),
+    font_key: Optional[str] = DEFAULT_FONT,
+    panel_h: int = 16,
+    gap: int = 1,
+) -> tuple[Image.Image, int]:
+    """Return ``(mask, strike)`` with the largest canonical compact strike fitting ``max_w``."""
+    best_mask = Image.new("L", (0, panel_h), 0)
+    best_size = int(sizes[-1]) if sizes else FIXED_FONT_SIZE
+    for sz in sizes:
+        mask = render_compact_strip_mask(
+            text, size=int(sz), font_key=font_key, panel_h=panel_h, gap=gap,
+        )
+        best_mask, best_size = mask, int(sz)
+        if mask.width <= int(max_w):
+            return best_mask, best_size
+    return best_mask, best_size
 
 
 def candidate_sizes_for_fit(font_key: Optional[str], max_size: int = FIXED_FONT_SIZE) -> list[int]:

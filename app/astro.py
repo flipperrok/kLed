@@ -186,14 +186,15 @@ def _tiny_text_width(text: str) -> int:
     return sum(len(_tiny_glyph(ch)[0]) for ch in text) + max(0, len(text) - 1)
 
 
+TINY_TEXT_X = 16  # 12x12 icon ends at x=14; x=15 stays blank, text gets 47 px (x=16..62)
+
+
 def _draw_tiny(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
                scroll_offset: int = 0) -> int:
-    """Draw one 5x6 telemetry line inside the safe frame; long lines scroll horizontally."""
+    """Draw one static 5x6 telemetry line inside the safe frame (never scrolls)."""
     px = im.load()
     total = _tiny_text_width(text)
-    view_w = W - 1 - x
-    off = max(0, min(max(0, total - view_w), int(scroll_offset))) if total > view_w else 0
-    cx = x - off
+    cx = x
     for ch in text:
         g = _tiny_glyph(ch)
         gw = len(g[0])
@@ -209,12 +210,8 @@ def _draw_tiny(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, 
 
 def draw_tiny_line(im: Image.Image, x: int, y: int, text: str, col: tuple[int, int, int],
                    step: int = 0, frame_ms: int = FRAME_MS, speed: float = kfonts.SCROLL_SPEED) -> int:
-    """Draw a 5x6 telemetry line, scrolling it in place when it is wider than the viewport."""
-    total = _tiny_text_width(text)
-    view_w = W - 1 - x
-    offsets = kfonts.scroll_offsets(total, view_w, frame_ms=frame_ms, speed=speed)
-    off = offsets[int(step) % len(offsets)]
-    return _draw_tiny(im, x, y, text, col, scroll_offset=off)
+    """Draw a static 5x6 telemetry line (Astro never scrolls; labels fit x=16..62)."""
+    return _draw_tiny(im, x, y, text, col)
 
 
 def compute_sun_day(lat: float, lon: float, d: date, tz_name: str) -> dict:
@@ -283,25 +280,32 @@ def compute_moon(dt: Optional[datetime] = None, lang: str = "en") -> dict:
     age = phase * synodic
     illum = int(round((1.0 - math.cos(2.0 * math.pi * phase)) * 50.0))
 
-    # Short numbered quarter names instead of long phrases; transitional phases keep
-    # their full names (no ЧЕТВ / РАСТ. / УБЫВ. abbreviations). Long labels scroll on 5x6.
+    # Full UI names are kept for labels/web; the 5x6 panel line uses compact full words
+    # (no abbreviations, no scrolling) that always fit x=16..62.
     if phase < 0.035 or phase >= 0.965:
         name = "4-я четверть" if ru else "New Moon"
+        short = "Новая" if ru else "New Moon"
     elif phase < 0.215:
         name = "Молодая Луна" if ru else "Waxing Crescent"
+        short = "Молодая" if ru else "Crescent"
     elif phase < 0.285:
         name = "1-я четверть" if ru else "First Quarter"
+        short = "Первая" if ru else "First"
     elif phase < 0.465:
         name = "Растущая Луна" if ru else "Waxing Gibbous"
+        short = "Растущая" if ru else "Gibbous"
     elif phase < 0.535:
         name = "2-я четверть" if ru else "Full Moon"
+        short = "Полная" if ru else "Full"
     elif phase < 0.715:
         name = "Убывающая Луна" if ru else "Waning Gibbous"
+        short = "Убывает" if ru else "Waning"
     elif phase < 0.785:
         name = "3-я четверть" if ru else "Last Quarter"
+        short = "Третья" if ru else "Last"
     else:
         name = "Старая Луна" if ru else "Waning Crescent"
-    short = name  # kept as a legacy alias; panel telemetry shows the same full/short label
+        short = "Старая" if ru else "Old Moon"
 
     return {
         "phase": round(phase, 4),
@@ -449,14 +453,14 @@ def _screen_sun_times(summary: dict, step: int) -> Image.Image:
     ss = summary["sunset"]
     ru = summary.get("lang") == "ru"
     if summary["polar"] == "polar_day":
-        draw_tiny_line(im, 19, 1, "ПОЛЯРНЫЙ" if ru else "POLAR", (255, 210, 80), step)
-        draw_tiny_line(im, 19, 9, "ДЕНЬ" if ru else "DAY", (255, 170, 60), step)
+        draw_tiny_line(im, TINY_TEXT_X, 1, "ПОЛЯРНЫЙ" if ru else "POLAR", (255, 210, 80), step)
+        draw_tiny_line(im, TINY_TEXT_X, 9, "ДЕНЬ" if ru else "DAY", (255, 170, 60), step)
     elif summary["polar"] == "polar_night":
-        draw_tiny_line(im, 19, 1, "ПОЛЯРНАЯ" if ru else "POLAR", (110, 155, 255), step)
-        draw_tiny_line(im, 19, 9, "НОЧЬ" if ru else "NIGHT", (85, 125, 220), step)
+        draw_tiny_line(im, TINY_TEXT_X, 1, "ПОЛЯРНАЯ" if ru else "POLAR", (110, 155, 255), step)
+        draw_tiny_line(im, TINY_TEXT_X, 9, "НОЧЬ" if ru else "NIGHT", (85, 125, 220), step)
     else:
-        draw_tiny_line(im, 19, 1, f"↑ {sr}", (255, 206, 80), step)
-        draw_tiny_line(im, 19, 9, f"↓ {ss}", (255, 124, 72), step)
+        draw_tiny_line(im, TINY_TEXT_X, 1, f"↑ {sr}", (255, 206, 80), step)
+        draw_tiny_line(im, TINY_TEXT_X, 9, f"↓ {ss}", (255, 124, 72), step)
     return im
 
 
@@ -482,9 +486,9 @@ def _screen_daylight(summary: dict, step: int) -> Image.Image:
             if abs(dx) + abs(dy) <= 1 and 1 <= sx + dx < 16 and 1 <= sy + dy < 12:
                 px[sx + dx, sy + dy] = (255, 220, 95) if (dx == 0 and dy == 0) else (255, 175, 55)
 
-    draw_tiny_line(im, 19, 1, summary["panel_day"], (255, 214, 102), step)
+    draw_tiny_line(im, TINY_TEXT_X, 1, summary["panel_day"], (255, 214, 102), step)
     dcol = (55, 235, 145) if summary["delta_s"] >= 0 else (255, 130, 70)
-    draw_tiny_line(im, 19, 9, summary["panel_delta"], dcol, step)
+    draw_tiny_line(im, TINY_TEXT_X, 9, summary["panel_delta"], dcol, step)
     return im
 
 
@@ -495,12 +499,12 @@ def _screen_moon(summary: dict, step: int) -> Image.Image:
     m12 = render_moon_12(moon["phase"])
     im.paste(m12, (2, 2), m12)
     px = im.load()
-    for idx, (sx, sy) in enumerate(((15, 2), (1, 13), (15, 12))):
+    for idx, (sx, sy) in enumerate(((14, 2), (1, 13), (14, 12))):
         s = 0.45 + 0.55 * math.sin(step * 2.0 * math.pi / 16.0 + idx * 2.1)
         px[sx, sy] = (int(150 * s), int(180 * s), int(255 * s))
 
-    draw_tiny_line(im, 19, 1, f"{moon['illum']}%", (245, 238, 190), step)
-    draw_tiny_line(im, 19, 9, moon.get("name") or moon.get("short") or "", (135, 175, 255), step)
+    draw_tiny_line(im, TINY_TEXT_X, 1, f"{moon['illum']}%", (245, 238, 190), step)
+    draw_tiny_line(im, TINY_TEXT_X, 9, moon.get("short") or moon.get("name") or "", (135, 175, 255), step)
     return im
 
 
