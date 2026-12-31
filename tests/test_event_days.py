@@ -148,8 +148,9 @@ class EventFontConsistencyTest(unittest.TestCase):
         img = Image.new("RGB", (extras.W, extras.H), extras.BLACK)
         accent = extras._rgb(event.get("color") or cfg.get("color"), extras.AMBER)
         ic = extras._icon_14(event.get("icon") or "gift", accent)
-        img.paste(ic, (1, 1), ic)
-        kfonts.paste_strip(img, mask, x, accent, clip_x0=extras.EVENT_TERM_X0, clip_x1=extras.W)
+        img.paste(ic, (extras.EVENT_ICON_X, extras.EVENT_ICON_Y), ic)
+        kfonts.paste_strip(img, mask, x, accent, clip_x0=extras.EVENT_TERM_X0,
+                           clip_x1=extras.W, y=extras.EVENT_TEXT_Y)
         return img
 
     def test_new_year_1_day_and_christmas_7_days_share_title_font_strike(self):
@@ -170,7 +171,8 @@ class EventFontConsistencyTest(unittest.TestCase):
                 same_size = kfonts.render_strip_mask(term, size=12, font_key="pixel", panel_h=16)
                 self.assertEqual(term_mask.tobytes(), same_size.tobytes())
                 self.assertLessEqual(term_mask.width, extras.EVENT_TERM_W)
-                x = extras.EVENT_TERM_X0 + (extras.EVENT_TERM_W - term_mask.width) // 2
+                x = extras.event_term_x(term_mask.width)
+                self.assertEqual(x, extras.EVENT_TERM_X0 + (extras.EVENT_TERM_W - term_mask.width) // 2)
                 frame = extras._event_days_frame(event, self.cfg, days, False, "ru")
                 expected_frame = self._expected_days_frame(self.cfg, event, term_mask, x)
                 self.assertEqual(frame.tobytes(), expected_frame.tobytes())
@@ -262,14 +264,8 @@ class EventFontConsistencyTest(unittest.TestCase):
                 mask.tobytes(),
                 kfonts.render_strip_mask("01:00:00", size=16, font_key="pixel", panel_h=16, gap=0).tobytes(),
             )
-            x = extras.EVENT_TERM_X0 + max(0, (extras.EVENT_TERM_W - mask.width) // 2)
+            x = extras.event_term_x(mask.width)
             expected = self._expected_days_frame(cfg, event, mask, x)
-            px = expected.load()
-            for yy in range(extras.H):
-                for mx in range(mask.width):
-                    xx = x + mx
-                    if extras.EVENT_TERM_X0 <= xx < extras.W and mask.getpixel((mx, yy)):
-                        px[xx, yy] = accent
             self.assertEqual(frame.tobytes(), expected.tobytes())
 
 

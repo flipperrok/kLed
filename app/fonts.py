@@ -359,11 +359,18 @@ def paste_strip(
     *,
     clip_x0: int = 0,
     clip_x1: Optional[int] = None,
+    y: int = 0,
 ) -> None:
-    """Paste a 1-bit ``panel_h``-tall strip mask onto ``img`` at integer ``x`` with horizontal clipping."""
+    """Paste a 1-bit ``panel_h``-tall strip mask onto ``img`` at integer ``x``/``y`` with horizontal clipping."""
     if mask.width <= 0 or mask.height <= 0:
         return
     w, h = img.size
+    y = int(y)
+    if y >= h:
+        return
+    src_y0 = max(0, -y)
+    if src_y0 >= mask.height:
+        return
     x1_lim = w if clip_x1 is None else min(w, clip_x1)
     x0_lim = max(0, clip_x0)
     src_x0 = max(0, x0_lim - x)
@@ -372,8 +379,9 @@ def paste_strip(
         return
     mpx = mask.load()
     ipx = img.load()
-    ymax = min(h, mask.height)
-    for sy in range(ymax):
+    ymax = min(mask.height - src_y0, h - y)
+    for sy in range(src_y0, src_y0 + ymax):
+        dy = y + sy
         for sx in range(src_x0, src_x1):
             if mpx[sx, sy]:
-                ipx[x + sx, sy] = color
+                ipx[x + sx, dy] = color

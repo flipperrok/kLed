@@ -107,7 +107,7 @@ def _load_settings() -> dict:
         st = {}
     if not st.get("tz") or st["tz"] not in _ALL_TIMEZONES:
         st["tz"] = DEFAULT_TZ if DEFAULT_TZ in _ALL_TIMEZONES else "UTC"
-    st["lang"] = "ru" if str(st.get("lang") or "en").strip().lower() == "ru" else "en"
+    st["lang"] = extras.normalize_lang(st.get("lang"))
     try:
         st["brightness"] = max(1, min(100, int(st.get("brightness", 80))))
     except Exception:  # noqa: BLE001
@@ -134,9 +134,9 @@ def _save_settings(st: dict) -> None:
 
 
 def _ui_lang(explicit: Optional[str] = None) -> str:
-    """Saved UI/panel language: English primary (default), Russian only after user selection."""
+    """Saved UI/panel language: English primary (default), Russian after user selection."""
     raw = explicit if explicit is not None else _load_settings().get("lang")
-    return "ru" if str(raw or "").strip().lower() == "ru" else "en"
+    return extras.normalize_lang(raw)
 
 
 def _panel_power_on() -> bool:
@@ -1933,7 +1933,7 @@ async def get_settings():
 
 
 async def _sync_lang_to_gateway(lang: str) -> bool:
-    val = "ru" if str(lang).strip().lower() == "ru" else "en"
+    val = extras.normalize_lang(lang)
     try:
         res = await bridge.call("POST", "/gateway/lang", json={"lang": val})
         return bool(isinstance(res, dict) and res.get("ok"))
@@ -1947,10 +1947,15 @@ class LangReq(BaseModel):
 
 @app.post("/api/lang")
 async def set_lang(req: LangReq):
-    val = "ru" if str(req.lang or "").strip().lower() == "ru" else "en"
+    val = extras.normalize_lang(req.lang)
+    prev = _ui_lang()
     st = _load_settings()
     st["lang"] = val
     _save_settings(st)
+    if prev != val:
+        # The Events prefetch cache is language-keyed; drop any in-flight/old-language
+        # media so the very next prefetch/switch renders the newly selected language.
+        _reset_event_prefetch_cache()
     asyncio.create_task(_sync_lang_to_gateway(val))
     return {"ok": True, "lang": val}
 
@@ -3620,8 +3625,21 @@ _EVENT_MEDIA_CACHE_MAX = 12
 _event_media_cache: dict[str, dict] = {}
 _event_prefetch_task: asyncio.Task | None = None
 _event_prefetch_key: str = ""
+_event_cache_epoch: int = 0
 _event_gif_upload_s: float = 0.0
 _event_img_upload_s: float = 0.0
+
+
+def _reset_event_prefetch_cache() -> None:
+    """Invalidate cached/prefetched Events media (used on language changes)."""
+    global _event_prefetch_task, _event_prefetch_key, _event_cache_epoch
+    _event_cache_epoch += 1
+    task = _event_prefetch_task
+    if task is not None and not task.done():
+        task.cancel()
+    _event_prefetch_task = None
+    _event_prefetch_key = ""
+    _event_media_cache.clear()
 
 
 def _record_event_upload(kind: str, dt: float) -> None:
@@ -3680,6 +3698,7 @@ def _event_days_last_key(st: dict, idx: int, ev: dict, val: int, multi: bool, la
 def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val: int,
                        now_dt: datetime, lang: str, multi: bool) -> dict:
     cfg = _event_cfg_snapshot(st)
+    lang = extras.normalize_lang(lang)
     scrolls = False
     if stage == "title":
         scrolls = extras.event_title_mask(cfg, ev.get("name") or "").width > extras.W
@@ -3803,18 +3822,21 @@ def _event_cache_put(key: str, media: dict) -> None:
         _event_media_cache.pop(next(iter(_event_media_cache)))
 
 
-async def _event_prefetch_worker(key: str, spec: dict) -> None:
+async def _event_prefetch_worker(key: str, spec: dict, epoch: Optional[int] = None) -> None:
     try:
         media = await asyncio.to_thread(_build_event_media_sync, spec)
     except Exception:  # noqa: BLE001
         return
+    if epoch is not None and epoch != _event_cache_epoch:
+        return  # language/cache was invalidated while this build was in flight
     _event_cache_put(key, media)
 
 
-async def _kick_event_prefetch(st: dict, items: list[dict], idx: int, now_dt: datetime) -> None:
+async def _kick_event_prefetch(st: dict, items: list[dict], idx: int, now_dt: datetime,
+                               lang: Optional[str] = None) -> None:
     """Start/keep the background build of the next screen ready in cache."""
     global _event_prefetch_task, _event_prefetch_key
-    lang = _ui_lang()
+    lang = extras.normalize_lang(lang if lang is not None else _ui_lang())
     spec = _event_media_spec(st, items, idx, now_dt, lang)
     if spec is None:
         return
@@ -3827,7 +3849,9 @@ async def _kick_event_prefetch(st: dict, items: list[dict], idx: int, now_dt: da
     if task is not None and not task.done():
         task.cancel()
     _event_prefetch_key = key
-    _event_prefetch_task = asyncio.create_task(_event_prefetch_worker(key, spec))
+    _event_prefetch_task = asyncio.create_task(
+        _event_prefetch_worker(key, spec, _event_cache_epoch)
+    )
     # Let the worker start its thread before the next await in the ticker.
     await asyncio.sleep(0)
 
@@ -3926,7 +3950,7 @@ async def _kick_prefetch_after_switch(cur: dict, lang: str) -> None:
     shown = float(cur.get("shown_at") or 0.0)
     target_dt = now_dt + timedelta(seconds=max(0.0, shown + float(dur) - time.time()))
     items_t = extras.sorted_events(evs, target_dt)
-    await _kick_event_prefetch(cur, items_t, idx, target_dt)
+    await _kick_event_prefetch(cur, items_t, idx, target_dt, lang)
 
 
 async def _event_transition_send(require_idx: Optional[int] = None,
@@ -5859,7 +5883,7 @@ async def backup_import(file: UploadFile = File(...)):
         if s_in.get("flip") is not None:
             sst["flip"] = bool(s_in["flip"])
         if isinstance(s_in.get("lang"), str):
-            sst["lang"] = "ru" if s_in["lang"].strip().lower() == "ru" else "en"
+            sst["lang"] = extras.normalize_lang(s_in["lang"])
         _save_settings(sst)
 
     if isinstance(data.get("pixel_gallery"), dict):

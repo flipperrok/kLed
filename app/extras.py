@@ -43,8 +43,19 @@ YELLOW = (255, 220, 110)
 
 FONT_OPTIONS = kfonts.FONT_OPTIONS
 EVENT_TITLE_SIZE = {"pixel": kfonts.FIXED_FONT_SIZE}
-EVENT_TERM_X0 = 16   # 14x14 icon lives at x=1..14; x=15 is the 1 px breathing gap
-EVENT_TERM_W = W - EVENT_TERM_X0  # 48 px text box for days/countdown next to the icon
+# Event screen geometry (64x16):
+#   icon cell 14x14 at x=0..13, y=1..14 (all icons have >= 1 px transparent border);
+#   col 14 is the icon/text breathing gap;
+#   text box x=15..62 (48 px); col 63 is the matching 1 px right outer margin.
+# Texts start with at least one blank column after the icon cell and end with at least
+# one blank column before the right edge. The days term keeps the canonical 16 px face
+# and full scroll for wider strings. EVENT_TEXT_Y=1 optically centres the glyph ink
+# (font masks centre ink on row 7) against the event icon (ink centre ~row 8).
+EVENT_ICON_X = 0
+EVENT_ICON_Y = 1
+EVENT_TERM_X0 = 15
+EVENT_TERM_W = 48
+EVENT_TEXT_Y = 1
 # Live HH:MM:SS countdown: canonical TerminusPixel16-Bold at 14 px with 1 px tracking.
 # At 16 px the 8 glyphs need 53 px (46 px ink + 7 px gaps) and do not fit the 48 px box
 # beside the icon; at 14 px they are at most 45 px wide (6*6 + 2*1 + 7), so every digit
@@ -445,11 +456,17 @@ def sorted_events(items, now: Optional[datetime] = None) -> list[dict]:
     return sorted([dict(e) for e in (items or [])], key=key)
 
 
+def normalize_lang(lang: Optional[str]) -> str:
+    """Canonical UI/panel language: ru for ru / ru-RU / ru_RU, otherwise en."""
+    raw = str(lang or "en").strip().lower().replace("_", "-")
+    return "ru" if raw == "ru" or raw.startswith("ru-") else "en"
+
+
 def plural_days(n: int, lang: str = "en") -> str:
     """Localized day count: RU день / дня / дней, EN day / days."""
     n = int(n)
     a = abs(n)
-    ru = str(lang or "en").strip().lower() == "ru"
+    ru = normalize_lang(lang) == "ru"
     if ru:
         if 11 <= a % 100 <= 14:
             word = "дней"
@@ -473,7 +490,7 @@ def _draw_center(d, text, font, fill, x0=0, width=W, yoff=0):
 
 
 def _event_term_text(days: int, target_today: bool, lang: str) -> str:
-    ru = str(lang or "en").strip().lower() == "ru"
+    ru = normalize_lang(lang) == "ru"
     if days < 0:
         return "ПРОШЛО" if ru else "PASSED"
     if days == 0 and target_today:
@@ -481,24 +498,26 @@ def _event_term_text(days: int, target_today: bool, lang: str) -> str:
     return plural_days(days, lang)
 
 
+def event_term_x(mask_width: int) -> int:
+    """Centred x inside the 48 px term box; wider terms start at the box left edge."""
+    if mask_width <= EVENT_TERM_W:
+        return EVENT_TERM_X0 + (EVENT_TERM_W - mask_width) // 2
+    return EVENT_TERM_X0
+
+
 def _event_days_compose(event: dict, cfg: dict, mask: Image.Image, x: int) -> Image.Image:
     img = Image.new("RGB", (W, H), BLACK)
     accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
     ic = _icon_14(event.get("icon") or "gift", accent)
-    img.paste(ic, (1, 1), ic)
-    kfonts.paste_strip(img, mask, x, accent, clip_x0=EVENT_TERM_X0, clip_x1=W)
+    img.paste(ic, (EVENT_ICON_X, EVENT_ICON_Y), ic)
+    kfonts.paste_strip(img, mask, x, accent, clip_x0=EVENT_TERM_X0, clip_x1=W, y=EVENT_TEXT_Y)
     return img
 
 
 def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = False, lang: str = "en") -> Image.Image:
     txt = _event_term_text(days, target_today, lang)
     mask = event_text_mask(cfg, txt)
-    if mask.width <= EVENT_TERM_W:
-        x = EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2
-    else:
-        # Wider than the 48 px box: keep the same font/strike and left-align (the GIF
-        # variant scrolls it horizontally via _event_days_frames).
-        x = EVENT_TERM_X0
+    x = event_term_x(mask.width)
     return _event_days_compose(event, cfg, mask, x)
 
 
@@ -541,7 +560,7 @@ def _event_days_timed_frames(event: dict, cfg: dict, days: int, target_today: bo
     if mask.width <= EVENT_TERM_W:
         dur = screen_s
         n = max(1, int(round(dur * 1000 / EVENT_FRAME_MS)))
-        frame = _event_days_compose(event, cfg, mask, EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2)
+        frame = _event_days_compose(event, cfg, mask, event_term_x(mask.width))
         return [frame] * n, [EVENT_FRAME_MS] * n, dur
     scroll_s = (EVENT_TERM_W + mask.width + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
     dur = max(screen_s, scroll_s)
@@ -569,7 +588,7 @@ def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = F
     mask = event_text_mask(cfg, txt)
     n = max(1, int(count_frames))
     if mask.width <= EVENT_TERM_W:
-        frame = _event_days_compose(event, cfg, mask, EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2)
+        frame = _event_days_compose(event, cfg, mask, event_term_x(mask.width))
         return [frame] * n
     frames, _delays, _dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
     if n == 1:
@@ -604,7 +623,7 @@ def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.
     img = Image.new("RGB", (W, H), BLACK)
     accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
     ic = _icon_14(event.get("icon") or "gift", accent)
-    img.paste(ic, (1, 1), ic)
+    img.paste(ic, (EVENT_ICON_X, EVENT_ICON_Y), ic)
 
     hh = rem_sec // 3600
     mm = (rem_sec % 3600) // 60
@@ -619,8 +638,8 @@ def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.
     mask = kfonts.render_compact_strip_mask(
         hms, size=EVENT_COUNTDOWN_SIZE, font_key=key, panel_h=H, gap=EVENT_COUNTDOWN_GAP,
     )
-    x = EVENT_TERM_X0 + max(0, (EVENT_TERM_W - mask.width) // 2)
-    kfonts.paste_strip(img, mask, x, col, clip_x0=EVENT_TERM_X0, clip_x1=W)
+    x = event_term_x(mask.width)
+    kfonts.paste_strip(img, mask, x, col, clip_x0=EVENT_TERM_X0, clip_x1=W, y=EVENT_TEXT_Y)
     return img
 
 
@@ -710,7 +729,7 @@ def _draw_sparkles_around_text(im: Image.Image, t_sec: float, mask: Image.Image,
         # Keep a 2 px clear halo around every lit character pixel so text stays 100% readable.
         blocked = False
         for dy in range(-2, 3):
-            yy = sy + dy
+            yy = sy + dy - EVENT_TEXT_Y
             if 0 <= yy < mh:
                 for dx in range(-2, 3):
                     xx = sx + dx - x_text
@@ -791,7 +810,7 @@ def _event_title_timed_frames(event: dict, cfg: dict) -> tuple[list[Image.Image]
         dur = float(normalize_event_screen_s(cfg.get("duration")))
         n = max(1, int(round(dur * 1000 / EVENT_FRAME_MS)))
         im = Image.new("RGB", (W, H), BLACK)
-        kfonts.paste_strip(im, mask, (W - tw) // 2, accent)
+        kfonts.paste_strip(im, mask, (W - tw) // 2, accent, y=EVENT_TEXT_Y)
         return [im] * n, [EVENT_FRAME_MS] * n, n * EVENT_FRAME_MS / 1000.0
     dur = (W + tw + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
     base_ms = EVENT_COUNT_STEP_MS
@@ -801,7 +820,7 @@ def _event_title_timed_frames(event: dict, cfg: dict) -> tuple[list[Image.Image]
         # 1 px per 50 ms = 20 px/s; starts 2 px off the right edge, ends 2 px off the left.
         x = W + 2 - i
         im = Image.new("RGB", (W, H), BLACK)
-        kfonts.paste_strip(im, mask, x, accent)
+        kfonts.paste_strip(im, mask, x, accent, y=EVENT_TEXT_Y)
         frames.append(im)
     return frames, [base_ms] * n, sum([base_ms] * n) / 1000.0
 
@@ -821,13 +840,13 @@ def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True,
         "interval_ms": EVENT_FRAME_MS,
         "total_s": total_s,
         "title_s": dur,
-        "label": f"событие «{event.get('name') or ''}»" if str(lang or "en").strip().lower() == "ru" else f"event “{event.get('name') or ''}”",
+        "label": f"событие «{event.get('name') or ''}»" if normalize_lang(lang) == "ru" else f"event “{event.get('name') or ''}”",
     }
 
 
 def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dict:
     """Салют 1 (event arrived!): full-screen fireworks bursts <-> crisp event title with sparkles."""
-    ru = str(lang or "en").strip().lower() == "ru"
+    ru = normalize_lang(lang) == "ru"
     accent = _rgb(event.get("color") or cfg.get("color"), (255, 210, 60))
     title = (event.get("name") or "").strip() or ("Праздник!" if ru else "Holiday!")
     iv = EVENT_FIREWORK_MS
@@ -845,7 +864,7 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
         n_txt = 44
         for i in range(n_txt):
             im = Image.new("RGB", (W, H), BLACK)
-            kfonts.paste_strip(im, title_mask, x_txt, accent)
+            kfonts.paste_strip(im, title_mask, x_txt, accent, y=EVENT_TEXT_Y)
             _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_txt)
             frames.append(im)
     else:
@@ -856,7 +875,7 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
             frac = i / float(max(1, n_txt - 1))
             x_left = int(round(W + 2 - total_travel * frac))
             im = Image.new("RGB", (W, H), BLACK)
-            kfonts.paste_strip(im, title_mask, x_left, accent)
+            kfonts.paste_strip(im, title_mask, x_left, accent, y=EVENT_TEXT_Y)
             _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_left)
             frames.append(im)
 
@@ -898,7 +917,7 @@ def render_event_title_frame(event: dict, cfg: dict) -> Image.Image:
     title = event.get("name") or ""
     mask = event_title_mask(cfg, title)
     im = Image.new("RGB", (W, H), BLACK)
-    kfonts.paste_strip(im, mask, (W - mask.width) // 2, accent)
+    kfonts.paste_strip(im, mask, (W - mask.width) // 2, accent, y=EVENT_TEXT_Y)
     return im
 
 
@@ -909,7 +928,7 @@ def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Im
 
 def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False, lang: str = "en") -> dict:
     now = now or datetime.now()
-    ru = str(lang or "en").strip().lower() == "ru"
+    ru = normalize_lang(lang) == "ru"
     phase, val = event_phase(event, now)
     if phase == "celebrate":
         return build_event_celebrate_media(event, cfg, lang)
