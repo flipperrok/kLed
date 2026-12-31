@@ -5,7 +5,7 @@ the configured timezone from ``settings.json`` — zero external API calls, work
 
 Builds a seamless 3-screen animated 64x16 GIF (~13.4 s loop @ 140 ms):
   1) Sunrise & Sunset (animated horizon sun + ↑ HH:MM / ↓ HH:MM);
-  2) Daylight duration & daily gain/loss (sun-arc icon + HHч MMм / +N мин or +N сек);
+  2) Daylight duration & daily gain/loss (sun-arc icon + compact 5ч58м / +3м or +45с in 5x6 telemetry);
   3) 12x12 spherical pixel Moon with twinkling stars + illumination % & phase label.
 """
 from __future__ import annotations
@@ -61,6 +61,7 @@ TINY_5X6: dict[str, list[str]] = {
     ".": ["00", "00", "00", "00", "11", "11"],
     "+": ["00000", "00100", "00100", "11111", "00100", "00100"],
     "-": ["00000", "00000", "00000", "11111", "00000", "00000"],
+    "−": ["00000", "00000", "00000", "11111", "00000", "00000"],
     "—": ["00000", "00000", "00000", "11111", "00000", "00000"],
     "%": ["11001", "11010", "00100", "01011", "10011", "00000"],
     "↑": ["00100", "01110", "10101", "00100", "00100", "00100"],
@@ -354,6 +355,41 @@ def moon_icon_png(phase: float, scale: int = 6) -> bytes:
     return buf.getvalue()
 
 
+def format_day_compact(day_s: int, lang: str = "en", polar: Optional[str] = None) -> str:
+    """Compact 5x6 daylight duration label that always fits the panel (no scrolling).
+
+    RU: «5ч58м», «58м» for sub-hour days, «24ч00м»/«00ч00м» for polar day/night.
+    EN: «5h58m», «58m», «24h00m»/«00h00m».
+    """
+    ru = str(lang or "en").strip().lower() == "ru"
+    if polar == "polar_day":
+        return "24ч00м" if ru else "24h00m"
+    if polar == "polar_night":
+        return "00ч00м" if ru else "00h00m"
+    dh = int(day_s) // 3600
+    dm = (int(day_s) % 3600) // 60
+    if ru:
+        return f"{dh}ч{dm:02d}м" if dh else f"{dm}м"
+    return f"{dh}h{dm:02d}m" if dh else f"{dm}m"
+
+
+def format_delta_compact(delta_s: int, lang: str = "en") -> str:
+    """Compact 5x6 daily daylight change label that always fits the panel.
+
+    RU: «+3м», «−2м», «0м», seconds «+45с»/«−45с».
+    EN: «+3m», «-2m», «0m», seconds «+45s»/«-45s».
+    """
+    ru = str(lang or "en").strip().lower() == "ru"
+    if int(delta_s) == 0:
+        return "0м" if ru else "0m"
+    sign = "+" if int(delta_s) > 0 else ("−" if ru else "-")
+    ad = abs(int(delta_s))
+    if ad < 60:
+        return f"{sign}{ad}с" if ru else f"{sign}{ad}s"
+    dmin = int(round(ad / 60.0))
+    return f"{sign}{dmin}м" if ru else f"{sign}{dmin}m"
+
+
 def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[datetime] = None, lang: str = "en") -> dict:
     ru = str(lang or "en").strip().lower() == "ru"
     try:
@@ -371,30 +407,8 @@ def get_summary(city: dict, tz_name: str = "Europe/Moscow", now: Optional[dateti
 
     day_s = int(round(sun_today["day_s"]))
     delta_s = int(round(sun_today["day_s"] - sun_prev["day_s"]))
-    dh = day_s // 3600
-    dm = (day_s % 3600) // 60
-
-    if sun_today["polar"] == "polar_day":
-        day_str, panel_day = ("Полярный день", "Полярный день") if ru else ("Polar day", "Polar day")
-    elif sun_today["polar"] == "polar_night":
-        day_str, panel_day = ("Полярная ночь", "Полярная ночь") if ru else ("Polar night", "Polar night")
-    else:
-        if ru:
-            day_str, panel_day = f"{dh} ч {dm:02d} мин", f"{dh} ч {dm:02d} мин"
-        else:
-            day_str, panel_day = f"{dh} h {dm:02d} min", f"{dh} h {dm:02d} min"
-
-    sign = "+" if delta_s >= 0 else "-"
-    ad = abs(delta_s)
-    if ad == 0:
-        delta_str, panel_delta = ("0 сек", "0 сек") if ru else ("0 sec", "0 sec")
-    elif ad < 60:
-        delta_str = f"{sign}{ad} сек" if ru else f"{sign}{ad} sec"
-        panel_delta = delta_str
-    else:
-        dmin = int(round(ad / 60.0))
-        delta_str = f"{sign}{dmin} мин" if ru else f"{sign}{dmin} min"
-        panel_delta = delta_str
+    day_str = panel_day = format_day_compact(day_s, lang, sun_today["polar"])
+    delta_str = panel_delta = format_delta_compact(delta_s, lang)
 
     moon = compute_moon(now_local, lang)
     return {
@@ -447,7 +461,7 @@ def _screen_sun_times(summary: dict, step: int) -> Image.Image:
 
 
 def _screen_daylight(summary: dict, step: int) -> Image.Image:
-    """Screen 2: Sun-arc daylight icon + Day length (07ч01м) & daily delta (+3 мин)."""
+    """Screen 2: Sun-arc daylight icon + compact day length (5ч58м) & delta (+3м)."""
     im = Image.new("RGB", (W, H), BLACK)
     px = im.load()
     d = ImageDraw.Draw(im)

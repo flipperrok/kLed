@@ -160,13 +160,31 @@ class CanonicalFontFaceTest(unittest.TestCase):
         clocks._draw_tabular(pomo, "25:00", 16, 3, (255, 69, 58), colon_pad=3)
         self.assertEqual(status_presets.render_timer_page(1500, "ff453a").tobytes(), pomo.tobytes())
 
-    def test_weather_temperature_uses_canonical_16px_mask(self):
+    def test_weather_temperature_uses_compact_14px_canonical_face(self):
+        # Weather keeps the v0.17.3 compact 14 px temperature / 12 px range strikes
+        # of TerminusPixel16-Bold and is centred without scrolling.
         img = Image.new("RGB", (64, 16), (0, 0, 0))
         img.paste(weather.weather_icon("snow", 0), (0, 0))
-        mask = kfonts.render_strip_mask("-12°", size=16, font_key="pixel", panel_h=16)
-        x = weather.WEATHER_TEXT_X0 + (weather.WEATHER_TEXT_W - mask.width) // 2
-        kfonts.paste_strip(img, mask, x, (255, 255, 255), clip_x0=weather.WEATHER_TEXT_X0, clip_x1=63)
-        self.assertEqual(weather._render_frame("snow", 0, temp_text="-12°").tobytes(), img.tobytes())
+        px = img.load()
+        text = "-12°"
+        glyphs, _, _ = weather._crop_1bit_glyphs(text, 14)
+        _, d_top, d_bot = weather._crop_1bit_glyphs("0", 14)
+        origin_y = (16 - (d_bot - d_top)) // 2 - d_top
+        tw = sum(len(rows[0]) for rows, _ in glyphs) + max(0, len(glyphs) - 1)
+        x = 18 + max(0, (45 - tw) // 2)
+        for rows, ctop in glyphs:
+            gw = len(rows[0])
+            for ry, row in enumerate(rows):
+                dy = origin_y + ctop + ry
+                if 0 <= dy < 16:
+                    for rx, bit in enumerate(row):
+                        if bit and 17 <= x + rx < 63:
+                            px[x + rx, dy] = (255, 255, 255)
+            x += gw + 1
+        self.assertEqual(weather._render_frame("snow", 0, temp_text=text).tobytes(), img.tobytes())
+        # Unlike the 16 px system strike, the compact weather temperature is smaller.
+        m16 = kfonts.render_strip_mask(text, size=16, font_key="pixel", panel_h=16)
+        self.assertGreater(m16.width, tw)
 
     def test_reminder_text_uses_canonical_16px_mask(self):
         item = {"text": "1 день", "color": "ffb020"}

@@ -127,7 +127,7 @@
   "с процентом освещённости. Также доступна шагом «Астрономия» во вкладке": "with illumination percentage. Also available as the “Astronomy” step in",
   "«Плейлист»": "“Playlist”",
   "↑ ЧЧ:ММ / ↓ ЧЧ:ММ": "↑ HH:MM / ↓ HH:MM",
-  "07ч01м / +3 мин": "07h01m / +3 min",
+  "5ч58м / +3м": "5h58m / +3m",
   "Экология, УФ и магнитный фон": "Ecology, UV & magnetic field",
   "Чистота воздуха (EAQI · PM2.5), УФ‑индекс и геомагнитные бури Kp · город из «Погоды»": "Air quality (EAQI · PM2.5), UV index and geomagnetic Kp storms · city from “Weather”",
   "Воздух (EAQI)": "Air (EAQI)",
