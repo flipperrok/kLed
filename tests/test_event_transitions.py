@@ -1,6 +1,7 @@
 """Regression tests for smooth transitions between event informers."""
 from __future__ import annotations
 
+import asyncio
 import io
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import httpx
 from PIL import Image
 
 from app import extras, main
@@ -147,9 +149,12 @@ class _FakeBridge:
     class BridgeError(Exception):
         pass
 
-    def __init__(self, clock: _FakeTime):
+    def __init__(self, clock: _FakeTime, image_delay: float = 0.18, gif_delay: float = 1.0):
         self.clock = clock
+        self.image_delay = image_delay
+        self.gif_delay = gif_delay
         self.calls: list[tuple[str, str, bytes]] = []
+        self.timeline: list[dict] = []
 
     async def status(self) -> dict:
         return {"connected": True, "model": {"width": W, "height": H}}
@@ -157,8 +162,11 @@ class _FakeBridge:
     async def call(self, method: str, path: str, **kw) -> dict:
         upload = kw.get("files", {}).get("file")
         data = upload[1] if upload else b""
-        self.calls.append((path, upload[0] if upload else "", data))
-        self.clock.t += 0.18 if path == "/image" else 1.0
+        name = upload[0] if upload else ""
+        t0 = self.clock.t
+        self.calls.append((path, name, data))
+        self.clock.t += self.image_delay if path == "/image" else self.gif_delay
+        self.timeline.append({"path": path, "name": name, "start": t0, "end": self.clock.t, "data": data})
         return {"ok": True}
 
 
@@ -206,6 +214,274 @@ class EventFlowRotationTest(unittest.IsolatedAsyncioTestCase):
                     colors = [c for c in (_dominant_nonblack(fr) for fr in frames) if c]
                     self.assertTrue(colors)
                     self.assertTrue(all(c[2] > c[0] for c in colors), "New Year title must be blue")
+            finally:
+                extras.DATA_DIR, extras.EVENTS_FILE = old_data_dir, old_events_file
+
+
+CUR = {
+    "id": "e1", "name": "НГ", "date": "2026-01-01", "time": "00:00",
+    "icon": "tree", "color": "30d0ff", "yearly": False,
+}
+NEXT_SHORT = {
+    "id": "e2", "name": "Отпуск", "date": "2026-01-01", "time": "12:00",
+    "icon": "case", "color": "ff4040", "yearly": False,
+}
+NEXT_LONG = {
+    "id": "e2", "name": "Долгий праздник", "date": "2026-01-01", "time": "12:00",
+    "icon": "star", "color": "ff4040", "yearly": False,
+}
+XMAS_DAYS = dict(XMAS, date="2026-01-07", time="00:00")
+
+
+class _Scenario:
+    """Drives main._push_events with a fake wall clock and fake BLE bridge."""
+
+    def __init__(self, tmp: str, items: list[dict], base_now: datetime,
+                 image_delay: float = 0.2, gif_delay: float = 0.2):
+        self.tmp = tmp
+        self.items = items
+        self.base_now = base_now
+        self.clock = _FakeTime()
+        self.bridge = _FakeBridge(self.clock, image_delay=image_delay, gif_delay=gif_delay)
+        self.patchers = []
+
+    async def __aenter__(self):
+        self.old_data_dir, self.old_events_file = extras.DATA_DIR, extras.EVENTS_FILE
+        extras.DATA_DIR = Path(self.tmp)
+        extras.EVENTS_FILE = Path(self.tmp) / "events.json"
+        main._event_media_cache.clear()
+        main._event_gif_upload_s = 0.0
+        main._event_img_upload_s = 0.0
+        main._event_prefetch_task = None
+        main._event_prefetch_key = ""
+        main._event_cd_lead = 0.18
+        extras.save_events({
+            "active": True, "font": "pixel", "color": "ffb020", "duration": 5, "idx": 0,
+            "sub_stage": "title", "shown_at": 0.0, "cd_ticks": 0, "last_cd_val": -1,
+            "last_key": "", "last_attempt": 0, "items": [dict(e) for e in self.items],
+        })
+        fake_clock = mock.Mock()
+        fake_clock.time.side_effect = self.clock.time
+        fake_clock.perf_counter.side_effect = self.clock.perf_counter
+        for target, attr in (
+            (mock.patch.object(main, "time", fake_clock), "time"),
+            (mock.patch.object(main, "_now_local",
+                               lambda: self.base_now + timedelta(seconds=self.clock.t - 1000.0)), "now"),
+            (mock.patch.object(main, "_ui_lang", lambda *a: "ru"), "lang"),
+            (mock.patch.object(main, "_splash_active", lambda: False), "splash"),
+            (mock.patch.object(main, "bridge", self.bridge), "bridge"),
+            (mock.patch.object(main, "_event_last_yearly_sync", 0.0), "sync"),
+        ):
+            target.start()
+            self.patchers.append(target)
+        return self
+
+    async def __aexit__(self, *exc):
+        task = main._event_prefetch_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001
+                pass
+        main._event_prefetch_task = None
+        main._event_prefetch_key = ""
+        main._event_media_cache.clear()
+        for p in reversed(self.patchers):
+            p.stop()
+        extras.DATA_DIR, extras.EVENTS_FILE = self.old_data_dir, self.old_events_file
+
+    async def tick_until(self, pred, max_ticks: int = 1200) -> bool:
+        for _ in range(max_ticks):
+            await main._push_events()
+            if pred(extras.load_events()):
+                return True
+            self.clock.t += 0.05
+        return False
+
+
+def _countdown_boundary(timeline: list[dict]) -> tuple[dict, dict, list[dict]]:
+    """Return (last countdown frame, first next-event media call, calls after it)."""
+    first_cd = next(i for i, c in enumerate(timeline) if c["name"] == "event_cd.png")
+    j = next(i for i in range(first_cd + 1, len(timeline)) if timeline[i]["name"] != "event_cd.png")
+    return timeline[j - 1], timeline[j], timeline[j:]
+
+
+class EventSeamlessTransitionTest(unittest.IsolatedAsyncioTestCase):
+    def assertSeamless(self, last_cd: dict, first_next: dict, where: str = ""):
+        # The final HH:MM:SS frame normally lives exactly one second. The extra gap before
+        # the next informer appears must be small (no ~2 s freeze) and it must not be cut early.
+        display = first_next["end"] - last_cd["end"]
+        extra_gap = display - 1.0
+        self.assertGreaterEqual(extra_gap, -0.30, f"{where}: last countdown second cut short ({display:.3f}s)")
+        self.assertLessEqual(extra_gap, 0.30, f"{where}: pause before next event ({display:.3f}s)")
+        self.assertLess(first_next["end"] - last_cd["end"], 1.35, where)
+
+    async def test_countdown_rotation_to_short_title_png_is_seamless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(tmp, [CUR, NEXT_SHORT], datetime(2025, 12, 31, 13, 0)) as sc:
+                ok = await sc.tick_until(
+                    lambda st: st.get("idx") == 1 and st.get("sub_stage") == "title")
+                self.assertTrue(ok, "rotation to next short title did not happen")
+                last_cd, first_next, after = _countdown_boundary(sc.bridge.timeline)
+                self.assertEqual(first_next["path"], "/image")
+                self.assertEqual(first_next["name"], "event_title.png")
+                self.assertSeamless(last_cd, first_next, "short title PNG")
+                # Current title (short) was PNG too: no GIF should be needed in this rotation.
+                self.assertFalse(any(c["path"] == "/gif" for c in sc.bridge.timeline))
+                # The PNG bytes are the prefetched title of the NEW event (Отпуск), not the old one.
+                png = Image.open(io.BytesIO(first_next["data"])).convert("RGB")
+                expected = extras.render_event_title_frame(NEXT_SHORT, CFG)
+                self.assertTrue(_same(png, expected))
+                # Continue into the new event's live countdown (title -> count).
+                self.assertTrue(await sc.tick_until(
+                    lambda st: st.get("idx") == 1 and st.get("sub_stage") == "count"))
+                st = extras.load_events()
+                self.assertTrue(str(st.get("last_key", "")).startswith("cd:1:e2:"))
+                self.assertTrue(any(c["name"] == "event_cd.png" for c in sc.bridge.timeline[sc.bridge.timeline.index(first_next):]))
+
+    async def test_prefetch_cache_avoids_render_at_switch_and_key_tracks_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(tmp, [CUR, NEXT_SHORT], datetime(2025, 12, 31, 13, 0)) as sc:
+                self.assertTrue(await sc.tick_until(
+                    lambda st: st.get("idx") == 0 and st.get("sub_stage") == "count"
+                    and int(st.get("cd_ticks") or 0) >= 5))
+                task = main._event_prefetch_task
+                if task is not None and not task.done():
+                    await asyncio.shield(task)
+                st = extras.load_events()
+                items = extras.sorted_events(st["items"], main._now_local())
+                spec = main._event_media_spec(st, items, 0, main._now_local(), "ru")
+                key = main._event_spec_cache_key(spec)
+                self.assertIn(key, main._event_media_cache, "next event media must be prefetched")
+                # Cache key must change with every visual/config input.
+                changed = [
+                    dict(spec, cfg=dict(spec["cfg"], color="00ff00")),
+                    dict(spec, cfg=dict(spec["cfg"], font="pixel_thin")),
+                    dict(spec, cfg=dict(spec["cfg"], duration=10)),
+                    dict(spec, lang="en"),
+                    dict(spec, ev=dict(spec["ev"], name="Другое")),
+                    dict(spec, ev=dict(spec["ev"], color="ffffff")),
+                ]
+                for variant in changed:
+                    self.assertNotEqual(main._event_spec_cache_key(variant), key)
+                # At the switch no rendering/building is allowed: ready bytes come from cache.
+                with mock.patch.object(main, "_build_event_media_sync",
+                                       side_effect=AssertionError("rendered at switch")):
+                    self.assertTrue(await sc.tick_until(
+                        lambda st2: st2.get("idx") == 1 and st2.get("sub_stage") == "title"))
+                last_cd, first_next, _ = _countdown_boundary(sc.bridge.timeline)
+                self.assertSeamless(last_cd, first_next, "cache hit at switch")
+
+    async def test_countdown_rotation_to_long_scroll_title_gif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(tmp, [CUR, NEXT_LONG], datetime(2025, 12, 31, 13, 0)) as sc:
+                self.assertTrue(await sc.tick_until(
+                    lambda st: st.get("idx") == 1 and st.get("sub_stage") == "title"))
+                last_cd, first_next, after = _countdown_boundary(sc.bridge.timeline)
+                self.assertSeamless(last_cd, first_next, "long scroll GIF")
+                # The first GIF upload is bridged by a first-frame PNG; the scroll GIF itself
+                # must be built for the NEW long title with a proper hold tail.
+                gif_call = next(c for c in after if c["path"] == "/gif" and c["name"] == "event_title.gif")
+                frames, delays = _gif_frames(gif_call["data"])
+                self.assertLessEqual(len(gif_call["data"]), 25500)
+                self.assertGreater(len({fr.tobytes() for fr in frames[:-2]}), 1, "title must scroll")
+                self.assertGreaterEqual(sum(delays[-2:]), extras.EVENT_LIVE_HOLD_MS)
+                self.assertTrue(_same(frames[-1], frames[-3]))
+                # If a first-frame PNG preceded the GIF, it must equal GIF frame 0.
+                if first_next["name"] == "event_first.png":
+                    first_png = Image.open(io.BytesIO(first_next["data"])).convert("RGB")
+                    self.assertTrue(_same(first_png, frames[0]))
+                # Title must run for the NEW title's full duration (long scroll > old 5 s), then count.
+                shown_at = float(extras.load_events().get("shown_at") or 0.0)
+                switched_at = None
+                for _ in range(1200):
+                    await main._push_events()
+                    st = extras.load_events()
+                    if st.get("idx") == 1 and st.get("sub_stage") == "count":
+                        switched_at = sc.clock.t
+                        break
+                    sc.clock.t += 0.05
+                self.assertIsNotNone(switched_at, "new countdown never started")
+                self.assertGreaterEqual(
+                    switched_at - shown_at,
+                    extras.event_title_duration(NEXT_LONG, CFG) - 0.25,
+                    "title_scrolls/title_s must be computed for the NEW event")
+
+    async def test_countdown_rotation_to_days_gif_with_ble_delay(self):
+        base_now = datetime(2025, 12, 31, 13, 0)
+        days_expected = extras.event_phase(XMAS_DAYS, base_now)[1]
+        for image_delay, gif_delay in ((0.1, 0.1), (0.3, 0.3), (0.5, 0.5), (0.18, 1.0)):
+            with self.subTest(image_delay=image_delay, gif_delay=gif_delay):
+                with tempfile.TemporaryDirectory() as tmp:
+                    async with _Scenario(tmp, [CUR, XMAS_DAYS], base_now,
+                                         image_delay=image_delay, gif_delay=gif_delay) as sc:
+                        self.assertTrue(await sc.tick_until(
+                            lambda st: st.get("idx") == 1 and st.get("sub_stage") == "days"))
+                        last_cd, first_next, after = _countdown_boundary(sc.bridge.timeline)
+                        self.assertSeamless(last_cd, first_next, "days GIF")
+                        # The current countdown went title PNG -> 5 per-second PNGs -> next days GIF.
+                        before = sc.bridge.timeline[:sc.bridge.timeline.index(last_cd) + 1]
+                        self.assertEqual(sum(1 for c in before if c["name"] == "event_cd.png"), 5)
+                        self.assertGreaterEqual(len([c for c in before if c["name"] == "event_title.png"]), 1)
+                        gif_call = next(c for c in after if c["path"] == "/gif" and c["name"] == "event.gif")
+                        frames, delays = _gif_frames(gif_call["data"])
+                        self.assertLessEqual(len(gif_call["data"]), 25500)
+                        self.assertTrue(_same(frames[-1], extras._event_days_frame(
+                            XMAS_DAYS, CFG, days_expected, False, "ru")))
+                        self.assertGreaterEqual(
+                            sum(d for d in delays if d > 200), extras.EVENT_ROTATE_HOLD_MS)
+                        color = _dominant_nonblack(frames[-1])
+                        self.assertIsNotNone(color)
+                        self.assertGreater(color[0], color[2], "Christmas frame must stay red")
+                        st = extras.load_events()
+                        self.assertTrue(str(st.get("last_key", "")).startswith("1|True|"))
+                        self.assertEqual(st.get("idx"), 1)
+
+    async def test_events_api_and_preview_real_flow(self):
+        base_now = datetime(2025, 12, 31, 12, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data_dir, old_events_file = extras.DATA_DIR, extras.EVENTS_FILE
+            extras.DATA_DIR = Path(tmp)
+            extras.EVENTS_FILE = Path(tmp) / "events.json"
+            try:
+                extras.save_events({"active": True, "font": "pixel", "color": "ffb020", "duration": 5, "items": []})
+                with mock.patch.object(main, "_now_local", lambda: base_now):
+                    transport = httpx.ASGITransport(app=main.app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        r = await client.put("/api/events", json={
+                            "font": "pixel", "color": "ffb020", "duration": 5,
+                            "items": [NY, XMAS],
+                        })
+                        self.assertEqual(r.status_code, 200)
+                        r = await client.get("/api/events")
+                        self.assertEqual(r.status_code, 200)
+                        data = r.json()
+                        self.assertTrue(data["active"])
+                        phases = [(it["id"], it["phase"]) for it in data["state"]["items"]]
+                        self.assertEqual(phases, [("e1", "countdown"), ("e2", "days")])
+                        self.assertAlmostEqual(data["state"]["items"][0]["seconds_left"], 12 * 3600, delta=2)
+                        self.assertEqual(data["state"]["items"][1]["days"], 6)
+
+                        r0 = await client.get("/api/events/preview", params={"index": 0, "lang": "ru"})
+                        self.assertEqual(r0.status_code, 200)
+                        self.assertEqual(r0.headers["content-type"], "image/gif")
+                        frames0, _ = _gif_frames(r0.content)
+                        self.assertLessEqual(len(r0.content), 25500)
+                        val0 = extras.event_phase(dict(NY, id="e1"), base_now)[1]
+                        self.assertEqual(frames0[-1].tobytes(), extras.render_event_countdown_frame(
+                            dict(NY, id="e1"), dict(CFG), val0 - 4).tobytes())
+
+                        r1 = await client.get("/api/events/preview", params={"index": 1, "lang": "ru"})
+                        self.assertEqual(r1.status_code, 200)
+                        frames1, delays1 = _gif_frames(r1.content)
+                        self.assertTrue(_same(frames1[-1], extras._event_days_frame(
+                            XMAS, CFG, 6, False, "ru")))
+                        # Preview is a single-event loop (no rotation hold frames).
+                        self.assertTrue(all(d <= 200 for d in delays1))
+                        color = _dominant_nonblack(frames1[-1])
+                        self.assertIsNotNone(color)
+                        self.assertGreater(color[0], color[2])
             finally:
                 extras.DATA_DIR, extras.EVENTS_FILE = old_data_dir, old_events_file
 
