@@ -653,18 +653,26 @@ class GatewayPanelClient:
     _IMG_NAMES = _IMG_SLOTS
 
     async def show_png(self, png: bytes, name: Optional[str] = None) -> None:
+        global _active_img_name, _active_gif_name
         if not name:
             name = _next_img_slot()
         show_pl = P.show_img_payload(name)
         sent = await self.upload(name, png, after_cmd=P.Cmd.SHOW_IMG, after_payload=show_pl)
         if not sent:
             await self._send_cmd(P.Cmd.SHOW_IMG, show_pl)
+        _active_img_name = name
+        _active_gif_name = ""
+        _img_staged_at.pop(name, None)
 
     async def show_gif(self, gif: bytes, speed: int = 600, name: Optional[str] = None) -> None:
+        global _active_img_name, _active_gif_name
         if not name:
             name = _next_gif_slot()
         await self.upload(name, gif)
         await self._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+        _active_gif_name = name
+        _active_img_name = ""
+        _gif_staged_at.pop(name, None)
 
     async def show_text(self, glyphs, style: P.TextStyle = P.TextStyle(), name: Optional[str] = None) -> None:
         props = self.properties
@@ -1012,9 +1020,15 @@ async def text(req: TextReq):
                 once=req.once,
             )
             if mkind == "png":
-                await pj.show_png(payload)
+                name = _next_img_slot()
+                await pj.show_png(payload, name=name)
+                globals()["_active_img_name"] = name
+                globals()["_active_gif_name"] = ""
             else:
-                await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED)
+                name = _next_gif_slot()
+                await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED, name=name)
+                globals()["_active_gif_name"] = name
+                globals()["_active_img_name"] = ""
             return total, mode, mkind, interval, n_frames, final_png
         # Only static short text uses native hardware text mode (perfectly still).
         style = P.TextStyle(color=color, rainbow=None, speed=0, font_mode=0)
@@ -1056,9 +1070,15 @@ async def text_fx(req: TextFxReq):
             once=req.once,
         )
         if mkind == "png":
-            await pj.show_png(payload)
+            name = _next_img_slot()
+            await pj.show_png(payload, name=name)
+            globals()["_active_img_name"] = name
+            globals()["_active_gif_name"] = ""
         else:
-            await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED)
+            name = _next_gif_slot()
+            await pj.show_gif(payload, textfx.DEFAULT_GIF_SPEED, name=name)
+            globals()["_active_gif_name"] = name
+            globals()["_active_img_name"] = ""
         return mkind, interval, n_frames, final_png
 
     mkind, interval, n_frames, final_png = await panel.run(work)
@@ -1217,16 +1237,16 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(400, f"cannot read gif: {e}")
         name = _next_gif_slot()
-        await pj.upload(name, out)
-        acked = await _send_cmd_acked(pj, P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
-        if acked is False:
-            # One retry; if the first command did switch, the panel is already in GIF mode.
-            await asyncio.sleep(0.05)
+        show_gif_fn = getattr(pj, "show_gif", None)
+        if show_gif_fn is not None:
+            await show_gif_fn(out, speed, name=name)
+        else:
+            await pj.upload(name, out)
             await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
         _active_gif_name = name
         _active_img_name = ""
         _gif_staged_at.pop(name, None)
-        return {"name": name, "acked": acked}
+        return {"name": name}
 
     res = await panel.run(work)
     return {"ok": True, "speed": speed, **(res or {})}

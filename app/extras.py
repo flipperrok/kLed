@@ -828,14 +828,42 @@ def _encode_timed_gif(frames: list[Image.Image], delays: list[int], max_bytes: i
     return fs, ds, _encode_gif(fs, EVENT_FRAME_MS, n_colors=4, delays_ms=ds)
 
 
+def _merge_identical_timed(
+    frames: list[Image.Image],
+    delays: list[int],
+    max_delay_ms: int = 600_000,
+) -> tuple[list[Image.Image], list[int]]:
+    """RLE-merge consecutive identical frames while preserving exact total duration."""
+    if len(frames) <= 1:
+        return list(frames), list(delays)
+    out_f: list[Image.Image] = []
+    out_d: list[int] = []
+    prev_raw: Optional[bytes] = None
+    for fr, d in zip(frames, delays):
+        raw = fr.tobytes()
+        left = max(1, int(d))
+        if out_f and raw == prev_raw:
+            room = max(0, max_delay_ms - out_d[-1])
+            if room > 0:
+                add = min(left, room)
+                out_d[-1] += add
+                left -= add
+        while left > 0:
+            step = min(max_delay_ms, left)
+            out_f.append(fr)
+            out_d.append(step)
+            prev_raw = raw
+            left -= step
+    return out_f, out_d
+
+
 def _pack_timed_gif(base_frames: list[Image.Image], base_delays: list[int], hold_ms: int = 0,
                     max_bytes: int = 25500) -> tuple[list[Image.Image], list[int], bytes]:
-    """Encode logical frames and append an optional hold tail outside the size downsampling."""
+    """Encode logical frames (RLE-merging consecutive duplicates) and append optional hold tail."""
     last_err: tuple[list[Image.Image], list[int], bytes] | None = None
     for stride in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64):
         fs, ds = _subsample_timed(base_frames, base_delays, stride)
-        frames = list(fs)
-        delays = list(ds)
+        frames, delays = _merge_identical_timed(fs, ds)
         if hold_ms > 0:
             _append_event_hold(frames, delays, hold_ms)
         for colors in (16, 8, 4):
@@ -971,12 +999,16 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
             frames.append(im)
 
     gif = _encode_gif(frames, iv, n_colors=32)
+    if len(gif) > 12000 and len(frames) > 8:
+        frames = frames[::2]
+        iv = iv * 2
+        gif = _encode_gif(frames, iv, n_colors=16)
     if len(gif) > 25500 and len(frames) > 8:
         frames = frames[::2]
         iv = iv * 2
-        gif = _encode_gif(frames, iv, n_colors=32)
-    if len(gif) > 25500:
         gif = _encode_gif(frames, iv, n_colors=16)
+    if len(gif) > 25500:
+        gif = _encode_gif(frames, iv, n_colors=8)
     total_s = len(frames) * iv / 1000.0
     return {
         "gif": gif,
