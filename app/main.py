@@ -3594,16 +3594,29 @@ def _event_index(st: dict, now: float | None = None) -> int:
 
 
 def _event_total_s(event: dict, st: dict) -> float:
-    count_s = float(max(extras.EVENT_MIN_SCREEN_S, min(60, int(st.get("duration") or extras.EVENT_MIN_SCREEN_S))))
-    return count_s + extras.event_title_duration(event, st)
+    """Logical duration of one event cycle: title screen + countdown/days screen."""
+    screen_s = float(extras.normalize_event_screen_s(st.get("duration")))
+    title_s = extras.event_title_duration(event, st)
+    try:
+        phase, val = extras.event_phase(event, _now_local())
+    except Exception:  # noqa: BLE001
+        phase, val = "days", 0
+    if phase == "countdown":
+        return title_s + screen_s
+    if phase in ("days", "past"):
+        return title_s + extras.event_days_screen_duration(event, st, val, False, _ui_lang())
+    return max(title_s + screen_s, 14.5) if phase == "celebrate" else title_s + screen_s
 
 
-# ---- Events prefetch / seamless transition pipeline
-# The live countdown renders one small PNG per second. The next event's media (PNG title,
-# scrolling title GIF, days GIF, ...) is built in a worker thread while the current event is
-# still on screen, so the transition itself only uploads ready bytes instead of rendering and
-# uploading after the last countdown frame (which caused the last HH:MM:SS frame to freeze).
-_EVENT_MEDIA_CACHE_MAX = 8
+# ---- Events prefetch / strict screen FSM / seamless transition pipeline
+# Every event is a sequence of explicit screens:
+#   title (static PNG or full-exit scrolling GIF) -> count (N per-second PNGs)
+#   title -> days (icon + term GIF) -> next event title ...
+# Each screen has an exact logical duration. While it plays, the next screen's media is
+# rendered in a worker thread and cached; when the boundary approaches, the upload starts
+# by the measured BLE latency so the new frame lands right at the boundary. Per-second
+# countdown PNGs are tiny synchronous uploads and are never blocked by GIF building.
+_EVENT_MEDIA_CACHE_MAX = 12
 _event_media_cache: dict[str, dict] = {}
 _event_prefetch_task: asyncio.Task | None = None
 _event_prefetch_key: str = ""
@@ -3624,16 +3637,16 @@ def _record_event_upload(kind: str, dt: float) -> None:
 
 def _event_img_lead() -> float:
     if _event_img_upload_s > 0:
-        return max(0.03, min(0.6, _event_img_upload_s))
-    return _event_cd_lead
+        return max(0.03, min(2.0, _event_img_upload_s))
+    return max(0.0, min(2.0, _event_cd_lead))
 
 
 def _event_upload_lead(kind: str) -> float:
-    """How early to start uploading the next event so it appears on the boundary."""
+    """How early to start uploading the next screen so it lands on the boundary."""
     if kind in ("title_gif", "celebrate_gif", "days_gif"):
         if _event_gif_upload_s > 0:
             return max(0.05, min(1.5, _event_gif_upload_s))
-        # No measured GIF upload yet: the first frame is sent as a PNG (see below),
+        # No measured GIF upload yet: the first frame is sent as a small PNG fallback,
         # so the first visible frame uses the measured image lead-time.
         return _event_img_lead()
     return _event_img_lead()
@@ -3643,43 +3656,97 @@ def _event_cfg_snapshot(st: dict) -> dict:
     return {
         "font": st.get("font"),
         "color": st.get("color"),
-        "duration": st.get("duration"),
+        "duration": extras.normalize_event_screen_s(st.get("duration")),
     }
+
+
+def _event_title_last_key(st: dict, idx: int, ev: dict, phase: str) -> str:
+    prefix = "cdtitle" if phase == "countdown" else "title"
+    return f"{prefix}:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
+
+
+def _event_count_last_key(st: dict, idx: int, ev: dict, val: int) -> str:
+    return f"cd:{idx}:{ev['id']}:{int(val)}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
+
+
+def _event_days_last_key(st: dict, idx: int, ev: dict, val: int, multi: bool, lang: str) -> str:
+    return "|".join(str(x) for x in (
+        idx, multi, int(val), ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
+        ev.get("color"), st.get("font"), st.get("color"),
+        extras.normalize_event_screen_s(st.get("duration")), lang,
+    ))
+
+
+def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val: int,
+                       now_dt: datetime, lang: str, multi: bool) -> dict:
+    cfg = _event_cfg_snapshot(st)
+    scrolls = False
+    if stage == "title":
+        scrolls = extras.event_title_mask(cfg, ev.get("name") or "").width > extras.W
+        kind = "title_gif" if scrolls else "title_png"
+        sub = "title"
+        last_key = _event_title_last_key(st, idx, ev, phase)
+    elif stage == "count":
+        kind = "count_png"
+        sub = "count"
+        val = max(0, min(86399, int(val)))
+        last_key = _event_count_last_key(st, idx, ev, val)
+    elif stage == "days":
+        kind = "days_gif"
+        sub = "days"
+        scrolls = extras.event_days_scrolls(ev, cfg, int(val), False, lang)
+        last_key = _event_days_last_key(st, idx, ev, val, multi, lang)
+    elif stage == "celebrate":
+        kind = "celebrate_gif"
+        sub = "celebrate"
+        last_key = f"cel:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
+    else:
+        raise ValueError(f"unknown event screen stage: {stage}")
+    return {
+        "idx": idx, "ev": ev, "cfg": cfg, "lang": lang, "now_dt": now_dt,
+        "multi": multi, "phase": phase, "val": int(val), "kind": kind,
+        "sub_stage": sub, "stage": stage, "last_key": last_key, "scrolls": scrolls,
+    }
+
+
+def _event_next_target(st: dict, items: list[dict], idx: int, now_dt: datetime):
+    """Return (target_idx, target_stage, ev, phase, val) for the screen after the current one."""
+    if not items:
+        return None
+    idx = min(max(0, int(idx)), len(items) - 1)
+    stage = st.get("sub_stage") if st.get("sub_stage") in ("title", "count", "days", "celebrate") else "title"
+    cur = items[idx]
+    ph_cur, val_cur = extras.event_phase(cur, now_dt)
+    if stage == "title":
+        if ph_cur == "celebrate":
+            return idx, "celebrate", cur, ph_cur, val_cur
+        if ph_cur == "countdown":
+            return idx, "count", cur, ph_cur, val_cur
+        return idx, "days", cur, ph_cur, val_cur
+    if stage == "count":
+        if ph_cur == "celebrate":
+            return idx, "celebrate", cur, ph_cur, val_cur
+        nxt = (idx + 1) % len(items)
+    elif stage == "days":
+        if ph_cur == "celebrate":
+            return idx, "celebrate", cur, ph_cur, val_cur
+        nxt = (idx + 1) % len(items)
+    else:  # celebrate
+        if len(items) <= 1:
+            return None
+        nxt = (idx + 1) % len(items)
+    ev = items[nxt]
+    ph, val = extras.event_phase(ev, now_dt)
+    return nxt, ("celebrate" if ph == "celebrate" else "title"), ev, ph, val
 
 
 def _event_media_spec(st: dict, items: list[dict], idx: int, now_dt: datetime, lang: str) -> Optional[dict]:
-    """Describe the media the next rotation target needs (used for prefetch and switch)."""
-    if not items:
+    """Describe the media the next screen in the FSM needs (prefetch + switch share this)."""
+    target = _event_next_target(st, items, idx, now_dt)
+    if target is None:
         return None
-    target_idx = (idx + 1) % len(items)
-    ev = dict(items[target_idx])
-    phase, val = extras.event_phase(ev, now_dt)
-    multi = len(items) > 1
-    cfg = _event_cfg_snapshot(st)
-    scrolls = False
-    if phase == "countdown":
-        scrolls = extras.event_title_mask(cfg, ev.get("name") or "").width > extras.W
-        if val <= 60:
-            kind, sub = "count_png", "count"
-            key = f"cd:{target_idx}:{ev['id']}:{val}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
-        else:
-            kind = "title_gif" if scrolls else "title_png"
-            sub = "title"
-            key = f"cdtitle:{target_idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
-    elif phase == "celebrate":
-        kind, sub = "celebrate_gif", "celebrate"
-        key = f"cel:{target_idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
-    else:
-        kind, sub = "days_gif", "days"
-        key = "|".join(str(x) for x in (
-            target_idx, multi, val, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
-            ev.get("color"), st.get("font"), st.get("color"), st.get("duration"), lang,
-        ))
-    return {
-        "idx": target_idx, "ev": ev, "cfg": cfg, "lang": lang, "now_dt": now_dt,
-        "multi": multi, "phase": phase, "val": val, "kind": kind, "sub_stage": sub,
-        "last_key": key, "scrolls": scrolls,
-    }
+    tidx, stage, ev, phase, val = target
+    return _event_target_spec(st, ev, tidx, stage, phase, val, now_dt, lang, len(items) > 1)
 
 
 def _event_spec_cache_key(spec: dict) -> str:
@@ -3726,7 +3793,7 @@ def _build_event_media_sync(spec: dict) -> dict:
         png = extras._encode_png(extras.render_event_countdown_frame(ev, cfg, int(spec["val"])))
         return {"kind": kind, "path": "/image", "filename": "event_cd.png",
                 "mime": "image/png", "data": png, "params": {"fit": "stretch"}}
-    media = extras.build_event_media(ev, cfg, spec["now_dt"], spec["multi"], lang)
+    media = extras.build_event_days_screen_media(ev, cfg, int(spec["val"]), False, lang, hold_tail=True)
     return _gif_event_media(kind, "event.gif", media["gif"])
 
 
@@ -3745,10 +3812,8 @@ async def _event_prefetch_worker(key: str, spec: dict) -> None:
 
 
 async def _kick_event_prefetch(st: dict, items: list[dict], idx: int, now_dt: datetime) -> None:
-    """Start/keep the background build of the next rotation target ready."""
+    """Start/keep the background build of the next screen ready in cache."""
     global _event_prefetch_task, _event_prefetch_key
-    if len(items) <= 1:
-        return
     lang = _ui_lang()
     spec = _event_media_spec(st, items, idx, now_dt, lang)
     if spec is None:
@@ -3763,7 +3828,7 @@ async def _kick_event_prefetch(st: dict, items: list[dict], idx: int, now_dt: da
         task.cancel()
     _event_prefetch_key = key
     _event_prefetch_task = asyncio.create_task(_event_prefetch_worker(key, spec))
-    # Let the worker start its thread before the next await in the second ticker.
+    # Let the worker start its thread before the next await in the ticker.
     await asyncio.sleep(0)
 
 
@@ -3796,9 +3861,77 @@ async def _call_event_media(media: dict) -> float:
     return dt
 
 
-async def _event_transition_send(require_idx: Optional[int] = None) -> bool:
-    """Upload the prefetched next event and atomically switch the Events runtime state."""
-    global _event_prefetch_task, _event_prefetch_key
+async def _upload_event_spec(spec: dict, allow_fallback: bool = True) -> tuple[bool, float, bool]:
+    """Upload screen media; return (ok, first_frame_landed_at, used_first_png_fallback)."""
+    try:
+        media = await _get_event_transition_media(spec)
+        if (allow_fallback and media.get("path") == "/gif" and _event_gif_upload_s <= 0
+                and media.get("first_png")):
+            # First GIF upload of this process: show its first frame immediately as a
+            # small PNG so the new screen replaces the old one on time, then upload the
+            # prepared GIF for the full animation.
+            first = {
+                "kind": "title_png", "path": "/image", "filename": "event_first.png",
+                "mime": "image/png", "data": media["first_png"], "params": {"fit": "stretch"},
+            }
+            await _call_event_media(first)
+            first_land = time.time()
+            await _call_event_media(media)
+            return True, first_land, True
+        await _call_event_media(media)
+        return True, time.time(), False
+    except Exception:  # noqa: BLE001
+        return False, 0.0, False
+
+
+def _event_apply_screen(cur: dict, spec: dict, now_after: float) -> None:
+    cur["idx"] = spec["idx"]
+    cur["sub_stage"] = spec["sub_stage"]
+    cur["last_key"] = spec["last_key"]
+    cur["last_try_key"] = spec["last_key"]
+    cur["last_push"] = now_after
+    cur["shown_at"] = now_after
+    cur["last_attempt"] = now_after
+    cur["was_connected"] = True
+    cur["cd_next_at"] = 0.0
+    if spec["sub_stage"] == "count":
+        cur["cd_ticks"] = 1
+        cur["last_cd_val"] = int(spec["val"])
+        cur["stage_val"] = None
+    elif spec["sub_stage"] == "days":
+        cur["cd_ticks"] = 0
+        cur["last_cd_val"] = -1
+        cur["stage_val"] = int(spec["val"])
+    else:
+        cur["cd_ticks"] = 0
+        cur["last_cd_val"] = -1
+        cur["stage_val"] = None
+    extras.save_events(cur)
+
+
+async def _kick_prefetch_after_switch(cur: dict, lang: str) -> None:
+    """Start the background build of the next screen as soon as a screen becomes current."""
+    evs = cur.get("items") or []
+    if not evs:
+        return
+    now_dt = _now_local()
+    items = extras.sorted_events(evs, now_dt)
+    if not items:
+        return
+    idx = min(int(cur.get("idx") or 0), len(items) - 1)
+    stage = cur.get("sub_stage") if cur.get("sub_stage") in ("title", "count", "days", "celebrate") else "title"
+    dur = _event_screen_duration(cur, items[idx], idx, stage, now_dt, lang)
+    if dur is None:
+        return
+    shown = float(cur.get("shown_at") or 0.0)
+    target_dt = now_dt + timedelta(seconds=max(0.0, shown + float(dur) - time.time()))
+    items_t = extras.sorted_events(evs, target_dt)
+    await _kick_event_prefetch(cur, items_t, idx, target_dt)
+
+
+async def _event_transition_send(require_idx: Optional[int] = None,
+                                 target_dt: Optional[datetime] = None) -> bool:
+    """Upload the prefetched next screen and atomically switch the Events runtime state."""
     try:
         bst = await bridge.status()
     except bridge.BridgeError:
@@ -3809,62 +3942,144 @@ async def _event_transition_send(require_idx: Optional[int] = None) -> bool:
         st = extras.load_events()
         if not st.get("active"):
             return False
-        items = extras.sorted_events(st.get("items") or [], _now_local())
+        dt = target_dt or _now_local()
+        items = extras.sorted_events(st.get("items") or [], dt)
         if not items:
             return False
         idx = min(int(st.get("idx") or 0), len(items) - 1)
         if require_idx is not None and idx != require_idx:
             return False
         lang = _ui_lang()
-        spec = _event_media_spec(st, items, idx, _now_local(), lang)
+        spec = _event_media_spec(st, items, idx, dt, lang)
         if spec is None:
             return False
-        media = await _get_event_transition_media(spec)
-        try:
-            if (media.get("path") == "/gif" and _event_gif_upload_s <= 0
-                    and media.get("first_png")):
-                # First GIF upload of this process: show its first frame immediately as a
-                # PNG (small, fast) so the new informer replaces the last countdown second
-                # on time, then upload the prepared GIF for the full animation.
-                first = {
-                    "kind": "title_png", "path": "/image", "filename": "event_first.png",
-                    "mime": "image/png", "data": media["first_png"], "params": {"fit": "stretch"},
-                }
-                await _call_event_media(first)
-                await _call_event_media(media)
-            else:
-                await _call_event_media(media)
-        except Exception:  # noqa: BLE001
+        ok_up, first_land, used_fb = await _upload_event_spec(spec)
+        if not ok_up:
             return False
         now_after = time.time()
+        # A static "N days" first frame is the complete screen: its fallback PNG already
+        # shows that screen at the boundary, so the screen interval starts there instead
+        # of being stretched by the first GIF upload latency.
+        if used_fb and spec["kind"] == "days_gif" and not spec.get("scrolls"):
+            now_after = first_land
         cur = extras.load_events()
         if not cur.get("active"):
             return False
         # Drop a stale transition if the user/API changed the Events runtime during upload.
         if (int(cur.get("idx") or 0) != idx
+                or str(cur.get("sub_stage") or "") != str(st.get("sub_stage") or "")
                 or str(cur.get("last_key") or "") != str(st.get("last_key") or "")):
             return False
-        cur["idx"] = spec["idx"]
-        cur["sub_stage"] = spec["sub_stage"]
-        cur["last_key"] = spec["last_key"]
-        cur["last_push"] = now_after
-        cur["shown_at"] = now_after
+        _event_apply_screen(cur, spec, now_after)
+        await _kick_prefetch_after_switch(cur, lang)
+        return True
+
+
+def _event_screen_duration(st: dict, ev: dict, idx: int, stage: str, now_dt: datetime, lang: str) -> Optional[float]:
+    if stage == "title":
+        return extras.event_title_duration(ev, st)
+    if stage == "count":
+        return float(extras.normalize_event_screen_s(st.get("duration")))
+    if stage == "days":
+        sv = st.get("stage_val")
+        if sv is None:
+            _ph, sv = extras.event_phase(ev, now_dt)
+        return extras.event_days_screen_duration(ev, st, int(sv), False, lang)
+    if stage == "celebrate":
+        return 14.5 if len(st.get("items") or []) > 1 else None
+    return None
+
+
+async def _event_start_screen() -> bool:
+    """Start the first screen of the current event (title, or fireworks when celebrating)."""
+    try:
+        bst = await bridge.status()
+    except bridge.BridgeError:
+        return False
+    if not bst.get("connected"):
+        return False
+    async with _events_lock:
+        st = extras.load_events()
+        if not st.get("active"):
+            return False
+        now_dt = _now_local()
+        lead_dt = now_dt + timedelta(seconds=_event_cd_lead)
+        items = extras.sorted_events(st.get("items") or [], lead_dt)
+        if not items:
+            return False
+        idx = min(int(st.get("idx") or 0), len(items) - 1)
+        ev = items[idx]
+        ph, val = extras.event_phase(ev, lead_dt)
+        stage = "celebrate" if ph == "celebrate" else "title"
+        spec = _event_target_spec(st, ev, idx, stage, ph, val, now_dt, _ui_lang(), len(items) > 1)
+        ok_up, _first_land, _used_fb = await _upload_event_spec(spec, allow_fallback=False)
+        if not ok_up:
+            return False
+        now_after = time.time()
+        cur = extras.load_events()
+        if not cur.get("active"):
+            return False
+        if int(cur.get("idx") or 0) != idx:
+            return False
+        _event_apply_screen(cur, spec, now_after)
+        await _kick_prefetch_after_switch(cur, _ui_lang())
+        return True
+
+
+async def _event_send_count_tick(idx: int, ev: dict, k: int, val: int,
+                                 screen_start: float, target_time: float) -> bool:
+    """Send exactly one per-second HH:MM:SS PNG for tick k (1-based) without touching shown_at."""
+    async with _events_lock:
+        st = extras.load_events()
+        if not st.get("active"):
+            return False
+        if int(st.get("idx") or 0) != idx or str(st.get("sub_stage") or "") != "count":
+            return False
+        if int(st.get("cd_ticks") or 0) != k - 1:
+            return False
+        try:
+            bst = await bridge.status()
+        except bridge.BridgeError:
+            return False
+        if not bst.get("connected"):
+            return False
+        try:
+            t_up0 = time.perf_counter()
+            fr = extras.render_event_countdown_frame(ev, st, int(val))
+            png = extras._encode_png(fr)
+            t_call0 = time.perf_counter()
+            await bridge.call("POST", "/image", files={"file": ("event_cd.png", png, "image/png")},
+                              data={"fit": "stretch"})
+            call_dt = time.perf_counter() - t_call0
+            _record_event_upload("count_png", call_dt)
+            up_dt = time.perf_counter() - t_up0
+            if 0.02 <= up_dt <= 1.2:
+                globals()["_event_cd_lead"] = max(0.0, min(0.8, 0.7 * _event_cd_lead + 0.3 * up_dt))
+        except Exception:  # noqa: BLE001
+            return False
+        cur = extras.load_events()
+        if not cur.get("active"):
+            return False
+        if (int(cur.get("idx") or 0) != idx or str(cur.get("sub_stage") or "") != "count"
+                or int(cur.get("cd_ticks") or 0) != k - 1):
+            return False
+        now_after = time.time()
+        cd_key = _event_count_last_key(st, idx, ev, val)
+        cur["cd_ticks"] = k
+        cur["last_cd_val"] = int(val)
+        cur["last_key"] = cd_key
+        cur["last_try_key"] = cd_key
         cur["last_attempt"] = now_after
+        cur["last_push"] = now_after
         cur["was_connected"] = True
-        cur["cd_next_at"] = 0.0
-        if spec["kind"] == "count_png":
-            cur["cd_ticks"] = 1
-            cur["last_cd_val"] = int(spec["val"])
-            cur["last_try_key"] = spec["last_key"]
-        else:
-            cur["cd_ticks"] = 0
-            cur["last_cd_val"] = -1
+        cur["shown_at"] = float(cur.get("shown_at") or screen_start)
+        cur["cd_next_at"] = target_time + 1.0
         extras.save_events(cur)
         return True
 
 
 async def _push_events(force: bool = False) -> bool:
-    global _event_cd_lead, _event_last_yearly_sync
+    global _event_last_yearly_sync
     if _splash_active():
         return False
     st = extras.load_events()
@@ -3877,8 +4092,8 @@ async def _push_events(force: bool = False) -> bool:
         _event_last_yearly_sync = now
         extras.sync_yearly_event_dates(st, now_dt)
         raw_items = st.get("items") or []
-    # Compensate BLE upload latency (~180 ms) so each countdown second illuminates on the
-    # physical LED matrix right on the wall-clock rollover instead of lagging behind it.
+    # Compensate BLE upload latency so each countdown second illuminates on the
+    # physical LED matrix right on the wall-clock rollover instead of lagging behind.
     lead_dt = now_dt + timedelta(seconds=_event_cd_lead)
     items = extras.sorted_events(raw_items, lead_dt)
     if not items:
@@ -3894,333 +4109,91 @@ async def _push_events(force: bool = False) -> bool:
         st["last_cd_val"] = -1
         st["last_key"] = ""
         st["cd_next_at"] = 0.0
+        st["stage_val"] = None
         extras.save_events(st)
 
     ev = items[idx]
-    phase, val = extras.event_phase(ev, lead_dt)
     shown = float(st.get("shown_at") or 0)
-    count_s = float(max(extras.EVENT_MIN_SCREEN_S, min(60, int(st.get("duration") or extras.EVENT_MIN_SCREEN_S))))
-    target_ticks = max(extras.EVENT_MIN_SCREEN_S, int(round(count_s)))
-    title_s = extras.event_title_duration(ev, st)
-    # Build the next rotation target in the background while this event is on screen.
-    await _kick_event_prefetch(st, items, idx, now_dt)
+    stage = st.get("sub_stage") if st.get("sub_stage") in ("title", "count", "days", "celebrate") else "title"
+    last_key = str(st.get("last_key") or "")
+    lang = _ui_lang()
 
-    # ---- Phase 1: Live per-second HH:MM:SS countdown (< 24 h): title -> icon + countdown
-    if phase == "countdown":
-        # If the event was already showing its >=24 h days screen when it crossed the
-        # 24 h boundary, let that screen finish its normal cycle first (the GIF holds the
-        # last frame while the countdown frame uploads) instead of cutting it mid-way.
-        if (
-            not force
-            and st.get("sub_stage") == "days"
-            and shown > 0
-            and (now - shown) < _event_total_s(ev, st) - 0.05
-        ):
-            return False
-        title_scrolls = extras.event_title_mask(st, ev.get("name") or "").width > extras.W
-        sub = "count" if val <= 60 else (st.get("sub_stage") if st.get("sub_stage") in ("title", "count") else "title")
-        cd_ticks = int(st.get("cd_ticks") or 0)
-        last_cd_val = int(st.get("last_cd_val") if st.get("last_cd_val") is not None else -1)
-        # Show the event title first, then all N live countdown seconds (never cut off a fresh second).
-        if sub == "title" and shown > 0 and (now - shown) >= (title_s + (0.5 if title_scrolls else 0.0)):
-            sub = "count"
-            st["sub_stage"] = "count"
-            st["shown_at"] = 0.0
-            st["cd_ticks"] = 0
-            st["last_cd_val"] = -1
-            st["last_key"] = ""
-            st["last_attempt"] = 0
-            st["cd_next_at"] = 0.0
-            extras.save_events(st)
-            shown = 0.0
-        # Seamless countdown -> next event: once the final countdown frame is on the panel,
-        # upload the prefetched next-event media with the measured BLE lead-time so it lands
-        # right as that final second ends (without cutting the last second short).
-        if (
-            sub == "count"
-            and val > 60
-            and shown > 0
-            and cd_ticks >= target_ticks
-            and last_cd_val == val
-        ):
-            due_at = float(st.get("cd_next_at") or 0.0)
-            if due_at > 0:
-                next_spec = _event_media_spec(st, items, idx, now_dt, _ui_lang())
-                lead_send = _event_upload_lead(next_spec["kind"]) if next_spec else _event_cd_lead
-                # `due_at` is when the countdown second changes; a per-second PNG sent then
-                # appears on the panel `_event_cd_lead` later. Start uploading the next
-                # event early by its own BLE upload latency so it lands on that same boundary,
-                # never before the final countdown frame has fully arrived on the panel.
-                arrive_at = due_at + _event_img_lead()
-                last_arrival = float(st.get("last_push") or 0.0)
-                start_at = max(arrive_at - lead_send, last_arrival + 0.005)
-                if now >= start_at - 0.001:
-                    if await _event_transition_send(require_idx=idx):
-                        return True
-        # After all countdown seconds completed their full 1.0 s tick -> next event starts with its title.
-        count_done = (
-            sub == "count"
-            and val > 60
-            and shown > 0
-            and (
-                (cd_ticks >= target_ticks and val != last_cd_val)
-                or (now - shown) >= (count_s + 0.85)
-            )
-        )
-        if count_done:
-            return await _event_transition_send(require_idx=idx)
+    # No active screen yet (start / events show / playlist events step / legacy state).
+    if force or shown <= 0 or not last_key:
+        return await _event_start_screen()
 
-        if phase == "countdown" and sub == "count":
-            sec_key = f"cd:{idx}:{ev['id']}:{val}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
-            if not force and sec_key == st.get("last_key"):
+    # ---- Strict screen FSM: compute current screen duration and its exact boundary.
+    dur = _event_screen_duration(st, ev, idx, stage, now_dt, lang)
+    if dur is None:
+        return False
+    boundary = shown + float(dur)
+    remaining = max(0.0, boundary - now)
+    predicted_local = now_dt + timedelta(seconds=remaining)
+    # Render the next screen's media in the background while the current screen is playing.
+    await _kick_event_prefetch(st, items, idx, predicted_local)
+
+    # ---- Live per-second HH:MM:SS countdown screen: exactly N one-second ticks.
+    if stage == "count":
+        n_ticks = int(extras.normalize_event_screen_s(st.get("duration")))
+        # When BLE latency is close to 1 s, back-to-back frames can become due right
+        # after the previous upload completes; loop so they start immediately instead
+        # of accumulating a ticker-poll delay every second.
+        for _ in range(n_ticks + 4):
+            st_cur = extras.load_events()
+            if (not st_cur.get("active") or str(st_cur.get("sub_stage") or "") != "count"
+                    or int(st_cur.get("idx") or 0) != idx):
                 return False
-            if not force and sec_key == st.get("last_try_key") and (now - float(st.get("last_attempt", 0))) < 0.35:
-                return False
-            async with _events_lock:
-                st = extras.load_events()
-                if not st.get("active"):
-                    return False
-                # Re-evaluate timestamp under lock so we always render the freshest second.
-                lead_dt2 = _now_local() + timedelta(seconds=_event_cd_lead)
-                items2 = extras.sorted_events(st.get("items") or [], lead_dt2)
-                if not items2:
-                    return False
-                idx = min(idx, len(items2) - 1)
-                ev = items2[idx]
-                ph2, val2 = extras.event_phase(ev, lead_dt2)
-                if ph2 != "countdown":
-                    return False
-                sec_key = f"cd:{idx}:{ev['id']}:{val2}:{ev.get('icon')}:{ev.get('color')}:{st.get('color')}"
-                if not force and sec_key == st.get("last_key"):
-                    return False
-                st["last_attempt"] = time.time()
-                st["last_try_key"] = sec_key
-                try:
-                    bst = await bridge.status()
-                except bridge.BridgeError:
-                    extras.save_events(st)
-                    return False
-                if not bst.get("connected"):
-                    extras.save_events(st)
-                    return False
-                try:
-                    t_up0 = time.perf_counter()
-                    fr = extras.render_event_countdown_frame(ev, st, val2)
-                    png = extras._encode_png(fr)
-                    t_call0 = time.perf_counter()
-                    await bridge.call("POST", "/image", files={"file": ("event_cd.png", png, "image/png")},
-                                      data={"fit": "stretch"})
-                    call_dt = time.perf_counter() - t_call0
-                    _record_event_upload("count_png", call_dt)
-                    up_dt = time.perf_counter() - t_up0
-                    if 0.02 <= up_dt <= 1.2:
-                        _event_cd_lead = max(0.0, min(0.38, 0.7 * _event_cd_lead + 0.3 * up_dt))
-                except Exception:  # noqa: BLE001
-                    extras.save_events(st)
-                    return False
-                cur = extras.load_events()
-                if not cur.get("active"):
-                    return False
-                prev_k = str(cur.get("last_key") or "")
-                fresh_cycle = (not prev_k.startswith(f"cd:{idx}:{ev['id']}:")) or float(cur.get("shown_at") or 0) <= 0
-                now_after = time.time()
-                if fresh_cycle:
-                    cur["shown_at"] = now_after
-                    cur["cd_ticks"] = 1
+            now = time.time()
+            now_dt = _now_local()
+            cd_ticks = int(st_cur.get("cd_ticks") or 0)
+            last_val = int(st_cur.get("last_cd_val") if st_cur.get("last_cd_val") is not None else -1)
+            screen_start = float(st_cur.get("shown_at") or shown)
+            if cd_ticks < n_ticks:
+                next_k = cd_ticks + 1
+                if last_val < 0:
+                    _ph, cur_val = extras.event_phase(ev, lead_dt)
+                    next_val = int(cur_val)
                 else:
-                    cur["cd_ticks"] = int(cur.get("cd_ticks") or 0) + (1 if int(cur.get("last_cd_val") or -1) != val2 else 0)
-                cur["last_cd_val"] = val2
-                cur["idx"] = idx
-                cur["sub_stage"] = "count"
-                cur["last_key"] = sec_key
-                cur["last_try_key"] = sec_key
-                cur["last_attempt"] = st["last_attempt"]
-                cur["last_push"] = now_after
-                cur["was_connected"] = True
-                if int(cur.get("cd_ticks") or 0) >= target_ticks and val2 > 60:
-                    sl_now = extras.event_seconds_left(ev, _now_local() + timedelta(seconds=_event_cd_lead))
-                    cur_val = max(1, min(86399, int(math.ceil(sl_now))))
-                    cur["cd_next_at"] = now_after + max(0.0, sl_now - (cur_val - 1))
-                else:
-                    cur["cd_next_at"] = 0.0
-                extras.save_events(cur)
-                return True
-
-        if phase == "countdown" and sub == "title":
-            tkey = f"cdtitle:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
-            if not force and shown > 0 and tkey == st.get("last_key"):
-                return False
-            if (not force and tkey == st.get("last_try_key")
-                    and (now - float(st.get("last_attempt", 0))) < 0.6):
-                return False
-            try:
-                bst = await bridge.status()
-            except bridge.BridgeError:
-                return False
-            if not bst.get("connected"):
-                return False
-            st["last_attempt"] = now
-            st["last_try_key"] = tkey
-            extras.save_events(st)
-            async with _events_lock:
-                st = extras.load_events()
-                if not st.get("active"):
+                    next_val = max(0, last_val - 1)
+                target_time = screen_start if next_k <= 1 else screen_start + (next_k - 1) * 1.0
+                start_at = target_time - _event_img_lead()
+                if now < start_at - 0.001:
                     return False
-                try:
-                    if title_scrolls:
-                        media = await asyncio.to_thread(extras.build_event_title_only_media, ev, st, True, _ui_lang())
-                        t_call0 = time.perf_counter()
-                        await bridge.call("POST", "/gif",
-                                          files={"file": ("event_title.gif", media["gif"], "image/gif")},
-                                          data={"speed": "600", "raw": "true"})
-                        _record_event_upload("title_gif", time.perf_counter() - t_call0)
-                    else:
-                        fr = extras.render_event_title_frame(ev, st)
-                        png = extras._encode_png(fr)
-                        t_call0 = time.perf_counter()
-                        await bridge.call("POST", "/image",
-                                          files={"file": ("event_title.png", png, "image/png")},
-                                          data={"fit": "stretch"})
-                        _record_event_upload("title_png", time.perf_counter() - t_call0)
-                except Exception:  # noqa: BLE001
+                if not await _event_send_count_tick(idx, ev, next_k, next_val, screen_start, target_time):
                     return False
-                st = extras.load_events()
-                if not st.get("active"):
-                    return False
-                st["idx"] = idx
-                st["sub_stage"] = "title"
-                st["cd_ticks"] = 0
-                st["last_cd_val"] = -1
-                st["last_key"] = tkey
-                st["last_try_key"] = tkey
-                st["last_push"] = time.time()
-                st["shown_at"] = time.time()
-                st["was_connected"] = True
-                st["cd_next_at"] = 0.0
-                extras.save_events(st)
-                return True
-
-    try:
-        bst = await bridge.status()
-    except bridge.BridgeError:
-        return False
-    if not bst.get("connected"):
+                continue
+            boundary = screen_start + n_ticks
+            remaining = max(0.0, boundary - now)
+            predicted_local = now_dt + timedelta(seconds=remaining)
+            items_cur = extras.sorted_events(st_cur.get("items") or [], predicted_local)
+            next_spec = _event_media_spec(st_cur, items_cur, idx, predicted_local, lang) if items_cur else None
+            if next_spec is None:
+                return False
+            lead = _event_upload_lead(next_spec["kind"])
+            last_arrival = float(st_cur.get("last_push") or 0.0)
+            start_at = max(boundary - lead, last_arrival)
+            if now >= start_at - 0.001:
+                return await _event_transition_send(require_idx=idx, target_dt=predicted_local)
+            return False
         return False
 
-    # ---- Phase 2: Celebration (00:00:00 -> Fireworks <-> Event Title)
-    if phase == "celebrate":
-        if len(items) > 1 and val > 180 and shown > 0 and (now - shown) >= 14.5:
-            idx = (idx + 1) % len(items)
-            st["idx"] = idx
-            st["sub_stage"] = "title"
-            st["shown_at"] = 0.0
-            st["last_key"] = ""
-            st["last_attempt"] = 0
-            st["cd_next_at"] = 0.0
-            extras.save_events(st)
-            return False
-        ckey = f"cel:{idx}:{ev['id']}:{ev['name']}:{ev.get('color')}:{st.get('font')}:{st.get('color')}"
-        if not force and shown > 0 and ckey == st.get("last_key"):
-            return False
-        if (not force and ckey == st.get("last_try_key")
-                and (now - float(st.get("last_attempt", 0))) < 0.6):
-            return False
-        st["last_attempt"] = now
-        st["last_try_key"] = ckey
-        extras.save_events(st)
-        async with _events_lock:
-            st = extras.load_events()
-            if not st.get("active"):
-                return False
-            try:
-                media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, st, _ui_lang())
-                t_call0 = time.perf_counter()
-                await bridge.call("POST", "/gif",
-                                  files={"file": ("event_cel.gif", media["gif"], "image/gif")},
-                                  data={"speed": "600", "raw": "true"})
-                _record_event_upload("celebrate_gif", time.perf_counter() - t_call0)
-            except Exception:  # noqa: BLE001
-                return False
-            st = extras.load_events()
-            if not st.get("active"):
-                return False
-            st["idx"] = idx
-            st["sub_stage"] = "celebrate"
-            st["last_key"] = ckey
-            st["last_try_key"] = ckey
-            st["last_push"] = time.time()
-            st["shown_at"] = time.time()
-            st["was_connected"] = True
-            st["cd_next_at"] = 0.0
-            extras.save_events(st)
-            return True
-
-    # ---- Phase 3: Standard >= 24 h (title -> icon + N days) or past ("ПРОШЛО") GIF rotation
-    if len(items) > 1 and shown > 0 and now - shown >= _event_total_s(items[idx], st) - 0.05:
-        idx = (idx + 1) % len(items)
-        st["idx"] = idx
-        st["sub_stage"] = "title"
-        st["shown_at"] = 0.0
-        st["last_key"] = ""
-        st["last_attempt"] = 0
-        st["cd_next_at"] = 0.0
-        extras.save_events(st)
-        shown = 0.0
-        ev = items[idx]
-        phase, val = extras.event_phase(ev, now_dt)
-        if phase in ("countdown", "celebrate"):
-            # Next event needs the live (< 24 h) countdown or celebration media: let the
-            # corresponding branch upload it on the next tick instead of flashing a
-            # pre-rendered days/preview GIF first.
-            return False
-    if shown <= 0 and st.get("last_key") and not force:
-        st["last_key"] = ""
-        st["last_attempt"] = 0
-        st["cd_next_at"] = 0.0
-    key = "|".join(str(x) for x in (idx, len(items) > 1, val, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
-                                    ev.get("color"), st.get("font"), st.get("color"), st.get("duration"), _ui_lang()))
-    if not force and shown > 0 and key == st.get("last_key"):
+    # ---- Title / days / celebrate screens: switch only after their full duration.
+    next_spec = _event_media_spec(st, items, idx, predicted_local, lang)
+    if next_spec is None:
         return False
-    if (not force and key == st.get("last_try_key")
-            and now - float(st.get("last_attempt", 0)) < 0.6):
-        return False
-    st["last_attempt"] = now
-    st["last_try_key"] = key
-    extras.save_events(st)
-    async with _events_lock:
-        st = extras.load_events()
-        now_dt2 = _now_local()
-        items = extras.sorted_events(st.get("items") or [], now_dt2)
-        if not st.get("active") or not items:
-            return False
-        idx = min(int(st.get("idx") or 0), len(items) - 1)
-        ev = items[idx]
-        _ph2, val2 = extras.event_phase(ev, now_dt2)
-        multi = len(items) > 1
-        key = "|".join(str(x) for x in (idx, multi, val2, ev["id"], ev["name"], ev["date"], ev.get("time"), ev["icon"],
-                                        ev.get("color"), st.get("font"), st.get("color"), st.get("duration"), _ui_lang()))
-        try:
-            media = await asyncio.to_thread(extras.build_event_media, ev, st, now_dt2, multi, _ui_lang())
-            t_call0 = time.perf_counter()
-            await bridge.call("POST", "/gif",
-                              files={"file": ("event.gif", media["gif"], "image/gif")},
-                              data={"speed": "600", "raw": "true"})
-            _record_event_upload("days_gif", time.perf_counter() - t_call0)
-        except Exception:  # noqa: BLE001
-            return False
-        st = extras.load_events()
-        if not st.get("active"):
-            return False
-        st["idx"] = idx
-        st["sub_stage"] = "days"
-        st["last_key"] = key
-        st["last_try_key"] = key
-        st["last_push"] = time.time()
-        st["shown_at"] = time.time()
-        st["was_connected"] = True
-        st["cd_next_at"] = 0.0
-        extras.save_events(st)
-        return True
+    lead = _event_upload_lead(next_spec["kind"])
+    start_at = boundary - lead
+    if now >= start_at - 0.001:
+        ok = await _event_transition_send(require_idx=idx, target_dt=predicted_local)
+        if ok:
+            cur = extras.load_events()
+            if str(cur.get("sub_stage") or "") == "count":
+                # With ~1 s BLE uploads the next per-second PNG is already due at the
+                # exact moment the first countdown frame landed; continue immediately
+                # instead of waiting for the 50 ms ticker poll.
+                return await _push_events()
+        return ok
+    return False
 
 
 async def _push_finance(force: bool = False) -> bool:
@@ -4420,8 +4393,16 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
         st = extras.load_events()
         st["active"] = True
         st["started_at"] = now
+        st["idx"] = 0
+        st["sub_stage"] = "title"
+        st["shown_at"] = 0.0
+        st["cd_ticks"] = 0
+        st["last_cd_val"] = -1
         st["last_key"] = ""
         st["last_attempt"] = 0
+        st["cd_next_at"] = 0.0
+        st["stage_val"] = None
+        st["was_connected"] = False
         extras.save_events(st)
         _save_panel_state({"kind": "events"})
         await _push_events(force=True)
@@ -4891,10 +4872,8 @@ async def events_put(payload: dict):
     if "color" in payload:
         st["color"] = str(payload["color"] or "ffb020").lstrip("#")[:6]
     if "duration" in payload:
-        try:
-            st["duration"] = max(3, min(30, int(payload["duration"])))
-        except (TypeError, ValueError):
-            pass
+        # "Смена экранов, с": integer 5..60 (default 8); legacy 3..30 values are clamped.
+        st["duration"] = extras.normalize_event_screen_s(payload["duration"], extras.EVENT_DEFAULT_SCREEN_S)
     if isinstance(payload.get("items"), list):
         st["items"] = payload["items"]
     extras.save_events(extras.load_events() | st) if False else None
@@ -4910,6 +4889,7 @@ async def events_put(payload: dict):
     st["cd_ticks"] = 0
     st["last_cd_val"] = -1
     st["cd_next_at"] = 0.0
+    st["stage_val"] = None
     extras.save_events(st)
     # Do not block the UI on GIF rendering/BLE upload: the 0.2 s ticker pushes the update.
     return {"ok": True, "state": _events_public_state(st), "pushed": False}
@@ -4932,6 +4912,7 @@ async def events_show():
     st["last_attempt"] = 0
     st["was_connected"] = False
     st["cd_next_at"] = 0.0
+    st["stage_val"] = None
     extras.save_events(st)
     _save_panel_state({"kind": "events"})
     pushed = await _push_events(force=True)
@@ -5677,11 +5658,11 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
         phase, val = extras.event_phase(ev, now_dt)
         sub = est.get("sub_stage") or "title"
         if phase == "countdown":
-            if sub == "title" and val > 60:
+            if sub == "title":
                 if extras.event_title_mask(est, ev.get("name") or "").width <= extras.W:
                     img = await asyncio.to_thread(extras.render_event_title_frame, ev, est)
                     return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev.get('name') or ''}»"
-                media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est, True, _ui_lang())
+                media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est, False, _ui_lang())
                 return media["sprite"], media["frames"], media["interval_ms"], media["label"]
             img = await asyncio.to_thread(extras.render_event_countdown_frame, ev, est, val)
             hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
@@ -5689,6 +5670,19 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
         if phase == "celebrate":
             media = await asyncio.to_thread(extras.build_event_celebrate_media, ev, est, _ui_lang())
             return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+        if sub == "title":
+            if extras.event_title_mask(est, ev.get("name") or "").width <= extras.W:
+                img = await asyncio.to_thread(extras.render_event_title_frame, ev, est)
+                return await asyncio.to_thread(extras._sprite_png, [img]), 1, 0, f"событие «{ev.get('name') or ''}»"
+            media = await asyncio.to_thread(extras.build_event_title_only_media, ev, est, False, _ui_lang())
+            return media["sprite"], media["frames"], media["interval_ms"], media["label"]
+        if sub == "days":
+            days_val = est.get("stage_val")
+            if days_val is None:
+                days_val = val
+            media = await asyncio.to_thread(extras.build_event_days_screen_media, ev, est, int(days_val), False, _ui_lang(), False)
+            day_label = extras.plural_days(int(days_val), _ui_lang()) if int(days_val) >= 0 else ("прошло" if _ui_lang() == "ru" else "passed")
+            return media["sprite"], media["frames"], media["interval_ms"], f"событие «{ev.get('name')}» · {day_label}"
         media = await asyncio.to_thread(extras.build_event_media, ev, est, now_dt, False, _ui_lang())
         return media["sprite"], media["frames"], media["interval_ms"], media["label"]
     fst = extras.load_finance()
@@ -5799,7 +5793,7 @@ async def backup_export():
             "events": {
                 "font": est.get("font", "pixel"),
                 "color": est.get("color", "ffb020"),
-                "duration": est.get("duration", 5),
+                "duration": est.get("duration", 8),
                 "active": bool(est.get("active")),
                 "items": est.get("items") or [],
             },

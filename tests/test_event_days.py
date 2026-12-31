@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import io
+import json
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -188,16 +191,31 @@ class EventFontConsistencyTest(unittest.TestCase):
                     expected = kfonts.render_strip_mask(term, size=16, font_key="pixel", panel_h=16)
                     self.assertEqual(mask.tobytes(), expected.tobytes())
 
+    def _text_region_blank(self, frame: Image.Image) -> bool:
+        for y in range(extras.H):
+            for x in range(extras.EVENT_TERM_X0, extras.W):
+                if frame.getpixel((x, y)) != (0, 0, 0):
+                    return False
+        return True
+
     def test_long_day_term_scrolls_in_same_font_instead_of_shrinking(self):
         frames = extras._event_days_frames(self.event, self.cfg, 21, False, "ru", count_frames=15)
         self.assertEqual(len(frames), 15)
         self.assertGreater(len({fr.tobytes() for fr in frames}), 1)
-        self.assertEqual(frames[0].tobytes(), extras._event_days_frame(self.event, self.cfg, 21, False, "ru").tobytes())
         term_mask = extras.event_text_mask(self.cfg, "21 день")
         self.assertGreater(term_mask.width, extras.EVENT_TERM_W)
         for fr in frames:
             self.assertEqual(fr.size, (extras.W, extras.H))
             self.assertTrue(fr.getbbox() is not None)
+        # The marquee enters completely from the right and exits completely on the left.
+        self.assertTrue(self._text_region_blank(frames[0]))
+        self.assertTrue(self._text_region_blank(frames[-1]))
+        self.assertTrue(any(not self._text_region_blank(fr) for fr in frames[1:-1]))
+        # The whole tail of the term is revealed at some point during the pass.
+        all_frames, _delays, _dur = extras._event_days_timed_frames(self.event, self.cfg, 21, False, "ru")
+        tail_x = extras.EVENT_TERM_X0 - (term_mask.width - extras.EVENT_TERM_W)
+        tail_frame = extras._event_days_compose(self.event, self.cfg, term_mask, tail_x)
+        self.assertIn(tail_frame.tobytes(), {fr.tobytes() for fr in all_frames})
 
     def test_365_and_1298_days_use_fixed_16px_face_and_scroll(self):
         for days, term in ((365, "365 дней"), (1298, "1298 дней")):
@@ -209,11 +227,19 @@ class EventFontConsistencyTest(unittest.TestCase):
                 self.assertGreater(mask.width, extras.EVENT_TERM_W)
                 frames = extras._event_days_frames(self.event, self.cfg, days, False, "ru", count_frames=60)
                 self.assertGreater(len({fr.tobytes() for fr in frames}), 2)
-                # First frame is the left-aligned start, and another frame reveals the full tail.
-                self.assertEqual(frames[0].tobytes(), extras._event_days_frame(self.event, self.cfg, days, False, "ru").tobytes())
+                # First and last frames are completely off the 48 px text window.
+                self.assertTrue(self._text_region_blank(frames[0]))
+                self.assertTrue(self._text_region_blank(frames[-1]))
+                all_frames, _delays, _dur = extras._event_days_timed_frames(self.event, self.cfg, days, False, "ru")
                 tail_x = extras.EVENT_TERM_X0 - (mask.width - extras.EVENT_TERM_W)
-                tail_frame = self._expected_days_frame(self.cfg, self.event, mask, tail_x)
-                self.assertIn(tail_frame.tobytes(), {fr.tobytes() for fr in frames})
+                tail_frame = extras._event_days_compose(self.event, self.cfg, mask, tail_x)
+                self.assertIn(tail_frame.tobytes(), {fr.tobytes() for fr in all_frames})
+                # The screen waits for the full exit before switching to the next screen.
+                screen_s = extras.event_days_screen_duration(self.event, self.cfg, days, False, "ru")
+                scroll_s = extras.event_days_scroll_duration(self.event, self.cfg, days, False, "ru")
+                self.assertAlmostEqual(scroll_s, (extras.EVENT_TERM_W + mask.width + 4) / 20.0, places=6)
+                self.assertGreaterEqual(screen_s, scroll_s)
+                self.assertGreaterEqual(screen_s, 5.0)
 
     def test_live_countdown_uses_compact_14px_canonical_font_with_tracking(self):
         event = dict(self.event, name="Рождество")
@@ -295,6 +321,119 @@ class EventCountdownSpacingTest(unittest.TestCase):
                         next_start - prev_end, 1,
                         "adjacent countdown glyphs must have at least one blank column",
                     )
+
+
+class EventScreenTimingTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {"font": "pixel", "color": "ffb020"}
+        self.event = {
+            "id": "e-timing",
+            "name": "Отпуск",
+            "date": "2027-01-01",
+            "time": "00:00",
+            "icon": "case",
+            "color": "",
+            "yearly": False,
+        }
+
+    def test_screen_interval_defaults_and_validation(self):
+        self.assertEqual(extras.EVENT_DEFAULT_SCREEN_S, 8)
+        self.assertEqual(extras.EVENTS_DEFAULT["duration"], 8)
+        cases = {None: 8, "": 8, "bad": 8, 3: 5, 4: 5, 5: 5, 8: 8, 60: 60, 99: 60, "12": 12, 7.6: 8}
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(extras.normalize_event_screen_s(raw), expected)
+
+    def test_old_events_json_migrates_duration_and_runtime_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir, old_file = extras.DATA_DIR, extras.EVENTS_FILE
+            extras.DATA_DIR = Path(tmp)
+            extras.EVENTS_FILE = Path(tmp) / "events.json"
+            try:
+                item = {"id": "e1", "name": "Тест", "date": "2027-01-01", "time": "00:00", "icon": "gift"}
+                for raw, expected in (({"active": False, "items": [item]}, 8),
+                                      ({"active": False, "duration": 3, "items": [item]}, 5),
+                                      ({"active": False, "duration": 99, "items": [item]}, 60),
+                                      ({"active": False, "duration": 12, "items": [item]}, 12)):
+                    with self.subTest(raw=raw.get("duration")):
+                        extras.EVENTS_FILE.write_text(json.dumps(raw), encoding="utf-8")
+                        st = extras.load_events()
+                        self.assertEqual(st["duration"], expected)
+            finally:
+                extras.DATA_DIR, extras.EVENTS_FILE = old_dir, old_file
+
+    def test_short_title_is_static_for_screen_interval(self):
+        for duration in (5, 8, 12):
+            cfg = dict(self.cfg, duration=duration)
+            with self.subTest(duration=duration):
+                self.assertEqual(extras.event_title_duration(self.event, cfg), float(duration))
+                media = extras.build_event_title_only_media(self.event, cfg, False, "ru")
+                frames, delays = self._frames_delays(media["gif"])
+                self.assertAlmostEqual(sum(delays) / 1000.0, float(duration), delta=0.05)
+                self.assertEqual(len({fr.tobytes() for fr in frames}), 1)
+                self.assertEqual(frames[-1].tobytes(), extras.render_event_title_frame(self.event, cfg).tobytes())
+
+    def test_long_title_duration_is_full_travel_and_disappearance(self):
+        for name in ("Новый год", "Рождество", "Долгий праздник"):
+            event = dict(self.event, name=name)
+            tw = extras.event_title_mask(self.cfg, name).width
+            with self.subTest(name=name):
+                self.assertGreater(tw, extras.W)
+                expected = (extras.W + tw + 4) / 20.0
+                self.assertAlmostEqual(extras.event_title_duration(event, self.cfg), expected, places=6)
+                media = extras.build_event_title_only_media(event, self.cfg, False, "ru")
+                frames, delays = self._frames_delays(media["gif"])
+                self.assertAlmostEqual(sum(delays) / 1000.0, expected, delta=0.03)
+                self.assertIsNone(frames[0].getbbox(), "long title must start fully off the right edge")
+                self.assertIsNone(frames[-1].getbbox(), "long title must finish fully off the left edge")
+                lit_frames = [fr for fr in frames if fr.getbbox() is not None]
+                self.assertTrue(lit_frames)
+                # It actually enters from the right and leaves through the left edge.
+                first_lit = lit_frames[0]
+                last_lit = lit_frames[-1]
+                first_xs = [x for x in range(extras.W) if any(first_lit.getpixel((x, y)) != (0, 0, 0) for y in range(extras.H))]
+                last_xs = [x for x in range(extras.W) if any(last_lit.getpixel((x, y)) != (0, 0, 0) for y in range(extras.H))]
+                self.assertGreater(max(first_xs), extras.W - 4)
+                self.assertLess(min(last_xs), 4)
+
+    def test_days_screen_holds_interval_and_scrolls_to_full_disappearance(self):
+        event = dict(self.event, name="Долгий праздник")
+        cfg5 = dict(self.cfg, duration=5)
+        cfg8 = dict(self.cfg, duration=8)
+        # Static short term: exactly the configured screen interval, centered.
+        self.assertEqual(extras.event_days_screen_duration(event, cfg8, 7, False, "ru"), 8.0)
+        static = extras.build_event_days_screen_media(event, cfg8, 7, False, "ru", hold_tail=False)
+        frames, delays = self._frames_delays(static["gif"])
+        self.assertAlmostEqual(sum(delays) / 1000.0, 8.0, delta=0.05)
+        self.assertEqual(frames[-1].tobytes(), extras._event_days_frame(event, cfg8, 7, False, "ru").tobytes())
+        # Long scrolling term: configured interval or the full exit, whichever is longer.
+        for days, term in ((21, "21 день"), (365, "365 дней")):
+            with self.subTest(days=days):
+                mask = extras.event_text_mask(cfg5, term)
+                scroll_s = (extras.EVENT_TERM_W + mask.width + 4) / 20.0
+                dur = extras.event_days_screen_duration(event, cfg5, days, False, "ru")
+                self.assertAlmostEqual(dur, max(5.0, scroll_s), places=6)
+                media = extras.build_event_days_screen_media(event, cfg5, days, False, "ru", hold_tail=False)
+                frames, delays = self._frames_delays(media["gif"])
+                self.assertAlmostEqual(sum(delays) / 1000.0, dur, delta=0.05)
+                self.assertTrue(self._blank_text_region(frames[0]))
+                self.assertTrue(self._blank_text_region(frames[-1]))
+
+    def _frames_delays(self, raw: bytes):
+        im = Image.open(io.BytesIO(raw))
+        frames, delays = [], []
+        for i in range(getattr(im, "n_frames", 1)):
+            im.seek(i)
+            frames.append(im.convert("RGB").copy())
+            delays.append(int(im.info.get("duration", 0) or 0))
+        return frames, delays
+
+    def _blank_text_region(self, frame: Image.Image) -> bool:
+        for y in range(extras.H):
+            for x in range(extras.EVENT_TERM_X0, extras.W):
+                if frame.getpixel((x, y)) != (0, 0, 0):
+                    return False
+        return True
 
 
 class EventUiOrderTest(unittest.TestCase):

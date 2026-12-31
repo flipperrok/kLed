@@ -3361,7 +3361,7 @@
   });
 
   // ---------------------------------------------------------------- events
-  const EV_UI = { font: 'pixel', color: '#ffb020', duration: 5, items: [], fonts: [], icons: [], active: false, fetchedAt: 0 };
+  const EV_UI = { font: 'pixel', color: '#ffb020', duration: 8, items: [], fonts: [], icons: [], active: false, fetchedAt: 0 };
   function evColorHex(c) { const v = String(c || 'ffb020').replace('#', ''); return '#' + (/^[0-9a-fA-F]{6}$/.test(v) ? v : 'ffb020'); }
   function evDaysText(n) {
     const num = Math.trunc(Number(n) || 0);
@@ -3398,7 +3398,7 @@
   function evRender() {
     fillFontSelect($('evFont'), EV_UI.fonts.length ? EV_UI.fonts : UNIFIED_FONTS, EV_UI.font);
     $('evColor').value = evColorHex(EV_UI.color);
-    $('evDuration').value = EV_UI.duration || 5;
+    $('evDuration').value = EV_UI.duration || 8;
     const box = $('evList');
     const elapsed = EV_UI.fetchedAt ? Math.max(0, (Date.now() - EV_UI.fetchedAt) / 1000) : 0;
     if (!EV_UI.items.length) {
@@ -3448,7 +3448,7 @@
   async function evSave(silent) {
     const seq = ++evSaveSeq;
     try {
-      const r = await api('/api/events', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ font: EV_UI.font, color: EV_UI.color.replace('#', ''), duration: +EV_UI.duration || 5, items: EV_UI.items.map((e) => ({ id: e.id, name: e.name, date: e.date, time: e.time || '00:00', icon: e.icon || 'gift', color: e.color || '', yearly: !!e.yearly })) }) });
+      const r = await api('/api/events', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ font: EV_UI.font, color: EV_UI.color.replace('#', ''), duration: Math.max(5, Math.min(60, +EV_UI.duration || 8)), items: EV_UI.items.map((e) => ({ id: e.id, name: e.name, date: e.date, time: e.time || '00:00', icon: e.icon || 'gift', color: e.color || '', yearly: !!e.yearly })) }) });
       if (seq !== evSaveSeq) return false; // a newer edit is already in flight
       if (r && r.state) { EV_UI.font = r.state.font || EV_UI.font; EV_UI.color = evColorHex(r.state.color); EV_UI.duration = r.state.duration || EV_UI.duration; EV_UI.items = r.state.items || []; EV_UI.fetchedAt = Date.now(); }
       evRender();
@@ -3461,7 +3461,7 @@
     try {
       const r = await api('/api/events');
       const st = r.state || {};
-      EV_UI.font = st.font || 'pixel'; EV_UI.color = evColorHex(st.color); EV_UI.duration = st.duration || 5;
+      EV_UI.font = st.font || 'pixel'; EV_UI.color = evColorHex(st.color); EV_UI.duration = st.duration || 8;
       EV_UI.items = st.items || []; EV_UI.fonts = r.fonts || []; EV_UI.icons = r.icons || []; EV_UI.active = !!r.active;
       EV_UI.fetchedAt = Date.now();
       evRender();
@@ -3484,7 +3484,7 @@
   });
   $('evFont').addEventListener('change', async () => { EV_UI.font = $('evFont').value; await evSave(true); });
   $('evColor').addEventListener('change', async () => { EV_UI.color = $('evColor').value; await evSave(true); });
-  $('evDuration').addEventListener('change', async () => { EV_UI.duration = Math.max(5, Math.min(60, +$('evDuration').value || 5)); await evSave(true); });
+  $('evDuration').addEventListener('change', async () => { EV_UI.duration = Math.max(5, Math.min(60, +$('evDuration').value || 8)); await evSave(true); });
   $('evAdd').addEventListener('click', async () => {
     const d = new Date(); d.setDate(d.getDate() + 7);
     EV_UI.items.push({ id: 'ev' + Date.now(), name: (window.tr ? window.tr('Новое событие') : 'Новое событие'), date: d.toISOString().slice(0, 10), time: '00:00', icon: 'gift', color: '', days: 7, today: false });

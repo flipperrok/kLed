@@ -241,18 +241,22 @@ def _icon_12_bell(shake: bool = False) -> Image.Image:
 
 # =========================================================================== events
 
-EVENTS_FILE = DATA_DIR / "events.json"
-EVENT_ICONS = ["gift", "tree", "cake", "case", "heart", "star", "balloon"]
-EVENTS_DEFAULT = {
-    "active": False, "font": "pixel", "color": "ffb020", "duration": 5, "items": [],
-    "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False,
-}
-
-
 EVENT_SCROLL_SPEED = 20.0  # px/s — comfortable reading speed for long event titles
 EVENT_FRAME_MS = 100
 EVENT_FIREWORK_MS = 80
-EVENT_MIN_SCREEN_S = 5      # every event screen stays at least 5 seconds
+EVENT_MIN_SCREEN_S = 5      # "Смена экранов, с": allowed range 5..60, default 8 s
+EVENT_MAX_SCREEN_S = 60
+EVENT_DEFAULT_SCREEN_S = 8
+EVENT_SCROLL_MARGIN = 4     # extra 4 px of travel: 2 px before entering, 2 px after leaving
+EVENT_COUNT_STEP_MS = 50    # 20 fps grid for exact 20 px/s marquee travel
+EVENTS_FILE = DATA_DIR / "events.json"
+EVENT_ICONS = ["gift", "tree", "cake", "case", "heart", "star", "balloon"]
+EVENTS_DEFAULT = {
+    "active": False, "font": "pixel", "color": "ffb020", "duration": EVENT_DEFAULT_SCREEN_S,
+    "items": [], "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False,
+}
+
+
 EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after target moment
 # Loop guard for the final frame: while the next GIF/PNG is uploaded over BLE
 # (typically 1-4 s) the panel must keep the last frame instead of wrapping the GIF back
@@ -262,6 +266,17 @@ EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after ta
 EVENT_LIVE_HOLD_MS = 3000   # after the live (< 24 h) title, before the first countdown PNG
 EVENT_ROTATE_HOLD_MS = 12000  # after icon + term, while the next event GIF is uploading
 EVENT_HOLD_STEP_MS = 2400
+
+
+def normalize_event_screen_s(value, default: int = EVENT_DEFAULT_SCREEN_S) -> int:
+    """Clamp the Events screen interval ("Смена экранов, с") to an integer 5..60 seconds."""
+    if value is None or value == "" or isinstance(value, bool):
+        return int(default)
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError):
+        return int(default)
+    return max(EVENT_MIN_SCREEN_S, min(EVENT_MAX_SCREEN_S, n))
 
 
 def _append_event_hold(frames: list[Image.Image], delays: list[int], hold_ms: int) -> None:
@@ -306,10 +321,9 @@ def load_events() -> dict:
     st["items"] = items
     st["font"] = kfonts.normalize_font(st.get("font"))
     st["color"] = str(st.get("color") or "ffb020").lstrip("#")[:6]
-    try:
-        st["duration"] = max(EVENT_MIN_SCREEN_S, min(60, int(st.get("duration", EVENT_MIN_SCREEN_S))))
-    except (TypeError, ValueError):
-        st["duration"] = EVENT_MIN_SCREEN_S
+    # Migration of legacy events.json: old files without duration get the new 8 s default,
+    # older 3..30 values are clamped to the current 5..60 range.
+    st["duration"] = normalize_event_screen_s(st.get("duration"), EVENT_DEFAULT_SCREEN_S)
     st["active"] = bool(st.get("active", False))
     # rotation runtime (no wall-clock assumption: each event may last differently long)
     if "idx" not in st:
@@ -488,6 +502,66 @@ def _event_days_frame(event: dict, cfg: dict, days: int, target_today: bool = Fa
     return _event_days_compose(event, cfg, mask, x)
 
 
+def event_days_scrolls(event: dict, cfg: dict, days: int, target_today: bool = False,
+                      lang: str = "en") -> bool:
+    txt = _event_term_text(days, target_today, lang)
+    return event_text_mask(cfg, txt).width > EVENT_TERM_W
+
+
+def event_days_scroll_duration(event: dict, cfg: dict, days: int, target_today: bool = False,
+                               lang: str = "en") -> float:
+    """Full right-to-left marquee cycle (including the 4 px margin) or 0 when static."""
+    txt = _event_term_text(days, target_today, lang)
+    mask = event_text_mask(cfg, txt)
+    if mask.width <= EVENT_TERM_W:
+        return 0.0
+    return (EVENT_TERM_W + mask.width + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
+
+
+def event_days_screen_duration(event: dict, cfg: dict, days: int, target_today: bool = False,
+                               lang: str = "en") -> float:
+    """The "N days" screen holds the configured interval, extended to finish a marquee pass."""
+    screen_s = float(normalize_event_screen_s(cfg.get("duration")))
+    scroll_s = event_days_scroll_duration(event, cfg, days, target_today, lang)
+    return max(screen_s, scroll_s) if scroll_s > 0 else screen_s
+
+
+def _event_days_timed_frames(event: dict, cfg: dict, days: int, target_today: bool = False,
+                             lang: str = "en") -> tuple[list[Image.Image], list[int], float]:
+    """Timed frames for the icon + day term screen.
+
+    A fitting term stays centered for the whole configured screen interval. A term wider
+    than 48 px scrolls in the canonical 16 px face from the right edge to complete
+    disappearance on the left at 20 px/s (px/50ms), then holds its final (icon-only)
+    frame until the screen interval ends.
+    """
+    txt = _event_term_text(days, target_today, lang)
+    mask = event_text_mask(cfg, txt)
+    screen_s = float(normalize_event_screen_s(cfg.get("duration")))
+    if mask.width <= EVENT_TERM_W:
+        dur = screen_s
+        n = max(1, int(round(dur * 1000 / EVENT_FRAME_MS)))
+        frame = _event_days_compose(event, cfg, mask, EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2)
+        return [frame] * n, [EVENT_FRAME_MS] * n, dur
+    scroll_s = (EVENT_TERM_W + mask.width + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
+    dur = max(screen_s, scroll_s)
+    base_ms = EVENT_COUNT_STEP_MS
+    n_scroll = max(1, int(round(scroll_s * 1000 / base_ms)))
+    frames: list[Image.Image] = []
+    delays: list[int] = []
+    x0 = W + 2  # 2 px before the 48 px text window (fully hidden right)
+    for i in range(n_scroll):
+        frames.append(_event_days_compose(event, cfg, mask, x0 - i))
+        delays.append(base_ms)
+    extra_ms = max(0, int(round((dur - scroll_s) * 1000)))
+    while extra_ms > 0:
+        step = min(EVENT_HOLD_STEP_MS, extra_ms)
+        frames.append(frames[-1])
+        delays.append(step)
+        extra_ms -= step
+    return frames, delays, sum(delays) / 1000.0
+
+
 def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = False,
                        lang: str = "en", count_frames: int = 1) -> list[Image.Image]:
     """Frames for the icon + days screen; long terms marquee instead of changing font."""
@@ -497,18 +571,31 @@ def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = F
     if mask.width <= EVENT_TERM_W:
         frame = _event_days_compose(event, cfg, mask, EVENT_TERM_X0 + (EVENT_TERM_W - mask.width) // 2)
         return [frame] * n
+    frames, _delays, _dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
     if n == 1:
-        return [_event_days_compose(event, cfg, mask, EVENT_TERM_X0)]
-    offsets = kfonts.scroll_offsets(mask.width, EVENT_TERM_W, frame_ms=EVENT_FRAME_MS,
-                                    speed=EVENT_SCROLL_SPEED)
-    frames: list[Image.Image] = []
-    for i in range(n):
-        # Smooth ping-pong at the shared readable marquee speed (20 px/s): starts
-        # left-aligned, reveals the whole tail, returns without font swaps/shrinking.
-        off = offsets[i % len(offsets)]
-        x = EVENT_TERM_X0 - off
-        frames.append(_event_days_compose(event, cfg, mask, x))
-    return frames
+        return [frames[0]]
+    total = len(frames)
+    if n >= total:
+        return frames + [frames[-1]] * (n - total)
+    idxs = [int(round(i * (total - 1) / float(n - 1))) for i in range(n)]
+    return [frames[i] for i in idxs]
+
+
+def build_event_days_screen_media(event: dict, cfg: dict, days: int, target_today: bool = False,
+                                  lang: str = "en", hold_tail: bool = True) -> dict:
+    """GIF for one "N days" screen (used by the live rotation FSM)."""
+    base_frames, base_delays, dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
+    frames, delays, gif = _pack_timed_gif(base_frames, base_delays,
+                                          hold_ms=EVENT_ROTATE_HOLD_MS if hold_tail else 0)
+    return {
+        "gif": gif,
+        "sprite": _sprite_png(frames),
+        "frames": len(frames),
+        "interval_ms": EVENT_FRAME_MS,
+        "total_s": sum(delays) / 1000.0,
+        "screen_s": dur,
+        "days": days,
+    }
 
 
 def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.Image:
@@ -641,31 +728,99 @@ def _draw_sparkles_around_text(im: Image.Image, t_sec: float, mask: Image.Image,
             _add_px(px, sx, sy, c[0] * k, c[1] * k, c[2] * k)
 
 
+def _subsample_timed(frames: list[Image.Image], delays: list[int], stride: int) -> tuple[list[Image.Image], list[int]]:
+    """Drop every other frame while keeping the exact total animation duration."""
+    stride = max(1, int(stride))
+    if stride <= 1 or len(frames) <= 2:
+        return list(frames), list(delays)
+    indices = list(range(0, len(frames), stride))
+    if indices[-1] != len(frames) - 1:
+        indices.append(len(frames) - 1)
+    out_frames = [frames[i] for i in indices]
+    out_delays: list[int] = []
+    for j, i in enumerate(indices):
+        end_i = indices[j + 1] if j + 1 < len(indices) else len(frames)
+        out_delays.append(sum(delays[i:end_i]))
+    return out_frames, out_delays
+
+
+def _encode_timed_gif(frames: list[Image.Image], delays: list[int], max_bytes: int = 25500
+                      ) -> tuple[list[Image.Image], list[int], bytes]:
+    """Encode timed frames, stepping down fps/colours only if the 25.5 KB GIF cap is hit."""
+    for stride in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32):
+        fs, ds = _subsample_timed(frames, delays, stride)
+        for colors in (16, 8, 4):
+            gif = _encode_gif(fs, EVENT_FRAME_MS, n_colors=colors, delays_ms=ds)
+            if len(gif) <= max_bytes:
+                return fs, ds, gif
+    fs, ds = _subsample_timed(frames, delays, 64)
+    return fs, ds, _encode_gif(fs, EVENT_FRAME_MS, n_colors=4, delays_ms=ds)
+
+
+def _pack_timed_gif(base_frames: list[Image.Image], base_delays: list[int], hold_ms: int = 0,
+                    max_bytes: int = 25500) -> tuple[list[Image.Image], list[int], bytes]:
+    """Encode logical frames and append an optional hold tail outside the size downsampling."""
+    last_err: tuple[list[Image.Image], list[int], bytes] | None = None
+    for stride in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64):
+        fs, ds = _subsample_timed(base_frames, base_delays, stride)
+        frames = list(fs)
+        delays = list(ds)
+        if hold_ms > 0:
+            _append_event_hold(frames, delays, hold_ms)
+        for colors in (16, 8, 4):
+            gif = _encode_gif(frames, EVENT_FRAME_MS, n_colors=colors, delays_ms=delays)
+            last_err = (frames, delays, gif)
+            if len(gif) <= max_bytes:
+                return last_err
+    assert last_err is not None
+    return last_err
+
+
+def _event_title_timed_frames(event: dict, cfg: dict) -> tuple[list[Image.Image], list[int], float]:
+    """Timed frames for the title screen.
+
+    Short titles (<= 64 px) stay centered for "Смена экранов, с" seconds. Longer
+    titles scroll right-to-left at 20 px/s across (64 + text width + 4 px) and only
+    finish after the last pixel has completely left the panel on the left.
+    """
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    title = event.get("name") or ""
+    mask = event_title_mask(cfg, title)
+    tw = mask.width
+    if tw <= W:
+        dur = float(normalize_event_screen_s(cfg.get("duration")))
+        n = max(1, int(round(dur * 1000 / EVENT_FRAME_MS)))
+        im = Image.new("RGB", (W, H), BLACK)
+        kfonts.paste_strip(im, mask, (W - tw) // 2, accent)
+        return [im] * n, [EVENT_FRAME_MS] * n, n * EVENT_FRAME_MS / 1000.0
+    dur = (W + tw + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
+    base_ms = EVENT_COUNT_STEP_MS
+    n = max(1, int(round(dur * 1000 / base_ms)))
+    frames: list[Image.Image] = []
+    for i in range(n):
+        # 1 px per 50 ms = 20 px/s; starts 2 px off the right edge, ends 2 px off the left.
+        x = W + 2 - i
+        im = Image.new("RGB", (W, H), BLACK)
+        kfonts.paste_strip(im, mask, x, accent)
+        frames.append(im)
+    return frames, [base_ms] * n, sum([base_ms] * n) / 1000.0
+
+
 def build_event_title_only_media(event: dict, cfg: dict, hold_tail: bool = True, lang: str = "en") -> dict:
     """Title-only GIF used before the live per-second '< 24h' countdown interval."""
-    title_s = event_title_duration(event, cfg)
-    iv = EVENT_FRAME_MS
-
-    def pack(base: list[Image.Image], step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
-        frames = list(base)
-        delays = [step_ms] * len(frames)
-        if hold_tail:
-            _append_event_hold(frames, delays, EVENT_LIVE_HOLD_MS)
-        return frames, delays, _encode_gif(frames, step_ms, delays_ms=delays)
-
-    base = _event_title_frames(event, cfg, title_s)
-    frames, delays, gif = pack(base, iv)
-    if len(gif) > 25500 and len(base) > 4:
-        iv = EVENT_FRAME_MS * 2
-        base = base[::2]
-        frames, delays, gif = pack(base, iv)
+    base_frames, base_delays, dur = _event_title_timed_frames(event, cfg)
+    frames, delays, gif = _pack_timed_gif(
+        base_frames, base_delays,
+        hold_ms=EVENT_LIVE_HOLD_MS if hold_tail else 0,
+    )
     total_s = sum(delays) / 1000.0
     return {
         "gif": gif,
         "sprite": _sprite_png(frames),
         "frames": len(frames),
-        "interval_ms": iv,
+        "interval_ms": EVENT_FRAME_MS,
         "total_s": total_s,
+        "title_s": dur,
         "label": f"событие «{event.get('name') or ''}»" if str(lang or "en").strip().lower() == "ru" else f"event “{event.get('name') or ''}”",
     }
 
@@ -694,12 +849,12 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
             _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_txt)
             frames.append(im)
     else:
-        scroll_s = max(4.0, round((W + tw) / EVENT_SCROLL_SPEED, 1))
+        scroll_s = max(4.0, round((W + tw + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED, 1))
         n_txt = max(20, int(round(scroll_s * 1000.0 / iv)))
-        total_travel = W + tw
+        total_travel = W + tw + EVENT_SCROLL_MARGIN
         for i in range(n_txt):
             frac = i / float(max(1, n_txt - 1))
-            x_left = int(round(W - total_travel * frac))
+            x_left = int(round(W + 2 - total_travel * frac))
             im = Image.new("RGB", (W, H), BLACK)
             kfonts.paste_strip(im, title_mask, x_left, accent)
             _draw_sparkles_around_text(im, (n_fw + i) * iv / 1000.0, title_mask, x_left)
@@ -725,12 +880,16 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en") -> dic
 
 
 def event_title_duration(event: dict, cfg: dict) -> float:
-    """Seconds for the title screen: >= 5 s, and for long titles the full scroll by text width."""
+    """Seconds for the title screen.
+
+    Short titles stay static for the configured screen interval; long titles scroll the
+    full (64 + text width + 4 px) travel at 20 px/s, i.e. until completely gone left.
+    """
     title = event.get("name") or ""
     tw = event_title_mask(cfg, title).width
     if tw <= W:
-        return float(EVENT_MIN_SCREEN_S)
-    return float(max(EVENT_MIN_SCREEN_S, round((W + tw) / EVENT_SCROLL_SPEED, 1)))
+        return float(normalize_event_screen_s(cfg.get("duration")))
+    return (W + tw + EVENT_SCROLL_MARGIN) / EVENT_SCROLL_SPEED
 
 
 def render_event_title_frame(event: dict, cfg: dict) -> Image.Image:
@@ -744,25 +903,7 @@ def render_event_title_frame(event: dict, cfg: dict) -> Image.Image:
 
 
 def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Image]:
-    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
-    title = event.get("name") or ""
-    mask = event_title_mask(cfg, title)
-    tw = mask.width
-    n = max(1, int(round(title_s * 1000 / EVENT_FRAME_MS)))
-    if tw <= W:
-        im = Image.new("RGB", (W, H), BLACK)
-        kfonts.paste_strip(im, mask, (W - tw) // 2, accent)
-        return [im] * n
-    # Smooth right-to-left scroll: enters from the right edge, crosses fully and exits left.
-    frames: list[Image.Image] = []
-    total_travel = W + tw
-    steps = max(2, n)
-    for i in range(n):
-        frac = i / float(steps - 1)
-        x_left = int(round(W - total_travel * frac))
-        im = Image.new("RGB", (W, H), BLACK)
-        kfonts.paste_strip(im, mask, x_left, accent)
-        frames.append(im)
+    frames, _delays, _dur = _event_title_timed_frames(event, cfg)
     return frames
 
 
@@ -772,33 +913,27 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     phase, val = event_phase(event, now)
     if phase == "celebrate":
         return build_event_celebrate_media(event, cfg, lang)
-    count_s = float(max(EVENT_MIN_SCREEN_S, min(60, int(cfg.get("duration", EVENT_MIN_SCREEN_S)))))
+    count_s = float(normalize_event_screen_s(cfg.get("duration")))
     title_s = event_title_duration(event, cfg)
-    title_scrolls = event_title_mask(cfg, event.get("name") or "").width > W
+    title_frames, title_delays, _title_dur = _event_title_timed_frames(event, cfg)
     if phase == "countdown":
-        # Preview/sprite GIF: event title first, then real per-second HH:MM:SS ticks (icon + term).
-        secs = max(3, min(10, int(round(count_s))))
-        bframes = _event_title_frames(event, cfg, title_s)
-        frames: list[Image.Image] = list(bframes)
-        if title_scrolls:
-            frames += [Image.new("RGB", (W, H), BLACK)] * 4
+        # Preview GIF: exact title screen, then N live per-second HH:MM:SS frames.
+        frames: list[Image.Image] = list(title_frames)
+        delays: list[int] = list(title_delays)
         per_sec = max(1, int(round(1000 / EVENT_FRAME_MS)))
+        secs = max(1, int(round(count_s)))
         for s in range(secs):
             fr = render_event_countdown_frame(event, cfg, max(1, val - s))
             frames.extend([fr] * per_sec)
-        gif = _encode_gif(frames, EVENT_FRAME_MS)
-        iv = EVENT_FRAME_MS
-        if len(gif) > 25500 and len(frames) > 8:
-            frames = frames[::2]
-            iv = EVENT_FRAME_MS * 2
-            gif = _encode_gif(frames, iv)
+            delays.extend([EVENT_FRAME_MS] * per_sec)
+        enc_frames, enc_delays, gif = _encode_timed_gif(frames, delays)
         hh, mm, ss = val // 3600, (val % 3600) // 60, val % 60
         return {
             "gif": gif,
-            "sprite": _sprite_png(frames),
-            "frames": len(frames),
-            "interval_ms": iv,
-            "total_s": len(frames) * iv / 1000.0,
+            "sprite": _sprite_png(enc_frames),
+            "frames": len(enc_frames),
+            "interval_ms": EVENT_FRAME_MS,
+            "total_s": sum(enc_delays) / 1000.0,
             "count_s": count_s,
             "title_s": title_s,
             "days": 0,
@@ -807,35 +942,23 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
         }
 
     days = val
-    n_count = max(1, int(round(count_s * 1000 / EVENT_FRAME_MS)))
-    aframes = _event_days_frames(event, cfg, days, False, lang, n_count)
-    bframes = _event_title_frames(event, cfg, title_s)
-    # Consistent order everywhere: event title first, then icon + remaining term.
-    iv = EVENT_FRAME_MS
-
-    def pack(title_frames: list[Image.Image], day_frames: list[Image.Image], step_ms: int) -> tuple[list[Image.Image], list[int], bytes]:
-        frames = list(title_frames) + list(day_frames)
-        delays = [step_ms] * len(frames)
-        if multi:
-            # Keep the last (icon + term) frame on screen while the next event GIF uploads,
-            # without letting the file grow past the 25.5 KB panel GIF cap.
-            _append_event_hold(frames, delays, EVENT_ROTATE_HOLD_MS)
-        return frames, delays, _encode_gif(frames, step_ms, delays_ms=delays)
-
-    frames, delays, gif = pack(bframes, aframes, EVENT_FRAME_MS)
-    if len(gif) > 25500 and len(bframes) > 2:
-        iv = EVENT_FRAME_MS * 2
-        a2 = aframes[::2] or aframes[:1]
-        frames, delays, gif = pack(bframes[::2], a2, iv)
-    total_s = sum(delays) / 1000.0
-    sprite = _sprite_png(frames)
+    day_frames, day_delays, _day_dur = _event_days_timed_frames(event, cfg, days, False, lang)
+    frames = list(title_frames) + list(day_frames)
+    delays = list(title_delays) + list(day_delays)
+    if multi:
+        # Preview multi-event GIFs keep the guard tail used by legacy callers; the live
+        # FSM schedules the next screen explicitly instead of relying on it.
+        _append_event_hold(frames, delays, EVENT_ROTATE_HOLD_MS)
+    enc_frames, enc_delays, gif = _encode_timed_gif(frames, delays)
+    total_s = sum(enc_delays) / 1000.0
+    sprite = _sprite_png(enc_frames)
     if ru:
         day_label = "прошло" if days < 0 else plural_days(days, "ru")
         ev_label = f"событие «{event['name']}» · {day_label}"
     else:
         day_label = "passed" if days < 0 else plural_days(days, "en")
         ev_label = f"event “{event['name']}” · {day_label}"
-    return {"gif": gif, "sprite": sprite, "frames": len(frames), "interval_ms": iv,
+    return {"gif": gif, "sprite": sprite, "frames": len(enc_frames), "interval_ms": EVENT_FRAME_MS,
             "total_s": total_s, "count_s": count_s, "title_s": title_s, "days": days,
             "phase": phase, "label": ev_label}
 
