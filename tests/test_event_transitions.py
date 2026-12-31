@@ -270,11 +270,13 @@ class _Scenario:
 
     def __init__(self, tmp: str, items: list[dict], base_now: datetime,
                  image_delay: float = 0.2, gif_delay: float = 0.2,
-                 duration: int = 5, show_delay: float = 0.05, bridge: _FakeBridge | None = None):
+                 duration: int = 5, show_delay: float = 0.05, bridge: _FakeBridge | None = None,
+                 countdown_lead_min: int | None = None):
         self.tmp = tmp
         self.items = items
         self.base_now = base_now
         self.duration = duration
+        self.countdown_lead_min = countdown_lead_min
         self.clock = _FakeTime()
         self.bridge = bridge or _FakeBridge(self.clock, image_delay=image_delay,
                                             gif_delay=gif_delay, show_delay=show_delay)
@@ -295,12 +297,15 @@ class _Scenario:
         main._event_prefetch_key = ""
         main._event_stage_task = None
         main._event_stage_task_gen = -1
-        extras.save_events({
+        initial = {
             "active": True, "font": "pixel", "color": "ffb020", "duration": self.duration,
             "idx": 0, "sub_stage": "title", "shown_at": 0.0, "cd_ticks": 0,
             "last_cd_val": -1, "last_key": "", "last_attempt": 0, "stage_dur": None,
             "items": [dict(e) for e in self.items],
-        })
+        }
+        if self.countdown_lead_min is not None:
+            initial["countdown_lead_min"] = self.countdown_lead_min
+        extras.save_events(initial)
         fake_clock = mock.Mock()
         fake_clock.time.side_effect = self.clock.time
         fake_clock.perf_counter.side_effect = self.clock.perf_counter
@@ -1004,8 +1009,11 @@ class MidnightSaluteTest(unittest.IsolatedAsyncioTestCase):
 
     async def _run_midnight(self, base_now: datetime, duration: int, gif_delay: float):
         with tempfile.TemporaryDirectory() as tmp:
+            # Legacy rotation behavior (countdown_lead_min=0); continuous countdown has its
+            # own regression tests in test_event_continuous.py.
             async with _Scenario(tmp, [self.ny, self.next_ev], base_now,
-                                 image_delay=0.2, gif_delay=gif_delay, duration=duration) as sc:
+                                 image_delay=0.2, gif_delay=gif_delay, duration=duration,
+                                 countdown_lead_min=0) as sc:
                 target_at = sc.clock.t + (datetime(2026, 1, 1, 0, 0) - base_now).total_seconds()
                 end = target_at + 1.0
                 while sc.clock.t < end:
@@ -1063,7 +1071,8 @@ class MidnightSaluteTest(unittest.IsolatedAsyncioTestCase):
         base_now = datetime(2025, 12, 31, 23, 59, 53)
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(tmp, [self.ny, self.next_ev, third], base_now,
-                                 image_delay=0.2, gif_delay=1.0, duration=5) as sc:
+                                 image_delay=0.2, gif_delay=1.0, duration=5,
+                                 countdown_lead_min=0) as sc:
                 target_at = sc.clock.t + (datetime(2026, 1, 1, 0, 0) - base_now).total_seconds()
                 end = target_at + 1.0
                 while sc.clock.t < end:
@@ -1198,7 +1207,7 @@ class QueuedSlowBridgeTest(unittest.IsolatedAsyncioTestCase):
         base_now = datetime(2025, 12, 31, 23, 59, 49)
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(tmp, [short, XMAS], base_now, image_delay=2.0, gif_delay=2.0,
-                                 duration=8, show_delay=0.15) as sc:
+                                 duration=8, show_delay=0.15, countdown_lead_min=0) as sc:
                 target_at = sc.clock.t + (datetime(2026, 1, 1, 0, 0) - base_now).total_seconds()
                 end = target_at + 0.8
                 while sc.clock.t < end:

@@ -919,6 +919,8 @@
   "Режим сна (шлюз)": "Sleep mode (gateway)",
   "Смена экранов, сек": "Screen interval, sec",
   "Смена экранов, с": "Screen interval, s",
+  "Непрерывный отсчёт, мин до события": "Continuous countdown, min before event",
+  "«Смена экранов, с» — длительность каждого экрана при обычной ротации. «Непрерывный отсчёт, мин до события» — за сколько минут до ближайшего события «События» фиксируются на нём и показывают непрерывный таймер ЧЧ:ММ:СС без смены экранов до самого салюта; 0 — выключено.": "“Screen interval, s” is the duration of each screen during normal rotation. “Continuous countdown, min before event” sets how many minutes before the nearest event Events locks onto it and shows a continuous HH:MM:SS timer without switching screens until the fireworks; 0 disables it.",
   "5 с": "5 s",
   "8 с": "8 s",
   "12 с": "12 s",

@@ -258,12 +258,17 @@ EVENT_FIREWORK_MS = 80
 EVENT_MIN_SCREEN_S = 5      # "Смена экранов, с": allowed range 5..60, default 8 s
 EVENT_MAX_SCREEN_S = 60
 EVENT_DEFAULT_SCREEN_S = 8
+EVENT_MIN_COUNTDOWN_LEAD_MIN = 0     # 0 = continuous countdown disabled (legacy rotation)
+EVENT_MAX_COUNTDOWN_LEAD_MIN = 120   # last N minutes before an event are a continuous countdown
+EVENT_DEFAULT_COUNTDOWN_LEAD_MIN = 10
+EVENT_CONT_SEGMENT_S = 60   # one panel GIF segment of a long countdown (<= 25.5 KB, 1 s/frame)
 EVENT_SCROLL_MARGIN = 4     # extra 4 px of travel: 2 px before entering, 2 px after leaving
 EVENT_COUNT_STEP_MS = 50    # 20 fps grid for exact 20 px/s marquee travel
 EVENTS_FILE = DATA_DIR / "events.json"
 EVENT_ICONS = ["gift", "tree", "cake", "case", "heart", "star", "balloon"]
 EVENTS_DEFAULT = {
     "active": False, "font": "pixel", "color": "ffb020", "duration": EVENT_DEFAULT_SCREEN_S,
+    "countdown_lead_min": EVENT_DEFAULT_COUNTDOWN_LEAD_MIN,
     "items": [], "last_key": "", "last_attempt": 0, "last_push": 0, "was_connected": False,
 }
 
@@ -290,6 +295,17 @@ def normalize_event_screen_s(value, default: int = EVENT_DEFAULT_SCREEN_S) -> in
     except (TypeError, ValueError):
         return int(default)
     return max(EVENT_MIN_SCREEN_S, min(EVENT_MAX_SCREEN_S, n))
+
+
+def normalize_event_countdown_lead_min(value, default: int = EVENT_DEFAULT_COUNTDOWN_LEAD_MIN) -> int:
+    """Clamp "Непрерывный отсчёт, мин до события" to an integer 0..120 minutes (0 = off)."""
+    if value is None or value == "" or isinstance(value, bool):
+        return int(default)
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError):
+        return int(default)
+    return max(EVENT_MIN_COUNTDOWN_LEAD_MIN, min(EVENT_MAX_COUNTDOWN_LEAD_MIN, n))
 
 
 def _append_event_hold(frames: list[Image.Image], delays: list[int], hold_ms: int) -> None:
@@ -335,8 +351,13 @@ def load_events() -> dict:
     st["font"] = kfonts.normalize_font(st.get("font"))
     st["color"] = str(st.get("color") or "ffb020").lstrip("#")[:6]
     # Migration of legacy events.json: old files without duration get the new 8 s default,
-    # older 3..30 values are clamped to the current 5..60 range.
+    # older 3..30 values are clamped to the current 5..60 range. Old files without
+    # countdown_lead_min get the default 10-minute continuous countdown window; an explicit
+    # 0 disables the continuous mode and keeps the legacy rotation.
     st["duration"] = normalize_event_screen_s(st.get("duration"), EVENT_DEFAULT_SCREEN_S)
+    st["countdown_lead_min"] = normalize_event_countdown_lead_min(
+        st.get("countdown_lead_min"), EVENT_DEFAULT_COUNTDOWN_LEAD_MIN,
+    )
     st["active"] = bool(st.get("active", False))
     # rotation runtime (no wall-clock assumption: each event may last differently long)
     if "idx" not in st:
@@ -456,6 +477,35 @@ def sorted_events(items, now: Optional[datetime] = None) -> list[dict]:
             return (1, ts if ds > 0 else (now.timestamp() - ds * 0.001 - 1.0))
         return (2, -ts)
     return sorted([dict(e) for e in (items or [])], key=key)
+
+
+def event_continuous_choice(items, now: Optional[datetime] = None, st: Optional[dict] = None
+                            ) -> Optional[tuple[int, dict, float]]:
+    """Nearest upcoming event inside the continuous-countdown window: (idx, event, seconds_left).
+
+    ``st`` is the Events state (uses countdown_lead_min, 0 = disabled). Returns None when
+    disabled or when no future event is within 0 < seconds_left <= lead_min * 60.
+    """
+    now = now or datetime.now()
+    st = st if isinstance(st, dict) else {}
+    lead = normalize_event_countdown_lead_min(
+        st.get("countdown_lead_min"), EVENT_DEFAULT_COUNTDOWN_LEAD_MIN,
+    )
+    if lead <= 0:
+        return None
+    window = float(lead) * 60.0
+    best: Optional[tuple[int, dict, float]] = None
+    for i, ev in enumerate(items or []):
+        if not isinstance(ev, dict):
+            continue
+        try:
+            ds = event_seconds_left(ev, now)
+        except Exception:  # noqa: BLE001
+            continue
+        if 0.0 < ds <= window + 1e-6:
+            if best is None or ds < best[2]:
+                best = (i, ev, float(ds))
+    return best
 
 
 def normalize_lang(lang: Optional[str]) -> str:
@@ -978,9 +1028,16 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
     title_frames, title_delays, _title_dur = _event_title_timed_frames(event, cfg)
     if phase == "countdown":
         # Preview GIF: exact title screen, then N live per-second HH:MM:SS frames with
-        # 1000 ms GIF delays (the same local timing the panel uses).
-        frames: list[Image.Image] = list(title_frames)
-        delays: list[int] = list(title_delays)
+        # 1000 ms GIF delays (the same local timing the panel uses). Inside the continuous
+        # countdown window the runtime stays on the countdown screen, so preview mirrors it.
+        lead = normalize_event_countdown_lead_min(cfg.get("countdown_lead_min"))
+        continuous = False
+        try:
+            continuous = lead > 0 and 0.0 < event_seconds_left(event, now) <= lead * 60.0 + 1e-6
+        except Exception:  # noqa: BLE001
+            continuous = False
+        frames: list[Image.Image] = [] if continuous else list(title_frames)
+        delays: list[int] = [] if continuous else list(title_delays)
         cnt_frames, cnt_delays = _event_countdown_timed_frames(event, cfg, val, int(round(count_s)))
         frames.extend(cnt_frames)
         delays.extend(cnt_delays)
@@ -993,10 +1050,12 @@ def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, mu
             "interval_ms": EVENT_FRAME_MS,
             "total_s": sum(enc_delays) / 1000.0,
             "count_s": count_s,
-            "title_s": title_s,
+            "title_s": 0.0 if continuous else title_s,
             "days": 0,
             "phase": "countdown",
-            "label": f"событие «{event['name']}» · {hh:02d}:{mm:02d}:{ss:02d}" if ru else f"event “{event['name']}” · {hh:02d}:{mm:02d}:{ss:02d}",
+            "continuous": continuous,
+            "label": (f"событие «{event['name']}» · {hh:02d}:{mm:02d}:{ss:02d}" if ru
+                      else f"event “{event['name']}” · {hh:02d}:{mm:02d}:{ss:02d}"),
         }
 
     days = val

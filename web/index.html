@@ -465,6 +465,7 @@
             <div class="field"><label class="lbl micro" for="evFont">Шрифт</label><select id="evFont"></select></div>
             <div class="field color-field"><label class="lbl micro" for="evColor">Цвет</label><input type="hidden" id="evColor" value="#ffb020" data-kcp-color></div>
             <div class="field"><label class="lbl micro" for="evDuration">Смена экранов, с</label><input type="number" id="evDuration" min="5" max="60" value="8"></div>
+            <div class="field"><label class="lbl micro" for="evCountLead">Непрерывный отсчёт, мин до события</label><input type="number" id="evCountLead" min="0" max="120" value="10"></div>
             <div class="field grow"><label class="lbl micro">Превью</label><div class="ex-mini"><img id="evPreviewImg" alt=""></div></div>
           </div>
           <div id="evList" class="ex-list"></div>
@@ -475,6 +476,7 @@
             <button class="btn primary" id="evShow" type="button">Старт</button>
           </div>
           <div class="hint callout">События хранятся на сервере в <code>events.json</code>. Когда до события больше суток — сначала показываются название, затем иконка с числом дней. В последние 24 часа после названия включается <b>живой посекундный отсчёт ЧЧ:ММ:СС</b> рядом с иконкой. В момент наступления события запускаются <b>праздничный фейерверк и название события</b>; с галочкой <b>«Ежегодно»</b> после 24 часов салюта дата сама переносится на следующий год.</div>
+          <div class="hint callout">«Смена экранов, с» — длительность каждого экрана при обычной ротации. «Непрерывный отсчёт, мин до события» — за сколько минут до ближайшего события «События» фиксируются на нём и показывают непрерывный таймер ЧЧ:ММ:СС без смены экранов до самого салюта; 0 — выключено.</div>
         </div>
 
         <!-- REMINDERS -->
