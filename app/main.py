@@ -45,7 +45,7 @@ FX_IDS = {"blink", "typewriter", "slide", "decode", "scanline", "wave", "pulse",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 # Human version (footer, manifest, /api/version) and content hash used as ?version= on every
 # static asset (app.js?version=..., style.css?version=..., manifest, icons, service worker).
-APP_VERSION = "0.17.16"
+APP_VERSION = "0.17.17"
 _ASSET_FILES = (
     "index.html", "i18n.js", "app.js", "style.css", "manifest.webmanifest", "service-worker.js",
     "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
@@ -3643,19 +3643,21 @@ def _event_total_s(event: dict, st: dict) -> float:
 # ---- Events RAM prefetch / strict screen FSM / hardware-timed GIF + SHOW_IMG prime pipeline
 # Every event is a sequence of explicit screens:
 #   title (static PNG or full-exit scrolling GIF) -> count (local N-second hardware countdown GIF)
-#   title -> days (compact RLE-merged static GIF or full-exit scrolling GIF) -> next title ...
-#   cont (90-second local hardware countdown GIF segments in countdown_lead_min window) -> celebrate_gif
-# Hardware rules (AC6951C + ESP32 gateway v2.8.2):
+#   title -> days (compact RLE-merged static GIF <= 30 s/frame or full-exit scrolling GIF) -> next title ...
+#   cont (12-second balanced single-RPC hardware countdown GIF segments in countdown_lead_min window) -> celebrate_gif
+# Hardware rules (P0AE AC6951C + ESP32 gateway v2.8.2):
 #   1. Any file upload to panel flash (SEND_FILE 0x07, including the old background POST /stage)
 #      immediately stops the active GIF decoder. Therefore Events NEVER calls POST /stage and
 #      NEVER sends any BLE upload while an animated GIF (title_gif, scrolling days_gif, count_gif,
 #      cont_gif, or celebrate_gif) is playing on screen (lead = 0.0).
-#   2. During count_gif (5-60 s) and cont_gif (90 s segments), AC6951C's internal crystal timer
-#      ticks seconds at an exact 1.000 s cadence with zero Wi-Fi/BLE jitter and zero flash writes.
-#   3. At every GIF transition, bridge POST /gif primes frame 0 via a tiny SHOW_IMG (mode 8) before
-#      uploading the GIF and issuing SHOW_GIF (mode 2), illuminating frame 0 in ~120 ms and
-#      guaranteeing a real IMG->GIF mode transition on AC6951C. Frame 0's GCE delay (first_delay_ms)
-#      compensates the BLE upload time so consecutive segments stay phase-locked to wall clock.
+#   2. During count_gif (5-60 s) and cont_gif (7-13 s balanced segments, <= 3.5 KB single-RPC),
+#      AC6951C's 24 MHz crystal timer ticks seconds at an exact 1.000 s cadence with zero BLE traffic.
+#   3. AC6951C mode_switch case 2 (SHOW_GIF, 0x1E1CF52) clears framebuffer 0xAF18 and adds +100 ms
+#      startup before decoding frame 0, while its GIF delay adder (0x1E293E4) uses signed int16_t
+#      (max 32,767 ms -> holds split at <= 30,000 ms). At every countdown/celebrate GIF transition,
+#      POST /gif primes via SHOW_IMG (mode 8, using custom prime_b64 when the upload crosses an
+#      integer second boundary) before SHOW_GIF (mode 2), and frame 0's first_delay_ms compensates
+#      both the byte-calibrated BLE upload latency and the +100 ms SHOW_GIF startup.
 _EVENT_MEDIA_CACHE_MAX = 12
 _event_media_cache: dict[str, dict] = {}
 _live_event_sprite_cache: dict[str, tuple[bytes, int, int, str]] = {}
@@ -3666,6 +3668,11 @@ _event_cache_epoch: int = 0
 _event_gif_upload_s: float = 0.0
 _event_small_gif_upload_s: float = 0.0
 _event_img_upload_s: float = 0.0
+_event_ble_scale: float = 0.0
+_AC6951C_SHOW_GIF_STARTUP_S = 0.10
+_EVENT_BLE_DEFAULT_BPS = 9000.0
+_EVENT_BLE_RPC_OVERHEAD_S = 0.12
+_EVENT_PRIME_PNG_EST_BYTES = 420
 _EVENT_TARGET_EPS = 0.003
 
 
@@ -3683,12 +3690,40 @@ def _reset_event_prefetch_cache() -> None:
     _live_event_cd_memo = ("", b"")
 
 
-def _record_event_upload(kind: str, dt: float, n_bytes: int = 0) -> None:
-    """Track measured BLE upload latency per media kind/size bucket."""
-    global _event_gif_upload_s, _event_small_gif_upload_s, _event_img_upload_s
-    if not (0.01 <= dt <= 8.0):
+def _event_raw_img_s(n_bytes: int = _EVENT_PRIME_PNG_EST_BYTES) -> float:
+    return _EVENT_BLE_RPC_OVERHEAD_S + max(100, int(n_bytes)) / _EVENT_BLE_DEFAULT_BPS
+
+
+def _event_raw_gif_s(n_bytes: int, primed: bool = True) -> float:
+    p_s = _event_raw_img_s(_EVENT_PRIME_PNG_EST_BYTES) if primed else 0.0
+    g_s = _EVENT_BLE_RPC_OVERHEAD_S + max(250, int(n_bytes)) / _EVENT_BLE_DEFAULT_BPS
+    return p_s + g_s
+
+
+def _event_eff_ble_scale() -> float:
+    if _event_gif_upload_s <= 0 and _event_small_gif_upload_s <= 0 and _event_img_upload_s <= 0:
+        return 1.0
+    return max(0.35, min(3.0, _event_ble_scale if _event_ble_scale > 0 else 1.0))
+
+
+def _event_est_countdown_bytes(n_ticks: int) -> int:
+    return 280 + 244 * max(1, int(n_ticks))
+
+
+def _record_event_upload(kind: str, dt: float, n_bytes: int = 0, primed: bool = True) -> None:
+    """Track measured BLE upload latency and calibrate the linear byte-rate scale factor."""
+    global _event_gif_upload_s, _event_small_gif_upload_s, _event_img_upload_s, _event_ble_scale
+    if not (0.01 <= dt <= 12.0):
         return
+    uninitialized = (
+        _event_gif_upload_s <= 0 and _event_small_gif_upload_s <= 0 and _event_img_upload_s <= 0
+    )
     if kind in ("title_gif", "celebrate_gif", "days_gif", "count_gif", "cont_gif"):
+        raw_pred = _event_raw_gif_s(n_bytes if n_bytes > 0 else 3200, primed=primed)
+        obs_scale = max(0.35, min(3.0, dt / max(0.05, raw_pred)))
+        _event_ble_scale = obs_scale if (uninitialized or _event_ble_scale <= 0) else (
+            0.65 * _event_ble_scale + 0.35 * obs_scale
+        )
         if 0 < n_bytes <= 3500:
             _event_small_gif_upload_s = (
                 dt if _event_small_gif_upload_s <= 0 else (0.6 * _event_small_gif_upload_s + 0.4 * dt)
@@ -3698,80 +3733,110 @@ def _record_event_upload(kind: str, dt: float, n_bytes: int = 0) -> None:
         else:
             _event_gif_upload_s = dt if _event_gif_upload_s <= 0 else (0.6 * _event_gif_upload_s + 0.4 * dt)
     elif kind in ("title_png", "count_png"):
+        raw_pred = _event_raw_img_s(n_bytes if n_bytes > 0 else _EVENT_PRIME_PNG_EST_BYTES)
+        obs_scale = max(0.35, min(3.0, dt / max(0.05, raw_pred)))
+        _event_ble_scale = obs_scale if (uninitialized or _event_ble_scale <= 0) else (
+            0.65 * _event_ble_scale + 0.35 * obs_scale
+        )
         _event_img_upload_s = dt if _event_img_upload_s <= 0 else (0.6 * _event_img_upload_s + 0.4 * dt)
+
+
+def _event_est_prime_s() -> float:
+    if _event_img_upload_s > 0:
+        return max(0.03, min(1.5, _event_img_upload_s))
+    return max(0.05, min(1.5, _event_eff_ble_scale() * _event_raw_img_s(_EVENT_PRIME_PNG_EST_BYTES)))
 
 
 def _event_img_lead() -> float:
     if _event_img_upload_s > 0:
         return max(0.03, min(2.0, _event_img_upload_s))
-    return max(0.0, min(2.0, _event_cd_lead))
+    return _event_est_prime_s()
 
 
 def _event_upload_lead(kind: str, n_bytes: int = 0) -> float:
-    """How early to start uploading after a static screen so the new screen lands on boundary."""
-    if kind in ("title_gif", "celebrate_gif", "days_gif", "count_gif", "cont_gif"):
-        if 0 < n_bytes <= 3500 and _event_small_gif_upload_s > 0:
-            return max(0.05, min(1.5, _event_small_gif_upload_s))
-        if _event_gif_upload_s > 0:
-            return max(0.05, min(1.5, _event_gif_upload_s))
-        if _event_small_gif_upload_s > 0:
-            return max(0.05, min(1.5, _event_small_gif_upload_s))
-        return _event_img_lead()
-    return _event_img_lead()
+    """How early to start uploading after a static title_png so the new screen lands on boundary."""
+    return _event_est_prime_s()
 
 
-def _event_estimated_gif_upload_s(kind: str, max_ticks: int = 0) -> float:
-    """Estimated total POST /gif duration (prime PNG + GIF upload) before SHOW_GIF starts frame 0."""
-    if kind == "count_gif" and 0 < max_ticks <= 15:
-        if _event_small_gif_upload_s > 0:
-            return min(2.5, float(_event_small_gif_upload_s))
-        if _event_gif_upload_s > 0:
-            return min(2.5, float(_event_gif_upload_s))
-        if _event_img_upload_s > 0:
-            return min(2.0, float(_event_img_upload_s) * 2.0)
-        return 0.30
-    if _event_gif_upload_s > 0:
-        return min(3.0, float(_event_gif_upload_s))
-    if _event_small_gif_upload_s > 0:
-        return min(2.5, float(_event_small_gif_upload_s))
-    if _event_img_upload_s > 0:
-        return min(2.5, float(_event_img_upload_s) * 2.0)
-    return 0.35
+def _event_estimated_gif_upload_s(
+    kind: str,
+    max_ticks: int = 0,
+    n_bytes: int = 0,
+    primed: bool = True,
+) -> float:
+    """Byte-calibrated POST /gif duration (SHOW_IMG prime + GIF upload) before SHOW_GIF starts."""
+    est_b = int(n_bytes) if n_bytes > 0 else (
+        _event_est_countdown_bytes(max_ticks) if max_ticks > 0 else 3200
+    )
+    prime_s = _event_est_prime_s() if primed else 0.0
+    gif_only_s = _event_eff_ble_scale() * (
+        _EVENT_BLE_RPC_OVERHEAD_S + max(250, est_b) / _EVENT_BLE_DEFAULT_BPS
+    )
+    return max(0.05, min(6.0, prime_s + gif_only_s))
 
 
 def _event_calibrate_countdown(
     ev: dict,
     boundary_dt: datetime,
     max_ticks: int,
-    est_u: float,
+    est_u: Optional[float] = None,
     prev_end_val: Optional[int] = None,
-) -> tuple[str, int, int, int]:
-    """Calibrate (resolved_phase, start_val, n_ticks, first_delay_ms) so local countdown GIFs
-    land on the exact wall-clock second after POST /gif finishes and never drift across joins."""
+    is_cont: bool = False,
+) -> tuple[str, int, int, int, int]:
+    """Calibrate (resolved_phase, start_val, prime_val, n_ticks, first_delay_ms) so local
+    countdown GIFs account for byte-proportional BLE upload + AC6951C +100 ms SHOW_GIF startup."""
     try:
         ds_boundary = float(extras.event_seconds_left(ev, boundary_dt))
     except Exception:  # noqa: BLE001
-        return ("countdown", 1, 1, 1000)
-    ds_land = ds_boundary - max(0.0, float(est_u))
+        return ("countdown", 1, 1, 1, 1000)
+    est_prime_s = _event_est_prime_s()
+    sv_guess = max(1, min(86399, int(math.ceil(max(0.05, ds_boundary - 0.75)))))
+    n_guess = (
+        extras.plan_event_cont_ticks(sv_guess)
+        if is_cont
+        else max(1, min(int(max_ticks), sv_guess))
+    )
+    post_s = (
+        float(est_u)
+        if est_u is not None
+        else _event_estimated_gif_upload_s(
+            "cont_gif" if is_cont else "count_gif", max_ticks=n_guess, primed=True,
+        )
+    )
+    ds_prime = ds_boundary - max(0.0, est_prime_s)
+    ds_frame0 = ds_boundary - (max(0.0, post_s) + _AC6951C_SHOW_GIF_STARTUP_S)
     if ds_boundary <= _EVENT_TARGET_EPS or (
-        ds_land <= _EVENT_TARGET_EPS and (prev_end_val is None or prev_end_val <= 1)
+        ds_frame0 <= 0.12 and (prev_end_val is None or prev_end_val <= 1)
     ):
-        return ("celebrate", 0, 0, 1000)
+        return ("celebrate", 0, 0, 0, 1000)
     if prev_end_val is not None and prev_end_val > 1:
         want_next = prev_end_val - 1
-        if ds_land >= want_next - 1.35:
+        if ds_frame0 >= want_next - 1.12:
             start_val = max(1, min(86399, want_next))
+            prime_val = start_val
         else:
-            start_val = max(1, min(86399, min(want_next, int(math.ceil(max(0.05, ds_land))))))
+            start_val = max(1, min(86399, min(want_next, int(math.ceil(max(0.05, ds_frame0))))))
+            p_cand = int(math.ceil(max(0.05, ds_prime)))
+            prime_val = max(start_val, min(86399, min(want_next, p_cand)))
     else:
-        eff_ds = ds_land if ds_land > 0.05 else max(0.05, ds_boundary)
+        eff_ds = ds_frame0 if ds_frame0 > 0.05 else max(0.05, ds_boundary)
         start_val = max(1, min(86399, int(math.ceil(eff_ds))))
-    n_ticks = max(1, min(int(max_ticks), start_val))
-    rem_s = ds_land - float(start_val - 1)
-    raw_ms = int(round(rem_s * 1000.0))
-    q_ms = int(round(raw_ms / 50.0)) * 50
-    first_delay_ms = max(150, min(1400, q_ms))
-    return ("countdown", start_val, n_ticks, first_delay_ms)
+        eff_p = ds_prime if ds_prime > 0.05 else eff_ds
+        prime_val = max(start_val, min(86399, int(math.ceil(eff_p))))
+    n_ticks = (
+        extras.plan_event_cont_ticks(start_val)
+        if is_cont
+        else max(1, min(int(max_ticks), start_val))
+    )
+    if est_u is None and n_ticks != n_guess:
+        post_s = _event_estimated_gif_upload_s(
+            "cont_gif" if is_cont else "count_gif", max_ticks=n_ticks, primed=True,
+        )
+        ds_frame0 = ds_boundary - (max(0.0, post_s) + _AC6951C_SHOW_GIF_STARTUP_S)
+    rem_s = ds_frame0 - float(start_val - 1)
+    q_ms = int(round(rem_s * 100.0)) * 10
+    first_delay_ms = max(100, min(1400, q_ms))
+    return ("countdown", start_val, prime_val, n_ticks, first_delay_ms)
 
 
 def _event_cfg_snapshot(st: dict) -> dict:
@@ -3823,17 +3888,18 @@ def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val
     lang = extras.normalize_lang(lang)
     scrolls = False
     first_delay_ms: Optional[int] = None
+    prime_val: Optional[int] = None
     n_ticks = 0
     if stage in ("count", "cont"):
+        is_cont = stage == "cont"
         max_ticks = (
             extras.EVENT_CONT_SEGMENT_S
-            if stage == "cont"
+            if is_cont
             else extras.normalize_event_screen_s(cfg.get("duration"))
         )
-        kind_cand = "cont_gif" if stage == "cont" else "count_gif"
         prev_end: Optional[int] = None
         if (
-            stage == "cont"
+            is_cont
             and str(st.get("sub_stage") or "") == "cont"
             and str(st.get("cont_event_id") or "") == str(ev.get("id") or "")
         ):
@@ -3843,9 +3909,8 @@ def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val
                     prev_end = pe
             except (TypeError, ValueError):
                 prev_end = None
-        est_u = _event_estimated_gif_upload_s(kind_cand, max_ticks)
-        c_ph, c_val, c_ticks, f_ms = _event_calibrate_countdown(
-            ev, now_dt, max_ticks, est_u, prev_end_val=prev_end,
+        c_ph, c_val, p_val, c_ticks, f_ms = _event_calibrate_countdown(
+            ev, now_dt, max_ticks, prev_end_val=prev_end, is_cont=is_cont,
         )
         if c_ph == "celebrate":
             stage = "celebrate"
@@ -3853,6 +3918,7 @@ def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val
             val = 0
         else:
             val = c_val
+            prime_val = p_val
             n_ticks = c_ticks
             first_delay_ms = f_ms
 
@@ -3884,7 +3950,7 @@ def _event_target_spec(st: dict, ev: dict, idx: int, stage: str, phase: str, val
         raise ValueError(f"unknown event screen stage: {stage}")
     return {
         "idx": idx, "ev": ev, "cfg": cfg, "lang": lang, "now_dt": now_dt,
-        "multi": multi, "phase": phase, "val": int(val), "kind": kind,
+        "multi": multi, "phase": phase, "val": int(val), "prime_val": prime_val, "kind": kind,
         "sub_stage": sub, "stage": stage, "last_key": last_key, "scrolls": scrolls,
         "first_delay_ms": first_delay_ms, "n_ticks": n_ticks,
     }
@@ -3966,7 +4032,7 @@ def _event_media_spec(st: dict, items: list[dict], idx: int, now_dt: datetime, l
 def _event_spec_cache_key(spec: dict) -> str:
     ev, cfg = spec["ev"], spec["cfg"]
     if spec["kind"] in ("count_gif", "cont_gif"):
-        val_key = f"{spec['val']}:{spec.get('n_ticks')}:{spec.get('first_delay_ms')}"
+        val_key = f"{spec['val']}:{spec.get('prime_val')}:{spec.get('n_ticks')}:{spec.get('first_delay_ms')}"
     elif spec["kind"] in ("days_gif", "count_png"):
         val_key = str(spec["val"])
     else:
@@ -3999,36 +4065,37 @@ def _build_event_media_sync(spec: dict) -> dict:
                                 screen_s=float(media["screen_s"]))
     if kind == "celebrate_gif":
         media = extras.build_event_celebrate_media(ev, cfg, lang, include_sprite=False)
-        return _gif_event_media(kind, "event_cel.gif", media["gif"],
-                                screen_s=float(media["total_s"]))
-    if kind == "cont_gif":
+        res = _gif_event_media(kind, "event_cel.gif", media["gif"],
+                               screen_s=float(media["total_s"]))
+        res["params"]["prime"] = "true"
+        return res
+    if kind in ("cont_gif", "count_gif"):
         start_val = max(1, min(86399, int(spec["val"])))
-        seg_s = int(spec.get("n_ticks") or min(extras.EVENT_CONT_SEGMENT_S, start_val))
+        prime_val = max(start_val, min(86399, int(spec.get("prime_val") or start_val)))
+        default_ticks = (
+            extras.plan_event_cont_ticks(start_val)
+            if kind == "cont_gif"
+            else min(extras.normalize_event_screen_s(cfg.get("duration")), start_val)
+        )
+        n_ticks = int(spec.get("n_ticks") or default_ticks)
         media = extras.build_event_countdown_media(
-            ev, cfg, start_val, seg_s, lang, hold_tail=True,
+            ev, cfg, start_val, n_ticks, lang, hold_tail=True,
             first_delay_ms=spec.get("first_delay_ms"), include_sprite=False,
         )
-        return _gif_event_media(
-            kind, "event_cont.gif", media["gif"],
+        fname = "event_cont.gif" if kind == "cont_gif" else "event_count.gif"
+        res = _gif_event_media(
+            kind, fname, media["gif"],
             screen_s=float(media["screen_s"]),
             n_ticks=int(media["n_ticks"]),
             start_val=int(media["start_val"]),
+            prime_val=prime_val,
             end_val=int(media["end_val"]),
         )
-    if kind == "count_gif":
-        start_val = max(1, min(86399, int(spec["val"])))
-        cnt_s = int(spec.get("n_ticks") or min(extras.normalize_event_screen_s(cfg.get("duration")), start_val))
-        media = extras.build_event_countdown_media(
-            ev, cfg, start_val, cnt_s, lang, hold_tail=True,
-            first_delay_ms=spec.get("first_delay_ms"), include_sprite=False,
-        )
-        return _gif_event_media(
-            kind, "event_count.gif", media["gif"],
-            screen_s=float(media["screen_s"]),
-            n_ticks=int(media["n_ticks"]),
-            start_val=int(media["start_val"]),
-            end_val=int(media["end_val"]),
-        )
+        res["params"]["prime"] = "true"
+        if prime_val != start_val:
+            prime_png = extras._encode_png(extras.render_event_countdown_frame(ev, cfg, prime_val))
+            res["params"]["prime_b64"] = base64.b64encode(prime_png).decode("ascii")
+        return res
     media = extras.build_event_days_screen_media(
         ev, cfg, int(spec["val"]), False, lang, hold_tail=True, include_sprite=False,
     )
@@ -4095,13 +4162,19 @@ async def _get_event_transition_media(spec: dict) -> dict:
 
 async def _call_event_media(media: dict) -> float:
     data = media.get("data") or b""
+    params = media.get("params") or {}
     t0 = time.perf_counter()
-    await bridge.call("POST", media["path"],
-                      files={"file": (media["filename"], data, media["mime"])},
-                      data=media.get("params") or {})
+    res = await bridge.call("POST", media["path"],
+                            files={"file": (media["filename"], data, media["mime"])},
+                            data=params)
     dt = time.perf_counter() - t0
     kind = media.get("kind") or ""
-    _record_event_upload(kind, dt, len(data))
+    primed = (
+        bool(res.get("primed"))
+        if isinstance(res, dict) and "primed" in res
+        else (str(params.get("prime") or "").lower() == "true" or len(data) > 3500)
+    )
+    _record_event_upload(kind, dt, len(data), primed=primed)
     return dt
 
 
@@ -4143,7 +4216,8 @@ def _event_screen_duration(st: dict, ev: dict, idx: int, stage: str, now_dt: dat
                         return val
                 except (TypeError, ValueError):
                     pass
-        return base
+            return base
+        return base + _AC6951C_SHOW_GIF_STARTUP_S
     if stage in ("count", "cont"):
         sd = st.get("stage_dur")
         if sd is not None:
@@ -4155,17 +4229,17 @@ def _event_screen_duration(st: dict, ev: dict, idx: int, stage: str, now_dt: dat
                 pass
         if stage == "cont":
             sv = int(st.get("stage_val") or extras.EVENT_CONT_SEGMENT_S)
-            return float(min(extras.EVENT_CONT_SEGMENT_S, max(1, sv)))
-        return float(extras.normalize_event_screen_s(st.get("duration")))
+            return float(extras.plan_event_cont_ticks(sv)) + _AC6951C_SHOW_GIF_STARTUP_S
+        return float(extras.normalize_event_screen_s(st.get("duration"))) + _AC6951C_SHOW_GIF_STARTUP_S
     if stage == "days":
         sv = st.get("stage_val")
         if sv is None:
             _ph, sv = extras.event_phase(ev, now_dt)
-        return float(extras.event_days_screen_duration(ev, st, int(sv), False, lang))
+        return float(extras.event_days_screen_duration(ev, st, int(sv), False, lang)) + _AC6951C_SHOW_GIF_STARTUP_S
     if stage == "celebrate":
         ph_now, _ = _event_phase_at(ev, now_dt)
         if ph_now != "celebrate":
-            return 14.5
+            return 14.5 + _AC6951C_SHOW_GIF_STARTUP_S
         if len(st.get("items") or []) <= 1:
             return None
         try:
@@ -4175,7 +4249,7 @@ def _event_screen_duration(st: dict, ev: dict, idx: int, stage: str, now_dt: dat
                 return None
         except Exception:  # noqa: BLE001
             pass
-        return 14.5
+        return 14.5 + _AC6951C_SHOW_GIF_STARTUP_S
     return None
 
 
@@ -4198,11 +4272,12 @@ def _event_apply_screen(cur: dict, spec: dict, now_after: float,
     stage_dur: Optional[float] = None
     if spec["sub_stage"] in ("count", "cont"):
         if isinstance(media, dict) and media.get("screen_s"):
-            stage_dur = float(media["screen_s"])
+            logical_s = float(media["screen_s"])
         else:
             nt = max(1, int(spec.get("n_ticks") or 1))
             fms = int(spec.get("first_delay_ms") or 1000)
-            stage_dur = fms / 1000.0 + max(0, nt - 1) * 1.0
+            logical_s = fms / 1000.0 + max(0, nt - 1) * 1.0
+        stage_dur = logical_s + _AC6951C_SHOW_GIF_STARTUP_S
         n_ticks = int((media or {}).get("n_ticks") or spec.get("n_ticks") or 1)
         end_val = int((media or {}).get("end_val") or max(1, int(spec["val"]) - n_ticks + 1))
         cur["cd_ticks"] = n_ticks
@@ -4239,6 +4314,19 @@ def _event_boundary_local_dt(shown: float, dur: float, now: float, now_dt: datet
     return now_dt + timedelta(seconds=offset)
 
 
+def _event_switch_schedule(
+    st: dict, ev: dict, stage: str, shown: float, dur: float,
+    now: float, now_dt: datetime, lang: str,
+) -> tuple[float, datetime]:
+    """Return (start_at_wall, start_at_local_dt) when the next BLE upload should begin."""
+    boundary = shown + float(dur)
+    if _event_stage_is_animated_gif(st, ev, stage, now_dt, lang):
+        return boundary, _event_boundary_local_dt(shown, float(dur), now, now_dt)
+    lead = _event_upload_lead("title_png")
+    start_at = max(boundary - lead, shown)
+    return start_at, _event_boundary_local_dt(shown, start_at - shown, now, now_dt)
+
+
 async def _kick_prefetch_after_switch(cur: dict, lang: str) -> None:
     """Start RAM-only background build of the next screen as soon as a screen becomes current."""
     evs = cur.get("items") or []
@@ -4255,7 +4343,7 @@ async def _kick_prefetch_after_switch(cur: dict, lang: str) -> None:
     if dur is None:
         return
     shown = float(cur.get("shown_at") or now)
-    target_dt = _event_boundary_local_dt(shown, float(dur), now, now_dt)
+    _start_at, target_dt = _event_switch_schedule(cur, items[idx], stage, shown, float(dur), now, now_dt, lang)
     items_t = extras.sorted_events(evs, target_dt) or items
     idx_t = _event_resolve_idx(cur, items_t, idx)
     await _kick_event_prefetch(cur, items_t, idx_t, target_dt, lang)
@@ -4465,8 +4553,7 @@ async def _push_events(force: bool = False) -> bool:
     dur = _event_screen_duration(st, ev, idx, stage, now_dt, lang)
     if dur is None:
         return False
-    boundary = shown + float(dur)
-    predicted_local = _event_boundary_local_dt(shown, float(dur), now, now_dt)
+    start_at, predicted_local = _event_switch_schedule(st, ev, stage, shown, float(dur), now, now_dt, lang)
     items_pred = extras.sorted_events(raw_items, predicted_local) or items
     idx_pred = _event_resolve_idx(st, items_pred, idx)
 
@@ -4481,15 +4568,6 @@ async def _push_events(force: bool = False) -> bool:
     next_spec = _event_media_spec(st, items_pred, idx_pred, predicted_local, lang)
     if next_spec is None:
         return False
-    # Animated GIFs (scrolling title_gif, scrolling days_gif, count_gif, cont_gif, celebrate_gif)
-    # MUST play to full completion (lead = 0.0) so zero BLE uploads touch the panel mid-animation.
-    if _event_stage_is_animated_gif(st, ev, stage, now_dt, lang):
-        start_at = boundary
-    else:
-        cached = _event_media_cache.get(_event_spec_cache_key(next_spec))
-        n_bytes = len(cached["data"]) if cached and cached.get("data") else 0
-        lead = _event_upload_lead(next_spec["kind"], n_bytes)
-        start_at = max(boundary - lead, shown)
     if now >= start_at - 0.001:
         return await _event_transition_send(require_idx=idx, target_dt=predicted_local)
     return False

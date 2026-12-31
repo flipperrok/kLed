@@ -112,14 +112,36 @@ def _encode_gif(
     n_colors: int = 16,
     delays_ms: list[int] | None = None,
 ) -> bytes:
-    pal = scene_presets.make_palette(frames, n_colors)
     if delays_ms is None:
-        delay_cs = max(2, int(round(interval_ms / 10.0)))
+        left = max(20, int(round(interval_ms)))
+        if left > EVENT_MAX_GIF_DELAY_MS:
+            exp_f: list[Image.Image] = []
+            exp_d: list[int] = []
+            for fr in frames:
+                rem = left
+                while rem > 0:
+                    step = min(EVENT_MAX_GIF_DELAY_MS, rem)
+                    exp_f.append(fr)
+                    exp_d.append(max(2, min(3000, int(round(step / 10.0)))))
+                    rem -= step
+            pal = scene_presets.make_palette(exp_f, n_colors)
+            return scene_presets._encode_gif_raw(exp_f, exp_d, pal, use_delta=False)
+        pal = scene_presets.make_palette(frames, n_colors)
+        delay_cs = max(2, min(3000, int(round(interval_ms / 10.0))))
         return scene_presets._encode_gif_raw(frames, delay_cs, pal, use_delta=False)
-    delays_cs = [max(2, min(65535, int(round(ms / 10.0)))) for ms in delays_ms]
-    if len(delays_cs) != len(frames):
+    if len(delays_ms) != len(frames):
         raise ValueError("delays_ms must match frames length")
-    return scene_presets._encode_gif_raw(frames, delays_cs, pal, use_delta=False)
+    exp_frames: list[Image.Image] = []
+    delays_cs: list[int] = []
+    for fr, ms in zip(frames, delays_ms):
+        rem = max(20, int(round(ms)))
+        while rem > 0:
+            step = min(EVENT_MAX_GIF_DELAY_MS, rem)
+            exp_frames.append(fr)
+            delays_cs.append(max(2, min(3000, int(round(step / 10.0)))))
+            rem -= step
+    pal = scene_presets.make_palette(exp_frames, n_colors)
+    return scene_presets._encode_gif_raw(exp_frames, delays_cs, pal, use_delta=False)
 
 
 def _encode_png(img: Image.Image) -> bytes:
@@ -261,7 +283,10 @@ EVENT_DEFAULT_SCREEN_S = 8
 EVENT_MIN_COUNTDOWN_LEAD_MIN = 0     # 0 = continuous countdown disabled (legacy rotation)
 EVENT_MAX_COUNTDOWN_LEAD_MIN = 120   # last N minutes before an event are a continuous countdown
 EVENT_DEFAULT_COUNTDOWN_LEAD_MIN = 10
-EVENT_CONT_SEGMENT_S = 90   # 90 s local hardware countdown GIF (<= 22 KB, exact 1000 ms/frame, 0 BLE traffic)
+EVENT_CONT_SEGMENT_S = 12       # 12 s local hardware countdown GIF (<= 3.3 KB single-RPC upload, 1000 ms/frame, 0 BLE while playing)
+EVENT_CONT_MAX_TAIL_S = 13      # absorb <= 13 s into final segment (<= 3,468 B <= 3,500 B single-RPC limit, zero runt tails)
+EVENT_MAX_GIF_DELAY_MS = 30_000 # AC6951C int16_t GIF timer caps effective_ms at 32,767 ms (0x1E293E4); split holds <= 30.0 s
+EVENT_FIREWORK_PHASE_S = 0.80   # open celebration GIF on a bright multi-rocket burst at frame 0 (00:00:00)
 EVENT_SCROLL_MARGIN = 4     # extra 4 px of travel: 2 px before entering, 2 px after leaving
 EVENT_COUNT_STEP_MS = 50    # 20 fps grid for exact 20 px/s marquee travel
 EVENTS_FILE = DATA_DIR / "events.json"
@@ -832,9 +857,9 @@ def _encode_timed_gif(frames: list[Image.Image], delays: list[int], max_bytes: i
 def _merge_identical_timed(
     frames: list[Image.Image],
     delays: list[int],
-    max_delay_ms: int = 600_000,
+    max_delay_ms: int = EVENT_MAX_GIF_DELAY_MS,
 ) -> tuple[list[Image.Image], list[int]]:
-    """RLE-merge consecutive identical frames while preserving exact total duration."""
+    """RLE-merge consecutive identical frames while preserving exact total duration (<= 30 s/frame for AC6951C int16_t)."""
     if len(frames) <= 1:
         return list(frames), list(delays)
     out_f: list[Image.Image] = []
@@ -942,6 +967,17 @@ def _event_countdown_timed_frames(event: dict, cfg: dict, start_val: int,
     return frames, [1000] * n
 
 
+def plan_event_cont_ticks(start_val: int) -> int:
+    """Choose balanced continuous-countdown segment length (7..13 s) so no tiny 1..6 s runt
+    segment occurs before 00:00:00 and every segment fits <= 3,500 B single-RPC BLE upload."""
+    sv = max(1, int(start_val))
+    if sv <= EVENT_CONT_MAX_TAIL_S:
+        return sv
+    if sv <= EVENT_CONT_SEGMENT_S + EVENT_CONT_MAX_TAIL_S - 2:
+        return (sv + 1) // 2
+    return EVENT_CONT_SEGMENT_S
+
+
 def build_event_countdown_media(
     event: dict,
     cfg: dict,
@@ -986,9 +1022,13 @@ def build_event_celebrate_media(event: dict, cfg: dict, lang: str = "en",
     title = (event.get("name") or "").strip() or ("Праздник!" if ru else "Holiday!")
     iv = EVENT_FIREWORK_MS
 
-    # Part 1: 44 frames (3.52 s) of seamless full-screen multi-rocket fireworks (2 * 1.76 s period)
+    # Part 1: 44 frames (3.52 s) of seamless full-screen multi-rocket fireworks (2 * 1.76 s period).
+    # Shifted by EVENT_FIREWORK_PHASE_S (0.80 s) so frame 0 (and its SHOW_IMG prime at 00:00:00)
+    # illuminates an immediate full-screen burst while preserving the exact 3.52 s periodic loop.
     n_fw = 44
-    frames: list[Image.Image] = [_draw_fireworks_frame(i * iv / 1000.0) for i in range(n_fw)]
+    frames: list[Image.Image] = [
+        _draw_fireworks_frame(EVENT_FIREWORK_PHASE_S + i * iv / 1000.0) for i in range(n_fw)
+    ]
 
     # Part 2: Event title with shimmering edge sparkles — ALWAYS use the exact same full-size
     # event_title_mask (never shrink font size to squeeze onto 1 line: if > 64 px, scroll it!).

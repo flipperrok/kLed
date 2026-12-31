@@ -19,7 +19,8 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from test_event_transitions import (  # noqa: E402
-    CFG, NY, XMAS, W, H, _FakeBridge, _FakeTime, _Scenario, _base_frames_delays, _gif_frames,
+    CFG, NY, XMAS, W, H, _FakeBridge, _FakeTime, _Scenario,
+    _assert_ac6951c_gce_delays_safe, _base_frames_delays, _gif_frames,
 )
 from test_event_continuous import _gif_countdown_values  # noqa: E402
 from app import bridge as app_bridge, extras, main  # noqa: E402
@@ -53,11 +54,11 @@ class AC6951CHardwareReproTest(unittest.IsolatedAsyncioTestCase):
         cfg5 = dict(CFG, duration=5)
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [TESTOVY], base_now, image_delay=0.15, gif_delay=0.40,
+                tmp, [TESTOVY], base_now,
                 duration=5, countdown_lead_min=10,
             ) as sc:
                 target = sc.clock.t + 725.0
-                await _drive(sc, target + 90.0)
+                await _drive(sc, target + 185.0)
 
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
@@ -77,6 +78,7 @@ class AC6951CHardwareReproTest(unittest.IsolatedAsyncioTestCase):
                 cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
                 cont_vals: list[int] = []
                 for cg in cont_gifs:
+                    self.assertLessEqual(len(cg["data"]), 3500)
                     self.assertTrue(cg["primed"], "every cont_gif transition must prime via SHOW_IMG")
                     cont_vals.extend(_gif_countdown_values(cg["data"], TESTOVY, cfg5, max_val=750))
                 self.assertEqual(cont_vals, list(range(cont_vals[0], 0, -1)),
@@ -85,60 +87,92 @@ class AC6951CHardwareReproTest(unittest.IsolatedAsyncioTestCase):
 
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
-                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.45)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.25)
                 self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
 
     async def test_owner_12min_testovy_repro_lead15_continuous_across_11_59_and_10_59_to_fireworks(self):
         """Exact v0.17.15 owner repro #2: single event 'тестовый' at 12:05 remaining with
-        countdown_lead_min=15. Must run 90 s crystal GIF segments continuously across 11:59 (719)
+        countdown_lead_min=15 under honest byte-proportional BLE physics (`0.12 + bytes/9000` + `+0.10 s` SHOW_GIF).
+        Must run balanced 12 s single-RPC crystal GIF segments continuously across 11:59 (719)
         and 10:59 (659) down to 00:01 -> 00:00:00 fireworks without a single skipped/repeated second."""
         base_now = datetime(2025, 12, 31, 23, 47, 55)  # 725 s (12:05) before 00:00:00
         cfg5 = dict(CFG, duration=5)
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [TESTOVY], base_now, image_delay=0.15, gif_delay=0.45,
+                tmp, [TESTOVY], base_now,
                 duration=5, countdown_lead_min=15,
             ) as sc:
                 target = sc.clock.t + 725.0
-                await _drive(sc, target + 60.0)
+                await _drive(sc, target + 185.0)
 
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
                 cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
-                # 725 s / 90 s = only 9 BLE GIF uploads across 12+ minutes!
-                self.assertEqual(len(cont_gifs), 9)
+                # 725 s = 59 * 12 s + 9 s + 8 s = 61 balanced single-RPC uploads (no 5 s runt tail!)
+                self.assertEqual(len(cont_gifs), 61)
                 vals: list[int] = []
                 for cg in cont_gifs:
-                    self.assertLessEqual(len(cg["data"]), 25500)
+                    self.assertLessEqual(len(cg["data"]), 3500)
                     vals.extend(_gif_countdown_values(cg["data"], TESTOVY, cfg5, max_val=750))
                 self.assertIn(719, vals, "must pass 11:59")
                 self.assertIn(659, vals, "must pass 10:59")
                 self.assertEqual(vals, list(range(725, 0, -1)))
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
-                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.45)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.25)
                 self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
 
     async def test_owner_10min_repro_09_54_through_08_54_and_05_54_to_uninterrupted_fireworks(self):
         base_now = datetime(2025, 12, 31, 23, 50, 6)  # 594 s (00:09:54) before 00:00:00
         with tempfile.TemporaryDirectory() as tmp:
             async with _Scenario(
-                tmp, [NY], base_now, image_delay=0.15, gif_delay=0.40,
+                tmp, [NY], base_now,
                 duration=8, countdown_lead_min=10,
             ) as sc:
                 target = sc.clock.t + 594.0
-                await _drive(sc, target + 120.0)
+                await _drive(sc, target + 185.0)
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
                 cont_gifs = [d for d in sc.bridge.displays if d["name"] == "event_cont.gif"]
-                self.assertEqual(len(cont_gifs), 7, "594 s in 90 s segments = 7 uploads across 10 min")
+                # 594 s = 48 * 12 s + 9 s + 9 s = 50 balanced single-RPC uploads across 10 min
+                self.assertEqual(len(cont_gifs), 50)
                 vals: list[int] = []
                 for cg in cont_gifs:
+                    self.assertLessEqual(len(cg["data"]), 3500)
                     vals.extend(_gif_countdown_values(cg["data"], NY, dict(CFG, duration=8)))
                 self.assertEqual(vals, list(range(594, 0, -1)))
                 cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.25)
                 self.assertEqual([u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
+
+    async def test_full_new_year_23_47_55_through_00_03_05_with_duration_60_and_int16_safe_holds(self):
+        """Full New Year scenario (23:47:55 -> 23:50:00 -> 00:00:00 -> 00:03:05) with two events
+        (NY + XMAS) and duration=60 s (exercises 14.7 KB 60s count_gif +prime_b64, 60s RLE-split
+        <=3000 cs days_gif, 10-minute continuous window, 00:00:00 +- 0.25 s fireworks, 0 BLE for 3 min,
+        and post-climax rotation to XMAS at 00:03:00)."""
+        base_now = datetime(2025, 12, 31, 23, 47, 55)  # 725 s before 00:00:00
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _Scenario(
+                tmp, [NY, XMAS], base_now,
+                duration=60, countdown_lead_min=10,
+            ) as sc:
+                target = sc.clock.t + 725.0
+                await _drive(sc, target + 175.0)
+                self.assertEqual(sc.bridge.stage_calls, [])
+                self.assertEqual(sc.bridge.frozen_early, [])
+
+                cels = [d for d in sc.bridge.displays if d["name"] == "event_cel.gif"]
+                self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target, delta=0.25)
+                self.assertEqual(
+                    [u for u in sc.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [],
+                    "0 BLE uploads allowed during 00:00:00..00:03:00 fireworks climax!",
+                )
+
+                await _drive(sc, target + 186.0)
+                self.assertIn((1, "title"), [h["state"] for h in sc.history])
+                self.assertEqual(sc.bridge.frozen_early, [])
 
 
 class RealBridgeAC6951CLawsEndToEndTest(unittest.IsolatedAsyncioTestCase):
@@ -174,7 +208,7 @@ class RealBridgeAC6951CLawsEndToEndTest(unittest.IsolatedAsyncioTestCase):
                     self.frozen_early.append({"gif": self.anim_name, "at": t0, "until": self.anim_until, "by": name})
                 # Flash write stops GIF decoder on AC6951C, but mode register stays "gif" until SHOW_IMG!
                 self.anim_until = 0.0
-                clk.t += 0.12 if len(data) <= 3500 else 0.40
+                clk.t += 0.12 + len(data) / 9000.0
                 self.files[name] = data
 
             async def show_png(self, png: bytes, name: str | None = None) -> None:
@@ -187,6 +221,7 @@ class RealBridgeAC6951CLawsEndToEndTest(unittest.IsolatedAsyncioTestCase):
 
             async def show_gif(self, gif: bytes, speed: int = 600, name: str | None = None) -> None:
                 nm = name or "dyn000001"
+                _assert_ac6951c_gce_delays_safe(gif)
                 self._on_upload(nm, gif)
                 if self.mode == "gif":
                     # Real AC6951C hardware law: GIF->GIF SHOW_GIF without SHOW_IMG is ignored!
@@ -199,7 +234,8 @@ class RealBridgeAC6951CLawsEndToEndTest(unittest.IsolatedAsyncioTestCase):
                 self.shown_gifs.append(gif)
                 _bf, base_d, _tail = _base_frames_delays(gif)
                 self.anim_name = nm
-                self.anim_until = clk.t + sum(base_d) / 1000.0
+                # AC6951C 0x1E1CF52 adds +100 ms SHOW_GIF startup before frame 0
+                self.anim_until = clk.t + 0.10 + sum(base_d) / 1000.0
 
         hw = _StrictAC6951CPanel()
         old_pj, old_found, old_lock = b.panel.pj, b.panel.found, b.panel.lock

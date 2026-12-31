@@ -1,14 +1,15 @@
 """Server-rendered text effects and scrolling (64x16 GIF cycles).
 
-Hardware notes (verified on P0AE_E721, AC6951C, firmware 1.8.9):
-1. The firmware GIF player (SHOW_GIF 0x0C) ignores both GIF89a GCE frame delays and
-   SHOW_GIF tag 03, advancing 1 GIF frame on every pass of its 50 Hz display scan
-   loop — a fixed 50 fps (20 ms per frame).
+Hardware notes (verified on P0AE_E721, AC6951C, firmware 1.8.9 / 1.9.6):
+1. The firmware GIF player (SHOW_GIF 0x0C) honors per-frame GIF89a GCE delays: at
+   ``speed=600`` (``tag_03=450``) ``effective_ms = int16_t(delay_cs * 10 + tag_03 - 450)``
+   runs on the 24 MHz crystal phase accumulator (``next_frame_ms += effective_ms``) with
+   a ``+100 ms`` mode-switch startup delay before frame 0. Because ``effective_ms`` is
+   cast to ``int16_t`` (max ``32,767 ms``), ``delay_cs`` is capped at ``3000`` (``30.0 s``).
 2. The AC6951C dynamic file slot accepts files up to 28 KiB (28,672 bytes).
-3. ``encode_exact_gif`` writes pure GIF89a directly with a single Global Color Table
-   (4..32 entries, minimal 2..5-bit LZW codes, memoized LZW blocks for hold frames,
-   zero Local Color Tables, and zero duplicate-frame merging), fitting 200-450 frames
-   (4-9 seconds at 50 fps) well below 25.5 KB so web preview (20 ms/frame) and the
+3. ``encode_exact_gif`` writes pure full-frame 64x16 GIF89a (``mcs=8``, ``disposal=2``)
+   with a single Global Color Table (4..32 entries), memoized LZW blocks for hold frames,
+   and zero Local Color Tables, keeping cycles below 25.5 KB so web preview and the
    physical panel match 1:1.
 """
 from __future__ import annotations
@@ -354,6 +355,9 @@ def _canonical_palette(
     return pal
 
 
+MAX_AC6951C_DELAY_CS = 3000  # 30,000 ms <= 32,767 ms int16_t cap in AC6951C GIF timer (0x1E293E4)
+
+
 def _encode_gif_raw(frames: list[Image.Image], delay_cs: int, palette: bytes, use_delta: bool = False) -> bytes:
     w, h = frames[0].size
     c = max(4, min(32, len(palette) // 3))
@@ -362,6 +366,7 @@ def _encode_gif_raw(frames: list[Image.Image], delay_cs: int, palette: bytes, us
     mcs = 8
     pal = list(palette[: c * 3])
     pal_ref = _pal_ref(palette)
+    delay_cs = max(2, min(MAX_AC6951C_DELAY_CS, int(delay_cs)))
 
     out = bytearray()
     out += b"GIF89a" + struct.pack("<HHBBB", w, h, 0x80 | 0x70 | ct_bits, 0, 0) + bytes(pal)

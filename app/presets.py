@@ -191,6 +191,9 @@ def quantize_rgb(img: Image.Image, palette: bytes) -> Image.Image:
     return img.convert("RGB").quantize(palette=_pal_ref(palette), dither=Image.Dither.NONE).convert("RGB")
 
 
+MAX_AC6951C_DELAY_CS = 3000  # 30,000 ms <= 32,767 ms int16_t cap in AC6951C GIF timer (0x1E293E4)
+
+
 def _encode_gif_raw(frames: list[Image.Image], delay_cs: int | list[int], palette: bytes, use_delta: bool = False) -> bytes:
     """Encode full-frame GIF89a; `delay_cs` may be one delay or a per-frame list."""
     w, h = frames[0].size
@@ -206,10 +209,10 @@ def _encode_gif_raw(frames: list[Image.Image], delay_cs: int | list[int], palett
     out += b"GIF89a" + struct.pack("<HHBBB", w, h, 0x80 | 0x70 | ct_bits, 0, 0) + bytes(pal)
     out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
     if isinstance(delay_cs, (list, tuple)):
-        delays_cs = [max(2, min(65535, int(d))) for d in delay_cs]
+        delays_cs = [max(2, min(MAX_AC6951C_DELAY_CS, int(d))) for d in delay_cs]
     else:
         delays_cs = None
-        fixed_delay_cs = max(2, min(65535, int(delay_cs)))
+        fixed_delay_cs = max(2, min(MAX_AC6951C_DELAY_CS, int(delay_cs)))
     disp_byte = 0x04 if use_delta else 0x08
 
     lzw_cache: dict[bytes, bytes] = {}

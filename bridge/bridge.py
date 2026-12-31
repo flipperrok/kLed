@@ -1213,20 +1213,30 @@ def _prepare_gif(data: bytes, w: int, h: int) -> bytes:
     return textfx.encode_exact_gif(frames, textfx.HW_FRAME_MS, base_colors=32)
 
 
-async def _show_gif_reliable(pj: PixelJoy, out: bytes, speed: int) -> dict:
+async def _show_gif_reliable(
+    pj: PixelJoy,
+    out: bytes,
+    speed: int,
+    prime_png_override: Optional[bytes] = None,
+    force_prime: bool = False,
+) -> dict:
     """Display a prepared GIF with an automatic first-frame SHOW_IMG prime whenever
-    leaving GIF mode (AC6951C ignores same-mode GIF->GIF SHOW_GIF) or uploading a
-    chunked GIF > 3500 B (so frame 0 appears on screen in ~120 ms instead of leaving
-    the previous screen frozen during a multi-chunk BLE transfer)."""
+    leaving GIF mode (AC6951C ignores same-mode GIF->GIF SHOW_GIF), uploading a
+    chunked GIF > 3500 B, or explicitly requested via ``force_prime`` / ``prime_png_override``
+    (e.g. countdown wall-clock prime PNG valid at T_start + T_prime while GIF frame 0 starts
+    at the wall-clock second valid after GIF upload + 100 ms SHOW_GIF startup)."""
     global _active_img_name, _active_gif_name
     w, h = pj.model.width, pj.model.height
     primed = False
     prime_name = ""
-    if _active_gif_name or len(out) > 3500:
-        try:
-            prime_png = _gif_first_frame_png(out, w, h)
-        except Exception:  # noqa: BLE001
-            prime_png = b""
+    if force_prime or prime_png_override or _active_gif_name or len(out) > 3500:
+        if prime_png_override:
+            prime_png = prime_png_override
+        else:
+            try:
+                prime_png = _gif_first_frame_png(out, w, h)
+            except Exception:  # noqa: BLE001
+                prime_png = b""
         if prime_png:
             prime_name = _next_img_slot()
             show_png_fn = getattr(pj, "show_png", None)
@@ -1253,12 +1263,26 @@ async def _show_gif_reliable(pj: PixelJoy, out: bytes, speed: int) -> dict:
 
 
 @app.post("/gif")
-async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = Form(False)):
+async def gif(
+    file: UploadFile = File(...),
+    speed: int = Form(600),
+    raw: bool = Form(False),
+    prime: bool = Form(False),
+    prime_b64: str = Form(""),
+):
     if not (0 <= speed <= 1050):
         raise HTTPException(400, "speed must be 0..1050")
     data = await file.read()
     if not data:
         raise HTTPException(400, "empty file")
+    force_prime = prime if isinstance(prime, bool) else False
+    raw_b64 = (prime_b64 if isinstance(prime_b64, str) else "").strip()
+    prime_override: Optional[bytes] = None
+    if raw_b64:
+        try:
+            prime_override = base64.b64decode(raw_b64, validate=True)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"invalid prime_b64: {e}")
 
     async def work(pj: PixelJoy):
         if raw:
@@ -1268,7 +1292,11 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
                 out = _prepare_gif(data, pj.model.width, pj.model.height)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(400, f"cannot read gif: {e}")
-        return await _show_gif_reliable(pj, out, speed)
+        return await _show_gif_reliable(
+            pj, out, speed,
+            prime_png_override=prime_override,
+            force_prime=bool(force_prime or prime_override),
+        )
 
     res = await panel.run(work)
     return {"ok": True, "speed": speed, **(res or {})}

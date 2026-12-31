@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
+import struct
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -73,6 +75,51 @@ def _same(a: Image.Image, b: Image.Image) -> bool:
     return a.size == b.size and a.tobytes() == b.tobytes()
 
 
+def _gif_gce_delays_cs(raw: bytes) -> list[int]:
+    """Extract raw uint16 GCE delay_cs values directly from GIF89a binary stream."""
+    assert raw[:6] in (b"GIF89a", b"GIF87a"), "invalid GIF header"
+    _w, _h, packed = struct.unpack("<HHB", raw[6:11])
+    pos = 13 + (3 * (1 << ((packed & 7) + 1)) if (packed & 0x80) else 0)
+    delays_cs: list[int] = []
+    while pos < len(raw):
+        sep = raw[pos]
+        if sep == 0x3B:
+            break
+        if sep == 0x21:
+            fn = raw[pos + 1]
+            if fn == 0xF9 and raw[pos + 2] == 4:
+                d_cs = struct.unpack("<H", raw[pos + 4 : pos + 6])[0]
+                delays_cs.append(d_cs)
+                pos += 8
+            else:
+                pos += 2
+                while pos < len(raw) and raw[pos] != 0:
+                    pos += 1 + raw[pos]
+                pos += 1
+        elif sep == 0x2C:
+            ipack = raw[pos + 9]
+            pos += 10 + (3 * (1 << ((ipack & 7) + 1)) if (ipack & 0x80) else 0)
+            pos += 1  # LZW minimum code size
+            while pos < len(raw) and raw[pos] != 0:
+                pos += 1 + raw[pos]
+            pos += 1
+        else:
+            raise AssertionError(f"unexpected GIF block 0x{sep:02X} at {pos}")
+    return delays_cs
+
+
+def _assert_ac6951c_gce_delays_safe(raw: bytes) -> list[int]:
+    """Verify every GCE delay_cs fits AC6951C signed int16_t millisecond math (delay_cs * 10 <= 32767)."""
+    delays_cs = _gif_gce_delays_cs(raw)
+    assert delays_cs, "GIF has zero GCE blocks"
+    for idx, d_cs in enumerate(delays_cs):
+        if d_cs < 2 or d_cs * 10 > 32767:
+            raise AssertionError(
+                f"AC6951C int16_t GCE overflow at frame {idx}: delay_cs={d_cs} ({d_cs * 10} ms > 32767 ms)"
+            )
+    return delays_cs
+
+
 def _dominant_nonblack(im: Image.Image) -> tuple[int, int, int] | None:
     colors = im.getcolors(W * H) or []
     colors = [(cnt, col) for cnt, col in colors if col != (0, 0, 0)]
@@ -83,39 +130,84 @@ class EventMediaCompactAndHoldTest(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2025, 12, 30, 12, 0)  # New Year: '1 день', Christmas: '7 дней'
 
-    def test_static_days_gif_rle_merges_to_two_tiny_frames(self):
+    def test_static_days_gif_rle_merges_to_two_tiny_frames_and_splits_above_30s_for_int16_safety(self):
         cfg8 = dict(CFG, duration=8)
         for days, ev in ((6, XMAS), (7, XMAS), (1, NY)):
             media = extras.build_event_days_screen_media(ev, cfg8, days, False, "ru", hold_tail=True)
+            _assert_ac6951c_gce_delays_safe(media["gif"])
             frames, delays = _gif_frames(media["gif"])
             self.assertEqual(len(frames), 2)
             self.assertLess(len(media["gif"]), 700)
             self.assertAlmostEqual(sum(delays) / 1000.0, 8.0 + extras.EVENT_ROTATE_HOLD_MS / 1000.0, delta=0.05)
             self.assertTrue(_same(frames[0], extras._event_days_frame(ev, cfg8, days, False, "ru")))
 
-    def test_countdown_gif_90s_fits_panel_slot_at_exact_1000ms_delays(self):
-        self.assertEqual(extras.EVENT_CONT_SEGMENT_S, 90)
+        # Bug A1 regression: duration=45..60 s must never emit delay_cs * 10 > 32767 ms (int16_t overflow on AC6951C).
+        for dur in (33, 45, 60):
+            cfg_long = dict(CFG, duration=dur)
+            media_d = extras.build_event_days_screen_media(XMAS, cfg_long, 7, False, "ru", hold_tail=True)
+            d_cs = _assert_ac6951c_gce_delays_safe(media_d["gif"])
+            self.assertTrue(all(c <= 3000 for c in d_cs))
+            _f, delays_d = _gif_frames(media_d["gif"])
+            self.assertAlmostEqual(
+                sum(delays_d) / 1000.0, float(dur) + extras.EVENT_ROTATE_HOLD_MS / 1000.0, delta=0.05,
+            )
+            media_t = extras.build_event_title_only_media(CUR, cfg_long, True, "ru")
+            t_cs = _assert_ac6951c_gce_delays_safe(media_t["gif"])
+            self.assertTrue(all(c <= 3000 for c in t_cs))
+            _ft, delays_t = _gif_frames(media_t["gif"])
+            self.assertAlmostEqual(
+                sum(delays_t) / 1000.0, float(dur) + extras.EVENT_LIVE_HOLD_MS / 1000.0, delta=0.05,
+            )
+
+    def test_countdown_gif_12s_fits_single_rpc_slot_at_exact_1000ms_delays(self):
+        self.assertEqual(extras.EVENT_CONT_SEGMENT_S, 12)
+        self.assertEqual(extras.EVENT_CONT_MAX_TAIL_S, 13)
         media = extras.build_event_countdown_media(
             NY, CFG, 720, extras.EVENT_CONT_SEGMENT_S, "ru",
             first_delay_ms=650, include_sprite=False,
         )
-        self.assertLessEqual(len(media["gif"]), 25500)
+        _assert_ac6951c_gce_delays_safe(media["gif"])
+        self.assertLessEqual(len(media["gif"]), 3500, "12s segment must fit ESP32 single-RPC upload_small (<=3500 B)")
         self.assertEqual(media["sprite"], b"")
         base_f, base_d, tail = _base_frames_delays(media["gif"])
-        self.assertEqual(len(base_f), 90)
+        self.assertEqual(len(base_f), 12)
         self.assertEqual(base_d[0], 650)
-        self.assertEqual(base_d[1:], [1000] * 89)
+        self.assertEqual(base_d[1:], [1000] * 11)
         self.assertEqual(tail, extras.EVENT_LIVE_HOLD_MS)
+        # Verify balanced tail planner eliminates 1..6 s runt segments for all continuous runs >= 14 s.
+        for sv in range(14, 750):
+            rem = sv
+            segs = []
+            while rem > 0:
+                n = extras.plan_event_cont_ticks(rem)
+                segs.append(n)
+                rem -= n
+            self.assertGreaterEqual(segs[-1], 7, f"runt final segment {segs} for start_val={sv}")
+            self.assertLessEqual(segs[-1], 13, f"oversized final segment {segs} for start_val={sv}")
 
-    def test_celebrate_gif_is_compact_infinite_loop_without_hold(self):
+    def test_celebrate_gif_is_compact_infinite_loop_with_bright_frame0_burst(self):
         for ev in (NY, XMAS, VACATION):
             media = extras.build_event_celebrate_media(ev, CFG, "ru")
             raw = media["gif"]
+            _assert_ac6951c_gce_delays_safe(raw)
             self.assertIn(b"NETSCAPE2.0\x03\x01\x00\x00\x00", raw)
             self.assertLessEqual(len(raw), 12000)
             frames, delays = _gif_frames(raw)
             self.assertGreater(len({fr.tobytes() for fr in frames}), 10)
             self.assertTrue(all(d == media["interval_ms"] for d in delays))
+            # Bug B4 regression: frame 0 (primed via SHOW_IMG right at 00:00:00) must already be a bright full-screen burst.
+            px0 = frames[0].load()
+            bright_px = 0
+            lit_xs = []
+            for y in range(H):
+                for x in range(W):
+                    r, g, b = px0[x, y]
+                    if r + g + b > 30:
+                        lit_xs.append(x)
+                    if max(r, g, b) >= 170:
+                        bright_px += 1
+            self.assertGreaterEqual(bright_px, 35, "frame 0 must open on a bright fireworks burst at 00:00:00")
+            self.assertGreaterEqual(max(lit_xs) - min(lit_xs), 45, "frame 0 fireworks must span across the 64 px panel")
 
     def test_title_hold_is_tiny_and_scrolling_step_stays_50ms(self):
         media = extras.build_event_title_only_media(NY, CFG, True, "ru")
@@ -140,12 +232,15 @@ class _FakeTime:
 
 
 class _FakeBridge:
-    """AC6951C + bridge.py hardware model:
+    """AC6951C + ESP32 v2.8.2 + bridge.py hardware model:
+    - Honest byte-proportional BLE transfer latency by default: `delay = 0.12 + len(bytes) / 9000.0`
+      (explicit fixed `image_delay`/`gif_delay` overrides remain supported for sweep subtests).
+    - AC6951C mode_switch case 2 (SHOW_GIF, 0x1E1CF52) adds `+0.10 s` startup before frame 0,
+      and signed int16_t GCE delay arithmetic (0x1E293E4) requires `delay_cs * 10 <= 32767`.
     - Any BLE upload (/image, /gif, /stage) immediately stops an active animated GIF decoder;
-      if sent before the GIF's logical screen time finishes, records frozen_early.
-    - POST /gif mirrors bridge.py's _show_gif_reliable: primes frame 0 via SHOW_IMG (image_delay)
-      whenever leaving GIF mode or uploading a GIF > 3500 B, then uploads GIF (gif_delay) and
-      switches IMG -> GIF."""
+      if sent before `SHOW_GIF + 0.10 s + logical_s` finishes, records frozen_early.
+    - POST /gif mirrors bridge.py's _show_gif_reliable: primes via SHOW_IMG whenever `prime=true`,
+      `prime_b64` is provided, leaving GIF mode, or uploading a GIF > 3500 B."""
 
     class BridgeError(Exception):
         def __init__(self, status: int = 502, detail: str = "bridge error"):
@@ -153,13 +248,18 @@ class _FakeBridge:
             self.status = status
             self.detail = detail
 
-    def __init__(self, clock: _FakeTime, image_delay: float = 0.15, gif_delay: float = 0.30,
-                 show_delay: float = 0.05, connected: bool = True):
+    def __init__(self, clock: _FakeTime, image_delay: float | None = None, gif_delay: float | None = None,
+                 show_delay: float = 0.05, connected: bool = True,
+                 byte_rate_bps: float = 9000.0, rpc_overhead_s: float = 0.12,
+                 show_gif_startup_s: float = 0.10):
         self.clock = clock
         self.image_delay = image_delay
         self.gif_delay = gif_delay
         self.show_delay = show_delay
         self.connected = connected
+        self.byte_rate_bps = byte_rate_bps
+        self.rpc_overhead_s = rpc_overhead_s
+        self.show_gif_startup_s = show_gif_startup_s
         self.lock = asyncio.Lock()
         self.calls: list[tuple[str, str, bytes]] = []
         self.timeline: list[dict] = []
@@ -170,6 +270,11 @@ class _FakeBridge:
         self.active_anim: dict | None = None
         self.panel_mode: str = ""  # "image" | "gif"
         self.allow_user_override: bool = False
+
+    def _ble_s(self, n_bytes: int, fixed: float | None = None) -> float:
+        if fixed is not None:
+            return fixed
+        return self.rpc_overhead_s + max(1, int(n_bytes)) / self.byte_rate_bps
 
     async def status(self) -> dict:
         return {"connected": self.connected, "model": {"width": W, "height": H}}
@@ -199,19 +304,24 @@ class _FakeBridge:
             up = (kw.get("files") or {}).get("file")
             filename = up[0] if up else ""
             data = up[1] if up else b""
+            form = kw.get("data") or {}
             if path in ("/stage", "/show"):
                 self.stage_calls.append({"path": path, "at": t0, "file": filename})
             if path == "/stage":
                 self._check_ac6951c_upload_freeze(t0, path, filename)
-                kind = str((kw.get("data") or {}).get("kind") or "image")
-                self.clock.t += self.image_delay if kind == "image" else self.gif_delay
+                kind = str(form.get("kind") or "image")
+                if kind == "gif" and data:
+                    _assert_ac6951c_gce_delays_safe(data)
+                self.clock.t += self._ble_s(
+                    len(data), self.image_delay if kind == "image" else self.gif_delay,
+                )
                 entry = {"path": path, "name": filename, "start": t0, "end": self.clock.t, "data": data}
                 self.uploads.append(entry)
                 self.timeline.append(entry)
                 return {"ok": True, "kind": kind, "name": "dyn000001"}
             if path == "/image":
                 self._check_ac6951c_upload_freeze(t0, path, filename)
-                self.clock.t += self.image_delay
+                self.clock.t += self._ble_s(len(data), self.image_delay)
                 t1 = self.clock.t
                 self.panel_mode = "image"
                 self.calls.append((path, filename, data))
@@ -226,36 +336,51 @@ class _FakeBridge:
                 return {"ok": True, "fit": "stretch"}
             if path == "/gif":
                 self._check_ac6951c_upload_freeze(t0, path, filename)
-                primed = (self.panel_mode == "gif") or (len(data) > 3500)
+                _assert_ac6951c_gce_delays_safe(data)
+                raw_b64 = str(form.get("prime_b64") or "").strip()
+                prime_override = base64.b64decode(raw_b64) if raw_b64 else b""
+                force_prime = (
+                    str(form.get("prime") or "").lower() in ("1", "true", "yes")
+                    or bool(prime_override)
+                )
+                primed = force_prime or (self.panel_mode == "gif") or (len(data) > 3500)
                 first_vis = t0
                 if primed:
-                    self.clock.t += self.image_delay
+                    prime_len = len(prime_override) if prime_override else 420
+                    self.clock.t += self._ble_s(prime_len, self.image_delay)
                     first_vis = self.clock.t
                     self.panel_mode = "image"
-                self.clock.t += self.gif_delay if len(data) > 3500 else min(self.gif_delay, self.image_delay + 0.05)
+                if self.gif_delay is not None:
+                    base_img = self.image_delay if self.image_delay is not None else 0.15
+                    self.clock.t += self.gif_delay if len(data) > 3500 else min(self.gif_delay, base_img + 0.05)
+                else:
+                    self.clock.t += self._ble_s(len(data), None)
                 t1 = self.clock.t
                 if not primed:
-                    first_vis = t1
+                    first_vis = t1 + self.show_gif_startup_s
                 self.panel_mode = "gif"
                 self.calls.append((path, filename, data))
                 frames, delays = _gif_frames(data)
                 animated = len({fr.tobytes() for fr in frames}) > 1
                 if filename == "event_cel.gif":
-                    expected_s = sum(delays) / 1000.0
+                    expected_s = self.show_gif_startup_s + sum(delays) / 1000.0
                 else:
                     _bf, base_delays, _tail = _base_frames_delays(data)
-                    expected_s = sum(base_delays) / 1000.0
+                    expected_s = self.show_gif_startup_s + sum(base_delays) / 1000.0
                 if animated:
                     self.active_anim = {
                         "name": filename,
                         "started_at": t1,
+                        "frame0_at": t1 + self.show_gif_startup_s,
                         "expected_s": expected_s,
                         "expected_end": t1 + expected_s,
                     }
                 entry = {
                     "path": path, "kind": "gif", "name": filename,
                     "start": t0, "first_visible_at": first_vis, "end": t1, "at": t1,
-                    "data": data, "primed": primed, "animated": animated, "expected_s": expected_s,
+                    "frame0_at": t1 + self.show_gif_startup_s,
+                    "data": data, "prime_png": prime_override,
+                    "primed": primed, "animated": animated, "expected_s": expected_s,
                 }
                 self.uploads.append(entry)
                 self.timeline.append(entry)
@@ -268,7 +393,8 @@ class _Scenario:
     """Drives main._push_events with a fake wall clock and AC6951C-modeled fake BLE bridge."""
 
     def __init__(self, tmp: str, items: list[dict], base_now: datetime,
-                 image_delay: float = 0.15, gif_delay: float = 0.30, show_delay: float = 0.05,
+                 image_delay: float | None = None, gif_delay: float | None = None,
+                 show_delay: float = 0.05,
                  duration: int = 5, countdown_lead_min: int = 0, lang: str = "ru"):
         self.tmp = tmp
         self.items = items
@@ -300,6 +426,7 @@ class _Scenario:
         main._event_gif_upload_s = 0.0
         main._event_small_gif_upload_s = 0.0
         main._event_img_upload_s = 0.0
+        main._event_ble_scale = 0.0
         main._event_cd_lead = 0.15
         extras.save_events({
             "active": True, "font": "pixel", "color": "ffb020",
@@ -591,13 +718,29 @@ class BridgeDirectSlotAndPrimeTest(unittest.IsolatedAsyncioTestCase):
         kinds = [op for op, _name in self.pj.sequence]
         self.assertEqual(kinds, ["gif", "img", "gif", "img", "gif", "img", "gif", "img", "gif"])
 
+        # Custom prime_b64 override primes exact supplied PNG bytes even from non-GIF mode.
+        self.b._reset_slot_state()
+        self.pj.sequence.clear()
+        self.pj.last_png = b""
+        custom_png = extras._encode_png(extras.render_event_countdown_frame(NY, CFG, 85))
+        up2 = UploadFile(file=io.BytesIO(gif), filename="event_cont.gif", headers=Headers({}))
+        res2 = await self.b.gif(
+            file=up2, speed=600, raw=True, prime=True,
+            prime_b64=base64.b64encode(custom_png).decode("ascii"),
+        )
+        self.assertTrue(res2["primed"])
+        self.assertEqual([op for op, _ in self.pj.sequence], ["img", "gif"])
+        self.assertEqual(self.pj.last_png, custom_png)
+
 
 class _DirectPanel:
     def __init__(self):
         self.model = type("M", (), {"width": W, "height": H})()
         self.sequence: list[tuple[str, str]] = []
+        self.last_png: bytes = b""
 
     async def show_png(self, png: bytes, name: str | None = None) -> None:
+        self.last_png = png
         self.sequence.append(("img", name or ""))
 
     async def show_gif(self, gif: bytes, speed: int = 600, name: str | None = None) -> None:

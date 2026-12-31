@@ -66,9 +66,10 @@ class _PlaylistFakeBridge(_FakeBridge):
 
 
 class _PlaylistEnv:
-    """Isolated runtime environment driving _push_clock + _push_events + _playlist_tick."""
+    """Isolated runtime environment driving _push_clock + _push_weather + _push_events + _playlist_tick."""
 
-    def __init__(self, tmp: str, base_now: datetime, image_delay: float = 0.15, gif_delay: float = 0.25):
+    def __init__(self, tmp: str, base_now: datetime,
+                 image_delay: float | None = None, gif_delay: float | None = None):
         self.tmp = Path(tmp)
         self.base_now = base_now
         self.clock = _FakeTime()
@@ -76,9 +77,11 @@ class _PlaylistEnv:
         self.patchers = []
 
     async def __aenter__(self):
+        from app import weather
         self._saved = (
             extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE,
             main.DATA_DIR, main.CLOCK_FILE, main.PANEL_STATE_FILE,
+            weather.DATA_DIR, weather.STATE_FILE,
         )
         extras.DATA_DIR = self.tmp
         extras.EVENTS_FILE = self.tmp / "events.json"
@@ -86,10 +89,13 @@ class _PlaylistEnv:
         main.DATA_DIR = self.tmp
         main.CLOCK_FILE = self.tmp / "clock.json"
         main.PANEL_STATE_FILE = self.tmp / "panel_state.json"
+        weather.DATA_DIR = self.tmp
+        weather.STATE_FILE = self.tmp / "weather.json"
         main._reset_event_prefetch_cache()
         main._event_gif_upload_s = 0.0
         main._event_small_gif_upload_s = 0.0
         main._event_img_upload_s = 0.0
+        main._event_ble_scale = 0.0
         main._event_cd_lead = 0.15
         main._playlist_text_state = {"started_at": 0.0, "scrolls": False, "cycle_s": 0.0, "text": ""}
         main._playlist_is_active_fast = False
@@ -125,9 +131,11 @@ class _PlaylistEnv:
         main._playlist_off()
         for p in reversed(self.patchers):
             p.stop()
+        from app import weather
         (
             extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE,
             main.DATA_DIR, main.CLOCK_FILE, main.PANEL_STATE_FILE,
+            weather.DATA_DIR, weather.STATE_FILE,
         ) = self._saved
 
     async def step(self, dt: float = 0.05) -> None:
@@ -274,7 +282,7 @@ class PlaylistBoundaryAndPriorityTest(unittest.IsolatedAsyncioTestCase):
     async def test_playlist_preempts_and_holds_events_during_countdown_lead_min_and_fireworks(self):
         base_now = datetime(2025, 12, 31, 23, 56, 50)  # 190 s before New Year
         with tempfile.TemporaryDirectory() as tmp:
-            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+            async with _PlaylistEnv(tmp, base_now) as env:
                 extras.save_events({
                     "active": False, "font": "pixel", "color": "ffb020",
                     "duration": 5, "countdown_lead_min": 3,
@@ -304,14 +312,79 @@ class PlaylistBoundaryAndPriorityTest(unittest.IsolatedAsyncioTestCase):
                 conts = [d for d in env.bridge.displays if d["name"] == "event_cont.gif"]
                 vals: list[int] = []
                 for cg in conts:
+                    self.assertLessEqual(len(cg["data"]), 3500)
                     vals.extend(_gif_countdown_values(cg["data"], NY_BANG, dict(CFG, duration=5)))
                 self.assertEqual(vals, list(range(180, 0, -1)))
 
                 cels = [d for d in env.bridge.displays if d["name"] == "event_cel.gif"]
                 self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target_wall, delta=0.25)
                 self.assertEqual([u for u in env.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [])
 
                 while env.clock.t < target_wall + 185.0:
+                    await env.step(0.05)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertEqual(env.bridge.frozen_early, [])
+                self.assertEqual(env.bridge.stage_calls, [])
+
+    async def test_full_new_year_playlist_clock_weather_events_23_47_55_to_00_03_05(self):
+        """Full New Year Playlist scenario (23:47:55 -> 23:50:00 -> 00:00:00 -> 00:03:05) with
+        clock -> weather -> events under honest byte-proportional BLE physics."""
+        from app import weather
+        base_now = datetime(2025, 12, 31, 23, 47, 55)  # 725 s before 00:00:00
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now) as env:
+                weather.save_state({
+                    "active": False, "city": "Moscow", "lat": 55.75, "lon": 37.61,
+                    "screen_sec": 6,
+                    "cache": {
+                        "fetched_at": 1000.0,
+                        "data": {
+                            "temp": -5.0, "wmo": 71, "is_day": 0, "wind": 3.0,
+                            "tmax": -3.0, "tmin": -8.0, "daily": [],
+                        },
+                    },
+                })
+                extras.save_events({
+                    "active": False, "font": "pixel", "color": "ffb020",
+                    "duration": 8, "countdown_lead_min": 10,
+                    "items": [dict(NY_BANG), dict(XMAS)],
+                })
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "clock", "duration": 10},
+                        {"type": "weather", "duration": 10},
+                        {"type": "events", "duration": 8},
+                    ],
+                })
+                await main.playlist_start()
+                target_wall = 1000.0 + 725.0
+                seen_steps: set[int] = set()
+
+                # Before 23:50:00 (1000.0 .. 1125.0): rotates clock -> weather -> events
+                while env.clock.t < 1000.0 + 123.0:
+                    await main._push_weather()
+                    await env.step(0.05)
+                    seen_steps.add(int(extras.load_playlist()["current"]))
+                self.assertEqual(seen_steps, {0, 1, 2})
+
+                # At <= 23:50:00 (<= 600 s left): preempts and locks onto Events continuous countdown -> fireworks
+                while env.clock.t < target_wall + 175.0:
+                    await main._push_weather()
+                    await env.step(0.05)
+
+                cels = [d for d in env.bridge.displays if d["name"] == "event_cel.gif"]
+                self.assertEqual(len(cels), 1)
+                self.assertAlmostEqual(cels[0]["first_visible_at"], target_wall, delta=0.25)
+                self.assertEqual(
+                    [u for u in env.bridge.uploads if u["start"] > cels[0]["end"] + 1e-6], [],
+                    "0 BLE uploads during 00:00:00..00:03:00 fireworks climax in Playlist!",
+                )
+
+                # After 00:03:00: Playlist cleanly resumes step 0 (clock)
+                while env.clock.t < target_wall + 185.0:
+                    await main._push_weather()
                     await env.step(0.05)
                 self.assertEqual(extras.load_playlist()["current"], 0)
                 self.assertEqual(env.bridge.frozen_early, [])
