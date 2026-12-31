@@ -36,6 +36,7 @@ SCROLL_SPEED = 20.0
 _tt_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 _char_cache: dict[tuple[str, int, str], tuple[list[list[int]], int]] = {}
 _strip_cache: dict[tuple[str, int, int, int, str], Image.Image] = {}
+_compact_strip_cache: dict[tuple[str, int, int, int, int, str], Image.Image] = {}
 
 
 def normalize_font(name: Optional[str]) -> str:
@@ -133,7 +134,16 @@ def rasterize_glyph_rows(
     if not font_file:
         space_w = max(3, panel_h // 3)
         return [[[0] * space_w for _ in range(panel_h)] for _ in text]
+    return _rasterize_glyph_rows_at(font_file, eff_size, text, panel_h)
 
+
+def _rasterize_glyph_rows_at(
+    font_file: str,
+    eff_size: int,
+    text: str,
+    panel_h: int = 16,
+) -> list[list[list[int]]]:
+    """Rasterize ``text`` in the canonical font file at an explicit compact strike."""
     font = truetype_cached(font_file, eff_size)
     space_w = max(3, int(round(font.getlength(" "))) - 1)
 
@@ -197,6 +207,15 @@ def render_strip_mask(
     if hit is not None:
         return hit
     glyphs = rasterize_glyph_rows(text, size=size, font_path=font_key, panel_h=panel_h)
+    mask = _compose_strip_mask(glyphs, panel_h, gap)
+    if len(_strip_cache) > 1024:
+        _strip_cache.clear()
+    _strip_cache[ck] = mask
+    return mask
+
+
+def _compose_strip_mask(glyphs: list[list[list[int]]], panel_h: int, gap: int) -> Image.Image:
+    """Lay rasterized ``panel_h``-tall glyph matrices left to right with a fixed pixel gap."""
     if not glyphs:
         return Image.new("L", (0, panel_h), 0)
     widths = [len(g[0]) for g in glyphs]
@@ -210,9 +229,38 @@ def render_strip_mask(
                 if bit:
                     px[x0 + x, y] = 255
         x0 += gw + gap
-    if len(_strip_cache) > 1024:
-        _strip_cache.clear()
-    _strip_cache[ck] = mask
+    return mask
+
+
+def render_compact_strip_mask(
+    text: str,
+    size: int,
+    font_key: Optional[str] = DEFAULT_FONT,
+    panel_h: int = 16,
+    gap: int = 1,
+) -> Image.Image:
+    """Compose a crisp 1-bit mask at a compact strike of the canonical font file.
+
+    Deliberately separate from :func:`render_strip_mask` so the global fixed 16 px rule
+    stays intact; only the Events live countdown (HH:MM:SS beside the icon) uses it, in
+    the same canonical TerminusPixel16-Bold file at 14 px with normal 1 px tracking.
+    """
+    if not text:
+        return Image.new("L", (0, panel_h), 0)
+    font_file = resolve_font(font_key)
+    if not font_file:
+        return Image.new("L", (0, panel_h), 0)
+    eff_size = int(size)
+    gap = max(0, int(gap))
+    ck = (font_file, eff_size, int(panel_h), gap, 0, text)
+    hit = _compact_strip_cache.get(ck)
+    if hit is not None:
+        return hit
+    glyphs = _rasterize_glyph_rows_at(font_file, eff_size, text, panel_h)
+    mask = _compose_strip_mask(glyphs, panel_h, gap)
+    if len(_compact_strip_cache) > 1024:
+        _compact_strip_cache.clear()
+    _compact_strip_cache[ck] = mask
     return mask
 
 

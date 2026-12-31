@@ -215,7 +215,7 @@ class EventFontConsistencyTest(unittest.TestCase):
                 tail_frame = self._expected_days_frame(self.cfg, self.event, mask, tail_x)
                 self.assertIn(tail_frame.tobytes(), {fr.tobytes() for fr in frames})
 
-    def test_live_countdown_uses_fixed_16px_event_font_without_shrinking(self):
+    def test_live_countdown_uses_compact_14px_canonical_font_with_tracking(self):
         event = dict(self.event, name="Рождество")
         for legacy in ("pixel", "pixel_thin", "arcade", "bold", "regular"):
             cfg = dict(self.cfg, font=legacy)
@@ -223,15 +223,19 @@ class EventFontConsistencyTest(unittest.TestCase):
             accent = extras._rgb(cfg["color"], extras.AMBER)
             key, _size = extras.event_text_style(cfg)
             self.assertEqual(key, "pixel")
-            mask = kfonts.render_strip_mask("01:00:00", size=16, font_key=key, panel_h=16, gap=1)
-            if mask.width > extras.EVENT_TERM_W:
-                mask = kfonts.render_strip_mask("01:00:00", size=16, font_key=key, panel_h=16, gap=0)
-            self.assertIsNotNone(mask)
+            mask = kfonts.render_compact_strip_mask(
+                "01:00:00", size=extras.EVENT_COUNTDOWN_SIZE,
+                font_key=key, panel_h=16, gap=extras.EVENT_COUNTDOWN_GAP,
+            )
             self.assertLessEqual(mask.width, extras.EVENT_TERM_W)
-            gap0 = kfonts.render_strip_mask("01:00:00", size=16, font_key="pixel", panel_h=16, gap=0)
-            self.assertEqual(mask.tobytes(), gap0.tobytes())
-            shrunk = kfonts.render_strip_mask("01:00:00", size=12, font_key="pixel", panel_h=16, gap=1)
-            self.assertNotEqual(shrunk.tobytes(), mask.tobytes())
+            # Same canonical face at 14 px: the global 16 px strike stays unchanged for
+            # every other surface, and the countdown does not fall back to gap=0.
+            self.assertEqual(extras.EVENT_COUNTDOWN_SIZE, 14)
+            self.assertEqual(extras.EVENT_COUNTDOWN_GAP, 1)
+            self.assertNotEqual(
+                mask.tobytes(),
+                kfonts.render_strip_mask("01:00:00", size=16, font_key="pixel", panel_h=16, gap=0).tobytes(),
+            )
             x = extras.EVENT_TERM_X0 + max(0, (extras.EVENT_TERM_W - mask.width) // 2)
             expected = self._expected_days_frame(cfg, event, mask, x)
             px = expected.load()
@@ -241,6 +245,56 @@ class EventFontConsistencyTest(unittest.TestCase):
                     if extras.EVENT_TERM_X0 <= xx < extras.W and mask.getpixel((mx, yy)):
                         px[xx, yy] = accent
             self.assertEqual(frame.tobytes(), expected.tobytes())
+
+
+class EventCountdownSpacingTest(unittest.TestCase):
+    """Live HH:MM:SS digits and colons must be separated by blank pixel columns."""
+
+    def setUp(self):
+        self.event = {
+            "id": "e-space",
+            "name": "Рождество",
+            "date": "2027-01-01",
+            "time": "00:00",
+            "icon": "gift",
+            "color": "ffb020",
+            "yearly": False,
+        }
+        self.cfg = {"font": "pixel", "color": "ffb020", "duration": 5}
+
+    def test_countdown_digits_and_colons_have_clear_gaps(self):
+        samples = [
+            0, 1, 2, 3, 9, 10, 59, 60, 3599, 3600, 3601,
+            7 * 3600 + 8 * 60 + 9,        # 07:08:09 (digits 0,7,8,9)
+            12 * 3600 + 34 * 60 + 56,     # 12:34:56 (digits 1..6)
+            17 * 3600 + 23 * 60 + 48,     # 17:23:48 (owner repro)
+            19 * 3600 + 9 * 60 + 59,      # 19:09:59
+            22 * 3600 + 22 * 60 + 22,
+            23 * 3600 + 59 * 60 + 59,     # widest case
+        ]
+        for rem in samples:
+            with self.subTest(rem=rem):
+                img = extras.render_event_countdown_frame(self.event, self.cfg, rem)
+                # Columns with any lit text pixel in the countdown box (icon ends at x=14).
+                ink = [
+                    any(img.getpixel((x, y)) != (0, 0, 0) for y in range(extras.H))
+                    for x in range(extras.EVENT_TERM_X0, extras.W)
+                ]
+                runs: list[tuple[int, int]] = []
+                start = None
+                for i, lit in enumerate(ink + [False]):
+                    if lit and start is None:
+                        start = i
+                    elif not lit and start is not None:
+                        runs.append((start, i))
+                        start = None
+                # Eight glyphs (6 digits + 2 colons), each its own run of lit columns.
+                self.assertEqual(len(runs), 8, f"expected 8 separate glyphs, got {runs}")
+                for (_, prev_end), (next_start, _) in zip(runs, runs[1:]):
+                    self.assertGreaterEqual(
+                        next_start - prev_end, 1,
+                        "adjacent countdown glyphs must have at least one blank column",
+                    )
 
 
 class EventUiOrderTest(unittest.TestCase):

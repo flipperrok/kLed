@@ -45,6 +45,12 @@ FONT_OPTIONS = kfonts.FONT_OPTIONS
 EVENT_TITLE_SIZE = {"pixel": kfonts.FIXED_FONT_SIZE}
 EVENT_TERM_X0 = 16   # 14x14 icon lives at x=1..14; x=15 is the 1 px breathing gap
 EVENT_TERM_W = W - EVENT_TERM_X0  # 48 px text box for days/countdown next to the icon
+# Live HH:MM:SS countdown: canonical TerminusPixel16-Bold at 14 px with 1 px tracking.
+# At 16 px the 8 glyphs need 53 px (46 px ink + 7 px gaps) and do not fit the 48 px box
+# beside the icon; at 14 px they are at most 45 px wide (6*6 + 2*1 + 7), so every digit
+# and colon stays visually separated.
+EVENT_COUNTDOWN_SIZE = 14
+EVENT_COUNTDOWN_GAP = 1
 
 
 def font_for(key: str, size: Optional[int] = None) -> ImageFont.FreeTypeFont:
@@ -519,12 +525,13 @@ def render_event_countdown_frame(event: dict, cfg: dict, rem_sec: int) -> Image.
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
     col = (255, 85, 70) if (1 <= rem_sec <= 3) else accent
 
-    # Fixed 16 px event font: HH:MM:SS uses tight 0 px tracking if needed to fit the
-    # 48 px box; the face size never shrinks. (Max 23:59:59 is 46 px at gap 0.)
-    key, size = event_text_style(cfg)
-    mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H, gap=1)
-    if mask.width > EVENT_TERM_W:
-        mask = kfonts.render_strip_mask(hms, size=size, font_key=key, panel_h=H, gap=0)
+    # Canonical event font at the compact 14 px countdown strike with normal 1 px
+    # tracking: 16 px HH:MM:SS is 46 px of ink + 7 gaps = 53 px and would need gap=0
+    # (digits touching) to fit the 48 px box. At 14 px it is at most 45 px wide.
+    key, _size = event_text_style(cfg)
+    mask = kfonts.render_compact_strip_mask(
+        hms, size=EVENT_COUNTDOWN_SIZE, font_key=key, panel_h=H, gap=EVENT_COUNTDOWN_GAP,
+    )
     x = EVENT_TERM_X0 + max(0, (EVENT_TERM_W - mask.width) // 2)
     kfonts.paste_strip(img, mask, x, col, clip_x0=EVENT_TERM_X0, clip_x1=W)
     return img
