@@ -340,24 +340,87 @@ class Panel:
 panel = Panel()
 
 # Rotating slot names shared by every image/GIF upload (direct and staged). The panel's
-# AC6951C ignores SHOW_IMG when the name equals the currently displayed image, so each
-# upload uses the next slot and a staged upload never overwrites the playing file.
+# AC6951C ignores SHOW_IMG when the name equals the currently displayed image, and it
+# only (re)loads a GIF when SHOW_GIF causes a real mode transition. Uploads therefore
+# never reuse the active slot, staged names stay reserved until shown, and GIF stages can
+# also preload their first frame as a tiny PNG ("prime") so /show can enter image mode
+# first and then switch to the new GIF.
 _IMG_SLOTS = ("img000001", "img000002", "img000003", "img000004")
 _GIF_SLOTS = ("dyn000001", "dyn000002", "dyn000003", "dyn000004")
 _img_slot_seq = 0
 _gif_slot_seq = 0
+_active_img_name = ""
+_active_gif_name = ""
+_img_staged_at: dict[str, float] = {}
+_gif_staged_at: dict[str, float] = {}
+_gif_prime: dict[str, str] = {}
+_SLOT_RESERVATION_TTL_S = 180.0
 
 
-def _next_img_slot() -> str:
+def _reset_slot_state() -> None:
+    """Reset active/staged slot bookkeeping (used by tests)."""
+    global _img_slot_seq, _gif_slot_seq, _active_img_name, _active_gif_name
+    _img_slot_seq = 0
+    _gif_slot_seq = 0
+    _active_img_name = ""
+    _active_gif_name = ""
+    _img_staged_at.clear()
+    _gif_staged_at.clear()
+    _gif_prime.clear()
+
+
+def _prune_staged_slots() -> None:
+    now = time.time()
+    for table in (_img_staged_at, _gif_staged_at):
+        for name, ts in list(table.items()):
+            if now - ts > _SLOT_RESERVATION_TTL_S:
+                table.pop(name, None)
+
+
+def _next_img_slot(exclude: tuple[str, ...] | set[str] = ()) -> str:
     global _img_slot_seq
-    name = _IMG_SLOTS[_img_slot_seq % len(_IMG_SLOTS)]
+    _prune_staged_slots()
+    n = len(_IMG_SLOTS)
+    active = {_active_img_name} if _active_img_name else set()
+    pending = {name for name, _ts in
+               sorted(_img_staged_at.items(), key=lambda kv: kv[1])[-2:]}
+    blocked = active | pending | set(exclude)
+    for _ in range(n * 2):
+        name = _IMG_SLOTS[_img_slot_seq % n]
+        _img_slot_seq += 1
+        if name not in blocked:
+            return name
+    blocked = active | set(exclude)
+    for _ in range(n):
+        name = _IMG_SLOTS[_img_slot_seq % n]
+        _img_slot_seq += 1
+        if name not in blocked:
+            return name
+    name = _IMG_SLOTS[_img_slot_seq % n]
     _img_slot_seq += 1
     return name
 
 
-def _next_gif_slot() -> str:
+def _next_gif_slot(exclude: tuple[str, ...] | set[str] = ()) -> str:
     global _gif_slot_seq
-    name = _GIF_SLOTS[_gif_slot_seq % len(_GIF_SLOTS)]
+    _prune_staged_slots()
+    n = len(_GIF_SLOTS)
+    active = {_active_gif_name} if _active_gif_name else set()
+    pending = {name for name, _ts in
+               sorted(_gif_staged_at.items(), key=lambda kv: kv[1])[-2:]}
+    blocked = active | pending | set(exclude)
+    for _ in range(n * 2):
+        name = _GIF_SLOTS[_gif_slot_seq % n]
+        _gif_slot_seq += 1
+        if name not in blocked:
+            return name
+    blocked = active | set(exclude)
+    for _ in range(n):
+        name = _GIF_SLOTS[_gif_slot_seq % n]
+        _gif_slot_seq += 1
+        if name not in blocked:
+            return name
+    name = _GIF_SLOTS[_gif_slot_seq % n]
     _gif_slot_seq += 1
     return name
 
@@ -1049,6 +1112,35 @@ async def text_fx_preview(req: TextFxReq):
     )
 
 
+async def _send_cmd_acked(pj: PixelJoy, cmd: int, payload: bytes, timeout: float = 0.6):
+    """Send a tiny command and wait for its A1 ack; None means the client has no _expect."""
+    await pj._send_cmd(cmd, payload)
+    expect = getattr(pj, "_expect", None)
+    if expect is None:
+        return None
+    try:
+        reply = await expect(cmd=cmd, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        log.warning("panel command 0x%02X not acknowledged: %r", cmd, e)
+        return False
+    payload_bytes = getattr(reply, "payload", b"")
+    if not payload_bytes:
+        return False
+    return payload_bytes[0] != 0
+
+
+def _gif_first_frame_png(data: bytes, w: int, h: int) -> bytes:
+    """Extract frame 0 of a panel GIF as a tiny RGB PNG for the image-mode prime."""
+    im = Image.open(io.BytesIO(data))
+    im.seek(0)
+    fr = im.convert("RGB")
+    if fr.size != (w, h):
+        fr = ImageOps.fit(fr, (w, h), Image.LANCZOS)
+    buf = io.BytesIO()
+    fr.save(buf, "PNG")
+    return buf.getvalue()
+
+
 @app.post("/image")
 async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
     if fit not in {"stretch", "contain", "cover"}:
@@ -1058,11 +1150,16 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
         raise HTTPException(400, "empty file")
 
     async def work(pj: PixelJoy):
+        global _active_img_name, _active_gif_name
         w, h = pj.model.width, pj.model.height
         try:
             img = Image.open(io.BytesIO(data))
             if fit == "stretch" and img.format == "PNG" and img.mode == "RGB" and img.size == (w, h):
-                await pj.show_png(data, name=_next_img_slot())
+                name = _next_img_slot()
+                await pj.show_png(data, name=name)
+                _active_img_name = name
+                _active_gif_name = ""
+                _img_staged_at.pop(name, None)
                 return
             img.load()
         except Exception as e:  # noqa: BLE001
@@ -1079,7 +1176,11 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
             out.paste(copy, ((w - copy.width) // 2, (h - copy.height) // 2))
         buf = io.BytesIO()
         out.save(buf, "PNG")
-        await pj.show_png(buf.getvalue(), name=_next_img_slot())
+        name = _next_img_slot()
+        await pj.show_png(buf.getvalue(), name=name)
+        _active_img_name = name
+        _active_gif_name = ""
+        _img_staged_at.pop(name, None)
 
     await panel.run(work)
     return {"ok": True, "fit": fit}
@@ -1107,6 +1208,7 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
         raise HTTPException(400, "empty file")
 
     async def work(pj: PixelJoy):
+        global _active_img_name, _active_gif_name
         if raw:
             out = data
         else:
@@ -1114,10 +1216,20 @@ async def gif(file: UploadFile = File(...), speed: int = Form(600), raw: bool = 
                 out = _prepare_gif(data, pj.model.width, pj.model.height)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(400, f"cannot read gif: {e}")
-        await pj.show_gif(out, speed, name=_next_gif_slot())
+        name = _next_gif_slot()
+        await pj.upload(name, out)
+        acked = await _send_cmd_acked(pj, P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+        if acked is False:
+            # One retry; if the first command did switch, the panel is already in GIF mode.
+            await asyncio.sleep(0.05)
+            await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+        _active_gif_name = name
+        _active_img_name = ""
+        _gif_staged_at.pop(name, None)
+        return {"name": name, "acked": acked}
 
-    await panel.run(work)
-    return {"ok": True, "speed": speed}
+    res = await panel.run(work)
+    return {"ok": True, "speed": speed, **(res or {})}
 
 
 class ShowReq(BaseModel):
@@ -1128,12 +1240,17 @@ class ShowReq(BaseModel):
 
 @app.post("/stage")
 async def stage(file: UploadFile = File(...), kind: str = Form("image"),
-                fit: str = Form("stretch"), speed: int = Form(600), raw: bool = Form(False)):
+                fit: str = Form("stretch"), speed: int = Form(600), raw: bool = Form(False),
+                prime: bool = Form(False)):
     """Upload media into an inactive panel flash slot WITHOUT changing the visible screen.
 
     The panel keeps playing the currently displayed GIF/PNG while the upload runs. The
     caller later switches at the exact boundary with the tiny POST /show command, so a
     1-4 s BLE upload never freezes or restarts the screen that is still playing.
+
+    For ``kind=gif`` with ``prime=true`` the first GIF frame is also uploaded as a tiny
+    PNG slot. POST /show then displays that PNG first (mode 8) and the GIF second (mode 2),
+    because the AC6951C ignores a same-mode GIF->GIF SHOW_GIF.
     """
     if kind not in ("image", "gif"):
         raise HTTPException(400, "kind must be image or gif")
@@ -1145,8 +1262,12 @@ async def stage(file: UploadFile = File(...), kind: str = Form("image"),
     if not data:
         raise HTTPException(400, "empty file")
 
+    prime_on = bool(getattr(prime, "default", prime))
+
     async def work(pj: PixelJoy):
         w, h = pj.model.width, pj.model.height
+        prime_name = ""
+        prime_payload: Optional[bytes] = None
         if kind == "image":
             try:
                 img = Image.open(io.BytesIO(data))
@@ -1181,8 +1302,30 @@ async def stage(file: UploadFile = File(...), kind: str = Form("image"),
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(400, f"cannot read gif: {e}")
             name = _next_gif_slot()
+            if prime_on:
+                try:
+                    prime_payload = _gif_first_frame_png(payload, w, h)
+                    prime_name = _next_img_slot()
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(400, f"cannot read gif first frame: {e}")
         await pj.upload(name, payload)
-        return {"ok": True, "kind": kind, "name": name, "bytes": len(payload), "speed": speed}
+        if kind == "gif" and prime_payload is not None:
+            await pj.upload(prime_name, prime_payload)
+            _img_staged_at[prime_name] = time.time()
+            old_prime = _gif_prime.get(name)
+            if old_prime and old_prime != prime_name:
+                _img_staged_at.pop(old_prime, None)
+            _gif_prime[name] = prime_name
+        elif kind == "gif":
+            _gif_prime.pop(name, None)
+        if kind == "gif":
+            _gif_staged_at[name] = time.time()
+        else:
+            _img_staged_at[name] = time.time()
+        return {"ok": True, "kind": kind, "name": name, "bytes": len(payload),
+                "speed": speed, "prime_name": prime_name or None,
+                "prime_builtin": bool(kind == "gif" and prime_name),
+                "prime_bytes": len(prime_payload) if prime_payload else 0}
 
     return await panel.run(work)
 
@@ -1196,11 +1339,37 @@ async def show_staged(req: ShowReq):
         raise HTTPException(400, "bad staged media name")
 
     async def work(pj: PixelJoy):
+        global _active_img_name, _active_gif_name
+        primed = False
+        prime_ack = None
         if req.kind == "gif":
-            await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(req.name, req.speed))
+            prime_name = _gif_prime.get(req.name)
+            if prime_name:
+                if _active_img_name != prime_name:
+                    prime_ack = await _send_cmd_acked(
+                        pj, P.Cmd.SHOW_IMG, P.show_img_payload(prime_name))
+                    await asyncio.sleep(0.02)
+                else:
+                    prime_ack = True
+                primed = True
+                _active_img_name = prime_name
+                _active_gif_name = ""
+                _img_staged_at.pop(prime_name, None)
+            acked = await _send_cmd_acked(
+                pj, P.Cmd.SHOW_GIF, P.show_gif_payload(req.name, req.speed))
+            if prime_ack is False:
+                acked = False
+            _active_gif_name = req.name
+            _active_img_name = ""
+            _gif_staged_at.pop(req.name, None)
         else:
-            await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(req.name))
-        return {"ok": True, "kind": req.kind, "name": req.name}
+            acked = await _send_cmd_acked(
+                pj, P.Cmd.SHOW_IMG, P.show_img_payload(req.name))
+            _active_img_name = req.name
+            _active_gif_name = ""
+            _img_staged_at.pop(req.name, None)
+        return {"ok": True, "kind": req.kind, "name": req.name,
+                "primed": primed, "acked": acked}
 
     return await panel.run(work)
 

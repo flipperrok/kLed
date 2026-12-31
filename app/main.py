@@ -3653,6 +3653,10 @@ _event_show_cmd_s: float = 0.08
 _EVENT_TARGET_EPS = 0.003
 _EVENT_LOOKAHEAD_S = 4.0
 _EVENT_SHOW_RETRY_S = 0.4
+_EVENT_SHOW_RETRY_INTERVAL_S = 0.12
+_EVENT_SHOW_MAX_ATTEMPTS = 3
+_EVENT_SHOW_FALLBACK_S = 0.60
+_EVENT_STAGE_MISSING_FALLBACK_S = 0.35
 _event_stage_gen: int = 0
 _event_stage_ready: dict[str, dict] = {}
 _event_stage_task: asyncio.Task | None = None
@@ -3661,6 +3665,10 @@ _event_stage_task_keys: list[str] = []
 _event_stage_wanted: set[str] = set()
 _event_stage_failed: dict[str, float] = {}
 _event_stage_unsupported: bool = False
+_event_show_retry_key: str = ""
+_event_show_retry_attempts: int = 0
+_event_show_retry_since: float = 0.0
+_event_show_retry_last: float = 0.0
 
 
 def _reset_event_prefetch_cache() -> None:
@@ -3668,6 +3676,8 @@ def _reset_event_prefetch_cache() -> None:
     global _event_prefetch_task, _event_prefetch_key, _event_cache_epoch
     global _event_stage_gen, _event_stage_ready, _event_stage_task, _event_stage_task_gen
     global _event_stage_failed, _event_stage_wanted, _event_stage_task_keys
+    global _event_show_retry_key, _event_show_retry_attempts
+    global _event_show_retry_since, _event_show_retry_last
     _event_cache_epoch += 1
     task = _event_prefetch_task
     if task is not None and not task.done():
@@ -3685,6 +3695,19 @@ def _reset_event_prefetch_cache() -> None:
         stage_task.cancel()
     _event_stage_task = None
     _event_stage_task_gen = -1
+    _event_show_retry_key = ""
+    _event_show_retry_attempts = 0
+    _event_show_retry_since = 0.0
+    _event_show_retry_last = 0.0
+
+
+def _clear_event_show_retry() -> None:
+    global _event_show_retry_key, _event_show_retry_attempts
+    global _event_show_retry_since, _event_show_retry_last
+    _event_show_retry_key = ""
+    _event_show_retry_attempts = 0
+    _event_show_retry_since = 0.0
+    _event_show_retry_last = 0.0
 
 
 def _record_event_upload(kind: str, dt: float) -> None:
@@ -4036,15 +4059,32 @@ async def _call_event_media(media: dict) -> float:
     return dt
 
 
-async def _stage_event_media(media: dict) -> tuple[str, str]:
-    """Upload media to an inactive panel slot without changing the visible screen."""
+async def _stage_event_media(media: dict) -> tuple[str, str, str]:
+    """Upload media to an inactive panel slot without changing the visible screen.
+
+    GIFs also need their first frame preloaded as a tiny PNG (``prime``).
+    The AC6951C only reloads a SHOW_GIF when it is a mode transition; a GIF->GIF
+    ``SHOW_GIF(new_name)`` while already in GIF mode is silently ignored and leaves the
+    panel stuck on the previous file.  New bridges do the prime themselves and report
+    ``prime_builtin``; with an older bridge we stage/show the first-frame PNG from here
+    so every segment boundary is still a real 8->2 mode transition.
+    """
+    prime_name = ""
     if media.get("path") == "/gif":
         res = await bridge.call(
             "POST", "/stage",
             files={"file": (media["filename"], media["data"], media["mime"])},
-            data={"kind": "gif", "raw": "true", "speed": "600"},
+            data={"kind": "gif", "raw": "true", "speed": "600", "prime": "true"},
         )
         kind = "gif"
+        prime_name = str(res.get("prime_name") or "")
+        if not res.get("prime_builtin") and media.get("first_png"):
+            pres = await bridge.call(
+                "POST", "/stage",
+                files={"file": ("event_prime.png", media["first_png"], "image/png")},
+                data={"kind": "image", "fit": "stretch"},
+            )
+            prime_name = str(pres.get("name") or "")
     else:
         res = await bridge.call(
             "POST", "/stage",
@@ -4052,28 +4092,34 @@ async def _stage_event_media(media: dict) -> tuple[str, str]:
             data={"kind": "image", "fit": "stretch"},
         )
         kind = "image"
-    return kind, str(res.get("name") or "")
+    name = str(res.get("name") or "")
+    if not name:
+        raise bridge.BridgeError(502, "bridge /stage returned no panel slot name")
+    return kind, name, prime_name
 
 
 async def _show_staged_media(kind: str, name: str) -> float:
     global _event_show_cmd_s
     t0 = time.perf_counter()
-    await bridge.call("POST", "/show", json={"kind": kind, "name": name, "speed": 600})
+    res = await bridge.call("POST", "/show", json={"kind": kind, "name": name, "speed": 600})
+    if isinstance(res, dict) and res.get("acked") is False:
+        raise bridge.BridgeError(502, f"panel did not acknowledge SHOW_{kind.upper()}")
     dt = time.perf_counter() - t0
     if 0.0 <= dt <= 2.0:
         _event_show_cmd_s = dt if _event_show_cmd_s <= 0 else (0.7 * _event_show_cmd_s + 0.3 * dt)
     return dt
 
 
-async def _upload_event_spec(spec: dict, allow_fallback: bool = True) -> tuple[bool, float, bool, Optional[dict]]:
+async def _upload_event_spec(spec: dict, allow_fallback: bool = True,
+                             force_prime: bool = False) -> tuple[bool, float, bool, Optional[dict]]:
     """Direct upload (initial screen / legacy fallback); return (ok, land_at, used_fb, media)."""
     try:
         media = await _get_event_transition_media(spec)
         if (allow_fallback and media.get("path") == "/gif"
-                and (_event_gif_upload_s <= 0 or _event_img_upload_s <= 0)
+                and (force_prime or _event_gif_upload_s <= 0 or _event_img_upload_s <= 0)
                 and media.get("first_png")):
-            # First upload of this process: show the first frame immediately as a small PNG
-            # while the full GIF is still arriving, then upload the prepared GIF.
+            # Show the first frame immediately as a small PNG (also forces a real mode
+            # transition out of GIF mode on the panel), then upload the prepared GIF.
             first = {
                 "kind": "title_png", "path": "/image", "filename": "event_first.png",
                 "mime": "image/png", "data": media["first_png"], "params": {"fit": "stretch"},
@@ -4090,6 +4136,7 @@ async def _upload_event_spec(spec: dict, allow_fallback: bool = True) -> tuple[b
 
 def _event_apply_screen(cur: dict, spec: dict, started_at: float,
                         stage_dur: Optional[float]) -> None:
+    _clear_event_show_retry()
     cur["idx"] = spec["idx"]
     cur["sub_stage"] = spec["sub_stage"]
     cur["event_id"] = str(spec["ev"].get("id") or "")
@@ -4164,12 +4211,12 @@ async def _event_stage_worker(gen: int, plan: list[tuple[str, dict]]) -> None:
             if gen != _event_stage_gen or key not in _event_stage_wanted:
                 continue
             t0 = time.perf_counter()
-            kind, name = await _stage_event_media(media)
+            kind, name, prime_name = await _stage_event_media(media)
             if gen != _event_stage_gen or key not in _event_stage_wanted:
                 continue
             _event_stage_ready[key] = {
-                "key": key, "kind": kind, "name": name, "spec": spec, "media": media,
-                "staged_at": time.time(),
+                "key": key, "kind": kind, "name": name, "prime_name": prime_name,
+                "spec": spec, "media": media, "staged_at": time.time(),
             }
             _event_stage_failed.pop(key, None)
         except bridge.BridgeError as e:
@@ -4329,6 +4376,9 @@ async def _event_transition_show_staged(require_idx: Optional[int] = None,
         if entry is None:
             return False
         try:
+            if entry.get("kind") == "gif" and entry.get("prime_name"):
+                # Always enter image mode first; works with both new and older bridges.
+                await _show_staged_media("image", entry["prime_name"])
             await _show_staged_media(entry["kind"], entry["name"])
         except Exception:  # noqa: BLE001
             return False
@@ -4347,8 +4397,11 @@ async def _event_transition_show_staged(require_idx: Optional[int] = None,
 
 
 async def _event_transition_direct(require_idx: Optional[int] = None,
-                                   target_dt: Optional[datetime] = None) -> bool:
-    """Legacy fallback for bridges without /stage: upload+show the next screen directly."""
+                                   target_dt: Optional[datetime] = None,
+                                   force_prime: bool = False) -> bool:
+    """Legacy fallback for bridges without /stage (or a broken /show): upload+show
+    the next screen directly.  GIFs are primed with their first PNG frame so the panel
+    always enters GIF mode through a real mode transition."""
     async with _events_lock:
         try:
             bst = await bridge.status()
@@ -4370,7 +4423,20 @@ async def _event_transition_direct(require_idx: Optional[int] = None,
         spec = _event_media_spec(st, items, idx, dt, lang)
         if spec is None:
             return False
-        ok_up, first_land, used_fb, _media = await _upload_event_spec(spec)
+        if target_dt is None and spec.get("kind") == "cont_gif":
+            # Direct BLE upload happens at the boundary and takes U seconds: calibrate
+            # the first countdown frame to the expected landing time so the 60-second
+            # GIF still ends on the exact next wall-clock second (no skipped/repeated s).
+            u = min(2.2, _event_gif_upload_s) if _event_gif_upload_s > 0 else _event_img_lead()
+            if force_prime:
+                u += min(2.0, _event_img_upload_s) if _event_img_upload_s > 0 else _event_img_lead()
+            if u > 0.01:
+                try:
+                    spec = _event_media_spec(st, items, idx,
+                                             _now_local() + timedelta(seconds=u), lang) or spec
+                except Exception:  # noqa: BLE001
+                    pass
+        ok_up, first_land, used_fb, _media = await _upload_event_spec(spec, force_prime=force_prime)
         if not ok_up:
             return False
         now_after = time.time()
@@ -4385,6 +4451,7 @@ async def _event_transition_direct(require_idx: Optional[int] = None,
             return False
         logical = _event_spec_logical_duration(spec, _now_local())
         _event_apply_screen(cur, spec, now_after, logical)
+        _clear_event_show_retry()
         await _event_after_screen_applied(cur, lang)
         return True
 
@@ -4434,7 +4501,7 @@ async def _event_start_screen() -> bool:
         now_after = 0.0
         for attempt in range(3):
             ok_up, _first_land, _used_fb, _media = await _upload_event_spec(
-                spec, allow_fallback=(attempt == 0),
+                spec, allow_fallback=(attempt == 0), force_prime=True,
             )
             if not ok_up:
                 return False
@@ -4582,7 +4649,7 @@ async def _push_events(force: bool = False) -> bool:
     if _event_stage_unsupported:
         lead = _event_upload_lead(next_spec["kind"])
         if now >= boundary - lead - 0.001:
-            return await _event_transition_direct(require_idx=idx, target_dt=spec_dt)
+            return await _event_transition_direct(require_idx=idx, force_prime=True)
         return False
 
     next_key = _event_spec_cache_key(next_spec)
@@ -4603,16 +4670,41 @@ async def _push_events(force: bool = False) -> bool:
             if _event_stage_unsupported:
                 lead = _event_upload_lead(next_spec["kind"])
                 if now >= boundary - lead - 0.001:
-                    return await _event_transition_direct(require_idx=idx, target_dt=spec_dt)
+                    return await _event_transition_direct(require_idx=idx, force_prime=True)
+            # Never freeze on the previous segment when staging failed or its slot/key is
+            # missing: after a short grace period upload the next screen directly.
+            if now >= boundary + _EVENT_STAGE_MISSING_FALLBACK_S:
+                return await _event_transition_direct(require_idx=idx, force_prime=True)
             return False
 
     lead = _event_show_lead()
     start_at = boundary - lead
     if now >= start_at - 0.001:
-        return await _event_transition_show_staged(
-            require_idx=idx, expected_key=next_key, target_dt=spec_dt,
-            boundary_local=boundary_local, boundary_wall=boundary,
-        )
+        global _event_show_retry_key, _event_show_retry_attempts
+        global _event_show_retry_since, _event_show_retry_last
+        attempt_key = f"{st.get('last_key') or ''}|{next_key}|{boundary:.3f}"
+        if _event_show_retry_key != attempt_key:
+            _event_show_retry_key = attempt_key
+            _event_show_retry_attempts = 0
+            _event_show_retry_since = now
+            _event_show_retry_last = 0.0
+        if _event_show_retry_attempts <= 0 or (now - _event_show_retry_last) >= _EVENT_SHOW_RETRY_INTERVAL_S:
+            _event_show_retry_attempts += 1
+            _event_show_retry_last = now
+            ok = await _event_transition_show_staged(
+                require_idx=idx, expected_key=next_key, target_dt=spec_dt,
+                boundary_local=boundary_local, boundary_wall=boundary,
+            )
+            if ok:
+                _clear_event_show_retry()
+                return True
+        # SHOW_GIF/SHOW_IMG failed or was not acknowledged: retry a few times, then
+        # fall back to a direct upload+show so the countdown never stays frozen forever.
+        if (_event_show_retry_attempts >= _EVENT_SHOW_MAX_ATTEMPTS
+                or (now - _event_show_retry_since) >= _EVENT_SHOW_FALLBACK_S):
+            _clear_event_show_retry()
+            return await _event_transition_direct(require_idx=idx, force_prime=True)
+        return False
     return False
 
 

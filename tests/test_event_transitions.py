@@ -211,6 +211,17 @@ class _FakeBridge:
         self.uploads: list[dict] = []
         self.displays: list[dict] = []
         self.seq = 0
+        # Optional real-hardware failure knobs (off by default, so existing scenarios
+        # keep their deterministic behavior):
+        self.mode = ""               # "image" | "gif"
+        self.active_slot = ""
+        self.prime_supported = False  # bridge /stage+prime + /show image->gif sequence
+        self.prime_builtin = True    # bridge's /stage reports it handles the prime itself
+        self.ignore_gif_same_mode = False  # AC6951C ignores GIF->GIF SHOW_GIF
+        self.stage_failures = 0      # remaining /stage failures
+        self.show_failures = 0       # remaining /show HTTP errors
+        self.show_acked_false = 0    # remaining /show responses with acked=False
+        self.show_log: list[dict] = []
 
     def _next_slot(self, kind: str) -> str:
         self.seq += 1
@@ -223,32 +234,95 @@ class _FakeBridge:
         async with self.lock:
             t0 = self.clock.t
             if path == "/stage":
-                up = kw.get("files", {}).get("file")
-                data = up[1] if up else b""
                 meta = kw.get("data") or {}
                 kind = str(meta.get("kind") or "image")
+                if self.stage_failures > 0:
+                    self.stage_failures -= 1
+                    self.clock.t += self.gif_delay
+                    self.show_log.append({"op": "stage", "kind": kind, "t": self.clock.t,
+                                          "ok": False, "error": "timeout"})
+                    raise self.BridgeError(504, "panel upload timeout")
+                up = kw.get("files", {}).get("file")
+                data = up[1] if up else b""
                 self.clock.t += self.image_delay if kind == "image" else self.gif_delay
                 name = self._next_slot(kind)
                 slot = {"path": "/stage", "kind": kind, "name": name, "start": t0,
                         "end": self.clock.t, "data": data, "file": up[0] if up else ""}
                 self.slots[name] = slot
                 self.uploads.append(slot)
-                return {"ok": True, "kind": kind, "name": name}
+                prime_name = ""
+                prime_on = str(meta.get("prime") or "").strip().lower() in ("1", "true", "yes")
+                if kind == "gif" and self.prime_supported and prime_on:
+                    try:
+                        im = Image.open(io.BytesIO(data))
+                        im.seek(0)
+                        pbuf = io.BytesIO()
+                        im.convert("RGB").save(pbuf, "PNG")
+                        png = pbuf.getvalue()
+                    except Exception:  # noqa: BLE001
+                        png = b""
+                    if png:
+                        pname = self._next_slot("image")
+                        self.clock.t += self.image_delay
+                        pslot = {"path": "/stage", "kind": "image", "name": pname,
+                                 "start": t0, "end": self.clock.t, "data": png,
+                                 "file": "event_prime.png"}
+                        self.slots[pname] = pslot
+                        slot["prime_name"] = pname
+                        slot["prime_data"] = png
+                        prime_name = pname
+                return {"ok": True, "kind": kind, "name": name,
+                        "prime_name": prime_name or None,
+                        "prime_builtin": bool(kind == "gif" and self.prime_builtin)}
             if path == "/show":
                 payload = kw.get("json") or {}
+                kind = str(payload.get("kind") or "image")
                 name = str(payload.get("name") or "")
                 slot = self.slots.get(name)
                 if slot is None:
+                    self.show_log.append({"op": "show", "kind": kind, "name": name,
+                                          "t": t0, "ok": False, "error": "unknown"})
                     raise self.BridgeError(400, f"unknown staged slot {name}")
+                if self.show_failures > 0:
+                    self.show_failures -= 1
+                    self.clock.t += self.show_delay
+                    self.show_log.append({"op": "show", "kind": kind, "name": name,
+                                          "t": self.clock.t, "ok": False, "error": "ble"})
+                    raise self.BridgeError(502, "BLE write failed")
+                if self.show_acked_false > 0:
+                    self.show_acked_false -= 1
+                    self.clock.t += self.show_delay
+                    self.show_log.append({"op": "show", "kind": kind, "name": name,
+                                          "t": self.clock.t, "ok": True, "acked": False})
+                    return {"ok": True, "kind": kind, "name": name, "acked": False}
                 self.clock.t += self.show_delay
+                primed = False
+                if kind == "gif" and slot.get("prime_name"):
+                    # Bridge primes image mode with the first-frame PNG first.
+                    self.mode = "image"
+                    self.active_slot = str(slot.get("prime_name") or "")
+                    primed = True
+                if kind == "gif" and self.ignore_gif_same_mode and self.mode == "gif":
+                    self.show_log.append({"op": "show", "kind": kind, "name": name,
+                                          "t": self.clock.t, "ok": True, "acked": False,
+                                          "ignored_same_mode": True})
+                    return {"ok": True, "kind": kind, "name": name, "acked": False,
+                            "primed": primed}
+                self.mode = kind
+                self.active_slot = name
+                self.show_log.append({"op": "show", "kind": kind, "name": name,
+                                      "t": self.clock.t, "ok": True, "acked": True,
+                                      "primed": primed})
                 self.displays.append({
                     "source": "staged", "kind": slot["kind"], "name": slot["file"],
                     "slot": name, "data": slot["data"],
                     "at": t0 + self.show_delay * 0.5,
                     "show_start": t0, "show_end": self.clock.t,
                     "uploaded_end": slot["end"],
+                    "primed": primed,
                 })
-                return {"ok": True}
+                return {"ok": True, "kind": kind, "name": name, "acked": True,
+                        "primed": primed}
             up = kw.get("files", {}).get("file")
             data = up[1] if up else b""
             name = up[0] if up else ""
@@ -257,12 +331,21 @@ class _FakeBridge:
             rec = {"path": path, "kind": kind, "name": name, "start": t0,
                    "end": self.clock.t, "data": data, "file": name}
             self.uploads.append(rec)
+            if kind == "gif" and self.ignore_gif_same_mode and self.mode == "gif":
+                self.show_log.append({"op": "direct", "kind": kind, "name": name,
+                                      "t": self.clock.t, "ok": True, "acked": False,
+                                      "ignored_same_mode": True})
+                return {"ok": True, "acked": False}
+            self.mode = kind
+            self.active_slot = name
+            self.show_log.append({"op": "direct", "kind": kind, "name": name,
+                                  "t": self.clock.t, "ok": True, "acked": True})
             self.displays.append({
                 "source": "direct", "kind": kind, "name": name, "data": data,
                 "at": rec["end"], "show_start": t0, "show_end": rec["end"],
                 "uploaded_end": rec["end"],
             })
-            return {"ok": True}
+            return {"ok": True, "acked": True}
 
 
 class _Scenario:
@@ -1105,8 +1188,11 @@ class BridgeStageProtocolTest(unittest.IsolatedAsyncioTestCase):
                                       "name": "P0AE", "address": "a4:00:00:00:00:01"})()
         b.panel.lock = asyncio.Lock()
         # Keep slot namespace deterministic for this test.
-        b._img_slot_seq = 0
-        b._gif_slot_seq = 0
+        if hasattr(b, "_reset_slot_state"):
+            b._reset_slot_state()
+        else:
+            b._img_slot_seq = 0
+            b._gif_slot_seq = 0
 
     async def asyncTearDown(self):
         self.b.panel.pj, self.b.panel.found, self.b.panel.lock = self.old_pj, self.old_found, self.old_lock
