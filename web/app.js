@@ -3364,7 +3364,9 @@
   });
 
   // ---------------------------------------------------------------- events
-  const EV_UI = { font: 'pixel', color: '#ffb020', duration: 8, countdown_lead_min: 10, items: [], fonts: [], icons: [], active: false, fetchedAt: 0 };
+  const EV_UI = { font: 'pixel', color: '#ffb020', duration: 8, countdown_lead_min: 10, celebrate_s: 3600, items: [], fonts: [], icons: [], active: false, fetchedAt: 0 };
+  let evAutoReloadInFlight = false;
+  let evLastAutoReloadAt = 0;
   function evColorHex(c) { const v = String(c || 'ffb020').replace('#', ''); return '#' + (/^[0-9a-fA-F]{6}$/.test(v) ? v : 'ffb020'); }
   function evLeadMin(v) {
     if (v === '' || v == null) return 10;
@@ -3385,6 +3387,7 @@
     return num + (a === 1 ? ' day' : ' days');
   }
   function evBadgeInfo(ev, elapsedSec) {
+    const celS = EV_UI.celebrate_s || 3600;
     if (ev.seconds_left != null) {
       const raw = ev.seconds_left - elapsedSec;
       const rem = raw > 0 ? Math.ceil(raw) : Math.floor(raw);
@@ -3395,7 +3398,7 @@
         const ss = String(rem % 60).padStart(2, '0');
         return { text: hh + ':' + mm + ':' + ss, cls: ' live' };
       }
-      if (rem >= -86400) return { text: 'салют!', cls: ' cel' };
+      if (rem >= -celS) return { text: 'салют!', cls: ' cel' };
       return { text: 'прошло', cls: '' };
     }
     if (ev.days == null) return { text: '', cls: '' };
@@ -3414,15 +3417,17 @@
       box.innerHTML = '<div class="ex-empty">Событий пока нет — добавьте, например «Новый год» или «Отпуск»</div>';
     } else {
       box.innerHTML = EV_UI.items.map((ev, i) => {
+        const isOn = ev.enabled !== false;
         const b = evBadgeInfo(ev, elapsed);
-        return '<div class="ex-row">' +
+        return '<div class="ex-row' + (isOn ? '' : ' off') + '">' +
+          '<label class="ex-toggle ev-enable" title="' + (isOn ? 'Отключить событие' : 'Включить событие') + '"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="enabled"' + (isOn ? ' checked' : '') + '>Вкл</label>' +
           '<span class="ex-idx">' + (i + 1) + '</span>' +
           '<input type="text" class="grow" placeholder="Название события" value="' + plEsc(localizeDefaultName(ev.name, 'Новое событие', 'New event')) + '" data-ev-i="' + i + '" data-ev-f="name">' +
           '<select data-ev-i="' + i + '" data-ev-f="icon" class="sm" title="Иконка">' + EV_UI.icons.map((ic) => '<option value="' + ic + '"' + (ic === (ev.icon || 'gift') ? ' selected' : '') + '>' + ({ gift: 'Подарок', tree: 'Ёлка', cake: 'Торт', case: 'Чемодан', heart: 'Сердце', star: 'Звезда', balloon: 'Шар' }[ic] || ic) + '</option>').join('') + '</select>' +
           '<input type="date" value="' + plEsc(ev.date || '') + '" data-ev-i="' + i + '" data-ev-f="date" title="Дата события">' +
           '<input type="time" value="' + plEsc(ev.time || '00:00') + '" data-ev-i="' + i + '" data-ev-f="time" title="Время события">' +
           '<span class="ev-days' + b.cls + '" data-ev-badge="' + i + '">' + b.text + '</span>' +
-          '<label class="ev-yearly' + (ev.yearly ? ' on' : '') + '" title="Повторять ежегодно — после 24 ч салюта дата сама перенесётся на следующий год"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="yearly"' + (ev.yearly ? ' checked' : '') + '>Ежегодно</label>' +
+          '<label class="ev-yearly' + (ev.yearly ? ' on' : '') + '" title="Повторять ежегодно — после 1 ч салюта дата сама перенесётся на следующий год"><input type="checkbox" data-ev-i="' + i + '" data-ev-f="yearly"' + (ev.yearly ? ' checked' : '') + '>Ежегодно</label>' +
           '<input type="hidden" value="' + evColorHex(ev.color || EV_UI.color) + '" data-ev-i="' + i + '" data-ev-f="color" data-kcp-color>' +
           '<button type="button" class="ex-del" data-ev-del="' + i + '" title="Удалить">×</button>' +
           '</div>';
@@ -3430,14 +3435,29 @@
     }
     enhanceColorPickers(box);
     const im = $('evPreviewImg');
-    if (im) im.src = EV_UI.items.length ? ('/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now()) : '';
+    const hasEnabled = EV_UI.items.some((ev) => ev.enabled !== false);
+    if (im) {
+      if (hasEnabled) {
+        im.style.display = '';
+        im.src = '/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
+      } else {
+        im.removeAttribute('src');
+        im.style.display = 'none';
+      }
+    }
   }
   setInterval(() => {
     if (!EV_UI.items.length || !EV_UI.fetchedAt) return;
     const active = document.querySelector('#tabs .tab.active');
     if (!active || active.dataset.t !== 'events') return;
     const elapsed = Math.max(0, (Date.now() - EV_UI.fetchedAt) / 1000);
+    const celS = EV_UI.celebrate_s || 3600;
+    const firstEnabledIdx = EV_UI.items.findIndex((x) => x.enabled !== false);
+    let needRolloverReload = false;
     EV_UI.items.forEach((ev, i) => {
+      if (ev.seconds_left != null && ev.seconds_left >= -celS && (ev.seconds_left - elapsed) < -(celS + 0.5)) {
+        needRolloverReload = true;
+      }
       const el = document.querySelector('[data-ev-badge="' + i + '"]');
       if (!el) return;
       const prev = el.textContent;
@@ -3447,22 +3467,33 @@
       if (prev !== disp) el.textContent = b.text;
       if (el.className !== cls) el.className = cls;
       const celTxt = window.tr ? window.tr('салют!') : 'салют!';
-      if (i === 0 && prev !== celTxt && b.text === 'салют!') {
+      if (i === firstEnabledIdx && prev !== celTxt && b.text === 'салют!') {
         const im = $('evPreviewImg');
-        if (im) im.src = '/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
+        if (im) {
+          im.style.display = '';
+          im.src = '/api/events/preview?index=0&lang=' + encodeURIComponent(uiLang()) + '&t=' + Date.now();
+        }
       }
     });
+    if (needRolloverReload && !evAutoReloadInFlight && (Date.now() - evLastAutoReloadAt > 3000)) {
+      evAutoReloadInFlight = true;
+      evLastAutoReloadAt = Date.now();
+      evLoad().finally(() => { evAutoReloadInFlight = false; });
+    }
   }, 200);
   let evSaveSeq = 0;
   async function evSave(silent) {
     const seq = ++evSaveSeq;
     try {
-      const r = await api('/api/events', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ font: EV_UI.font, color: EV_UI.color.replace('#', ''), duration: Math.max(5, Math.min(60, +EV_UI.duration || 8)), countdown_lead_min: evLeadMin(EV_UI.countdown_lead_min), items: EV_UI.items.map((e) => ({ id: e.id, name: e.name, date: e.date, time: e.time || '00:00', icon: e.icon || 'gift', color: e.color || '', yearly: !!e.yearly })) }) });
+      const r = await api('/api/events', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ font: EV_UI.font, color: EV_UI.color.replace('#', ''), duration: Math.max(5, Math.min(60, +EV_UI.duration || 8)), countdown_lead_min: evLeadMin(EV_UI.countdown_lead_min), items: EV_UI.items.map((e) => ({ id: e.id, name: e.name, date: e.date, time: e.time || '00:00', icon: e.icon || 'gift', color: e.color || '', yearly: !!e.yearly, enabled: e.enabled !== false })) }) });
       if (seq !== evSaveSeq) return false; // a newer edit is already in flight
+      if (r && r.celebrate_s) EV_UI.celebrate_s = +r.celebrate_s || 3600;
+      if (r && typeof r.active === 'boolean') EV_UI.active = r.active;
       if (r && r.state) { EV_UI.font = r.state.font || EV_UI.font; EV_UI.color = evColorHex(r.state.color); EV_UI.duration = r.state.duration || EV_UI.duration; EV_UI.countdown_lead_min = evLeadMin(r.state.countdown_lead_min); EV_UI.items = r.state.items || []; EV_UI.fetchedAt = Date.now(); }
       evRender();
       if (!silent) toast('События сохранены');
       pollLive();
+      refreshModeStatus();
       return true;
     } catch (e) { toast(e.message, true); return false; }
   }
@@ -3472,6 +3503,7 @@
       const st = r.state || {};
       EV_UI.font = st.font || 'pixel'; EV_UI.color = evColorHex(st.color); EV_UI.duration = st.duration || 8;
       EV_UI.countdown_lead_min = evLeadMin(st.countdown_lead_min);
+      if (r.celebrate_s) EV_UI.celebrate_s = +r.celebrate_s || 3600;
       EV_UI.items = st.items || []; EV_UI.fonts = r.fonts || []; EV_UI.icons = r.icons || []; EV_UI.active = !!r.active;
       EV_UI.fetchedAt = Date.now();
       evRender();
@@ -3485,6 +3517,7 @@
     if (f === 'name') EV_UI.items[i][f] = el.value.trim();
     else if (f === 'color') EV_UI.items[i][f] = el.value.replace('#', '');
     else if (f === 'yearly') EV_UI.items[i].yearly = el.checked;
+    else if (f === 'enabled') EV_UI.items[i].enabled = el.checked;
     else EV_UI.items[i][f] = el.value;
     await evSave(true);
   });
@@ -3498,12 +3531,13 @@
   $('evCountLead').addEventListener('change', async () => { EV_UI.countdown_lead_min = evLeadMin($('evCountLead').value); $('evCountLead').value = EV_UI.countdown_lead_min; await evSave(true); });
   $('evAdd').addEventListener('click', async () => {
     const d = new Date(); d.setDate(d.getDate() + 7);
-    EV_UI.items.push({ id: 'ev' + Date.now(), name: (window.tr ? window.tr('Новое событие') : 'Новое событие'), date: d.toISOString().slice(0, 10), time: '00:00', icon: 'gift', color: '', days: 7, today: false });
+    EV_UI.items.push({ id: 'ev' + Date.now(), name: (window.tr ? window.tr('Новое событие') : 'Новое событие'), date: d.toISOString().slice(0, 10), time: '00:00', icon: 'gift', color: '', yearly: false, enabled: true, days: 7, today: false });
     evRender();
     await evSave(true);
   });
   $('evShow').addEventListener('click', async () => {
     if (!EV_UI.items.length) { toast('Добавьте хотя бы одно событие', true); return; }
+    if (!EV_UI.items.some((it) => it.enabled !== false)) { toast('Включите хотя бы одно событие', true); return; }
     if (!(await evSave(true))) return;
     try { await api('/api/events/show', { method: 'POST' }); toast('События на панели'); addLog('events show'); pollLive(); refreshModeStatus(); }
     catch (e) { toast(e.message, true); }

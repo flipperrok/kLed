@@ -1004,8 +1004,13 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 .ex-mini { width: 128px; aspect-ratio: 4 / 1; border-radius: 7px; overflow: hidden; border: 1px solid #24242a; background: #050507; }
 .ex-mini img { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
 .ex-empty { padding: 14px; text-align: center; color: var(--text-3); font-size: 12px; border: 1px dashed var(--line); border-radius: 10px; }
-.ex-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
-.ex-toggle input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; flex: none; cursor: pointer; }
+.ex-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); white-space: nowrap; cursor: pointer; user-select: none; }
+.ex-toggle input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; flex: none; cursor: pointer; margin: 0; }
+.ev-enable { color: var(--text); font-weight: 500; flex: none; }
+.ex-row.off { border-color: rgba(255, 255, 255, .045); background: rgba(17, 17, 19, .62); }
+.ex-row.off .ev-enable { color: var(--text-3); }
+.ex-row.off > :not(.ev-enable):not(.ex-del) { opacity: .45; transition: opacity .14s ease; }
+.ex-row.off:focus-within > :not(.ev-enable):not(.ex-del) { opacity: .78; }
 
 /* structured alarm cards & night-mode settings */
 #pane-alarm .ex-settings { flex-wrap: wrap; gap: 12px 16px; align-items: center; background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }

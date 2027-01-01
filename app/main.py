@@ -1177,6 +1177,13 @@ async def _clock_ticker() -> None:
                 except Exception:  # noqa: BLE001
                     pass
         if run_slow:
+            global _event_last_yearly_sync
+            if (now_ts - _event_last_yearly_sync) >= 30.0:
+                _event_last_yearly_sync = now_ts
+                try:
+                    _sync_yearly_events_now()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 await _alarm_tick()
             except Exception:  # noqa: BLE001
@@ -1198,6 +1205,10 @@ async def _clock_ticker() -> None:
 async def _startup() -> None:
     try:
         extras.load_sleep()  # one-time migration of legacy night_* fields from alarms.json
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _sync_yearly_events_now()
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -1357,6 +1368,25 @@ async def _restore_previous_mode(prev: dict | None) -> bool:
                 if ok:
                     _save_panel_state({"kind": "sensors"})
                 return ok
+            except Exception:  # noqa: BLE001
+                return False
+        if kind == "events":
+            try:
+                est = _sync_yearly_events_now()
+                if not extras.enabled_events(est.get("items") or []):
+                    est["active"] = False
+                    extras.save_events(est)
+                    _save_panel_state(None)
+                    await _clear_panel_black()
+                    return True
+                est["active"] = True
+                est["last_key"] = ""
+                est["last_attempt"] = 0
+                est["shown_at"] = 0.0
+                extras.save_events(est)
+                ok = await _push_events(force=True)
+                _save_panel_state({"kind": "events"})
+                return bool(ok) or True
             except Exception:  # noqa: BLE001
                 return False
         if kind == "clock":
@@ -3438,7 +3468,8 @@ def _current_ha_mode_name() -> str:
         return "eco"
     if ha_mqtt.load_sensors().get("active"):
         return "sensors"
-    if extras.load_events().get("active"):
+    est_ha = extras.load_events()
+    if est_ha.get("active") and extras.enabled_events(est_ha.get("items")):
         return "events"
     if extras.load_finance().get("active"):
         return "finance"
@@ -3556,6 +3587,9 @@ async def _handle_mqtt_command(cmd: str, msg: str) -> None:
                 pid = m.replace("preset_", "")
                 cfg = _load_preset_config().get(pid, {})
                 await preset_start(pid, PresetStartReq(animation=cfg.get("animation"), font=cfg.get("font")))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             await ha_mqtt.mqtt_bridge.publish_panel_state(mode=_current_ha_mode_name())
         except Exception:  # noqa: BLE001
             pass
@@ -3581,6 +3615,30 @@ def _events_off() -> None:
         extras.save_events(st)
 
 
+def _sync_yearly_events_now(st: Optional[dict] = None, now_dt: Optional[datetime] = None) -> dict:
+    """Sync yearly event dates using local timezone `_now_local()` and invalidate cache if rolled."""
+    st = st if isinstance(st, dict) else extras.load_events()
+    dt = now_dt or _now_local()
+    if extras.sync_yearly_event_dates(st, dt):
+        _reset_event_prefetch_cache()
+    return st
+
+
+async def _clear_panel_black() -> None:
+    """Clear the physical panel to a black frame when an active mode runs out of enabled items."""
+    try:
+        bst = await bridge.status()
+        if not bst.get("connected"):
+            return
+        w, h = await bridge.panel_size()
+        png = extras._encode_png(Image.new("RGB", (int(w), int(h)), extras.BLACK))
+        await bridge.call("POST", "/image",
+                          files={"file": ("black.png", png, "image/png")},
+                          data={"fit": "stretch"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _finance_off() -> None:
     st = extras.load_finance()
     if st.get("active"):
@@ -3598,7 +3656,7 @@ def _playlist_off() -> None:
 
 
 def _event_index(st: dict, now: float | None = None) -> int:
-    items = st.get("items") or []
+    items = extras.enabled_events(st.get("items") or [])
     if not items:
         return 0
     try:
@@ -4240,7 +4298,7 @@ def _event_screen_duration(st: dict, ev: dict, idx: int, stage: str, now_dt: dat
         ph_now, _ = _event_phase_at(ev, now_dt)
         if ph_now != "celebrate":
             return 14.5 + _AC6951C_SHOW_GIF_STARTUP_S
-        if len(st.get("items") or []) <= 1:
+        if len(extras.enabled_events(st.get("items") or [])) <= 1:
             return None
         try:
             ds_now = extras.event_seconds_left(ev, now_dt)
@@ -4329,7 +4387,7 @@ def _event_switch_schedule(
 
 async def _kick_prefetch_after_switch(cur: dict, lang: str) -> None:
     """Start RAM-only background build of the next screen as soon as a screen becomes current."""
-    evs = cur.get("items") or []
+    evs = extras.enabled_events(cur.get("items") or [])
     if not evs:
         return
     now = time.time()
@@ -4359,18 +4417,19 @@ async def _event_transition_send(require_idx: Optional[int] = None,
     if not bst.get("connected"):
         return False
     async with _events_lock:
-        st = extras.load_events()
+        now_local = _now_local()
+        st = _sync_yearly_events_now(extras.load_events(), now_local)
         if not st.get("active"):
             return False
-        now_local = _now_local()
-        items_now = extras.sorted_events(st.get("items") or [], now_local)
+        en_items = extras.enabled_events(st.get("items") or [])
+        items_now = extras.sorted_events(en_items, now_local)
         if not items_now:
             return False
         cur_idx = _event_resolve_idx(st, items_now)
         if require_idx is not None and cur_idx != require_idx:
             return False
         dt = target_dt or now_local
-        items = extras.sorted_events(st.get("items") or [], dt)
+        items = extras.sorted_events(en_items, dt)
         if not items:
             return False
         idx = _event_resolve_idx(st, items, cur_idx)
@@ -4383,7 +4442,7 @@ async def _event_transition_send(require_idx: Optional[int] = None,
             return False
         now_after = time.time()
         cur = extras.load_events()
-        if not cur.get("active"):
+        if not cur.get("active") or not extras.enabled_events(cur.get("items") or []):
             return False
         if (str(cur.get("sub_stage") or "") != str(st.get("sub_stage") or "")
                 or str(cur.get("last_key") or "") != str(st.get("last_key") or "")
@@ -4403,11 +4462,12 @@ async def _event_start_screen() -> bool:
     if not bst.get("connected"):
         return False
     async with _events_lock:
-        st = extras.load_events()
+        now_dt = _now_local()
+        st = _sync_yearly_events_now(extras.load_events(), now_dt)
         if not st.get("active"):
             return False
-        now_dt = _now_local()
-        items = extras.sorted_events(st.get("items") or [], now_dt)
+        en_items = extras.enabled_events(st.get("items") or [])
+        items = extras.sorted_events(en_items, now_dt)
         if not items:
             return False
         choice = extras.event_continuous_choice(items, now_dt, st)
@@ -4436,7 +4496,7 @@ async def _event_start_screen() -> bool:
             return False
         now_after = time.time()
         cur = extras.load_events()
-        if not cur.get("active"):
+        if not cur.get("active") or not extras.enabled_events(cur.get("items") or []):
             return False
         if int(cur.get("idx") or 0) != idx or str(cur.get("event_id") or "") != str(ev.get("id") or ""):
             return False
@@ -4447,19 +4507,21 @@ async def _event_start_screen() -> bool:
 
 async def _push_events(force: bool = False) -> bool:
     global _event_last_yearly_sync
-    if _splash_active():
-        return False
-    st = extras.load_events()
-    raw_items = st.get("items") or []
-    if not st.get("active") or not raw_items:
-        return False
     now = time.time()
     now_dt = _now_local()
-    if force or (now - _event_last_yearly_sync) >= 30.0:
-        _event_last_yearly_sync = now
-        extras.sync_yearly_event_dates(st, now_dt)
-        raw_items = st.get("items") or []
-    items = extras.sorted_events(raw_items, now_dt)
+    st = _sync_yearly_events_now(extras.load_events(), now_dt)
+    _event_last_yearly_sync = now
+    if _splash_active():
+        return False
+    if not st.get("active"):
+        return False
+    en_items = extras.enabled_events(st.get("items") or [])
+    if not en_items:
+        st["active"] = False
+        extras.save_events(st)
+        _reset_event_prefetch_cache()
+        return False
+    items = extras.sorted_events(en_items, now_dt)
     if not items:
         return False
     idx = _event_resolve_idx(st, items)
@@ -4554,7 +4616,7 @@ async def _push_events(force: bool = False) -> bool:
     if dur is None:
         return False
     start_at, predicted_local = _event_switch_schedule(st, ev, stage, shown, float(dur), now, now_dt, lang)
-    items_pred = extras.sorted_events(raw_items, predicted_local) or items
+    items_pred = extras.sorted_events(en_items, predicted_local) or items
     idx_pred = _event_resolve_idx(st, items_pred, idx)
 
     if stage in ("count", "days", "celebrate") and _playlist_waiting_for_events_boundary(now, now_dt):
@@ -4734,13 +4796,13 @@ def _text_scroll_cycle_info(text: str, speed: int, effect: str = "auto",
 
 def _events_priority_window_active(est: Optional[dict] = None,
                                    now_dt: Optional[datetime] = None) -> tuple[bool, float]:
-    """True when an event is inside its continuous countdown window (countdown_lead_min > 0)
+    """True when an enabled event is inside its continuous countdown window (countdown_lead_min > 0)
     or inside the first 3 minutes of celebration climax (-180 <= seconds_left <= 0)."""
-    est = est if isinstance(est, dict) else extras.load_events()
-    items = est.get("items") or []
+    now_dt = now_dt or _now_local()
+    est = _sync_yearly_events_now(est, now_dt)
+    items = extras.enabled_events(est.get("items") or [])
     if not items:
         return False, 1e9
-    now_dt = now_dt or _now_local()
     choice = extras.event_continuous_choice(items, now_dt, est)
     if choice is not None:
         return True, float(choice[2])
@@ -4756,6 +4818,30 @@ def _events_priority_window_active(est: Optional[dict] = None,
             if -180.0 <= ds <= _EVENT_TARGET_EPS:
                 return True, 0.0
     return False, 1e9
+
+
+def _playlist_step_runnable(step: dict, now_dt: Optional[datetime] = None) -> bool:
+    """False when a step has nothing enabled to show (e.g. 'events' with 0 enabled events)."""
+    if not isinstance(step, dict):
+        return False
+    if step.get("type") == "events":
+        est = _sync_yearly_events_now(now_dt=now_dt)
+        return len(extras.enabled_events(est.get("items") or [])) > 0
+    return True
+
+
+def _playlist_pick_next_step(steps: list[dict], start_idx: int,
+                             now_dt: Optional[datetime] = None) -> Optional[int]:
+    """Pick the first runnable step starting at `start_idx`, wrapping once across `steps`."""
+    n = len(steps or [])
+    if n <= 0:
+        return None
+    base = int(start_idx) % n
+    for off in range(n):
+        cand = (base + off) % n
+        if _playlist_step_runnable(steps[cand], now_dt):
+            return cand
+    return None
 
 
 def _playlist_waiting_for_events_boundary(now: Optional[float] = None,
@@ -4800,9 +4886,9 @@ def _playlist_step_can_finish(step: dict, started: float, now: float, now_dt: da
         prio, _ds = _events_priority_window_active(now_dt=now_dt)
         if prio:
             return False
-        est = extras.load_events()
-        raw_items = est.get("items") or []
-        if not est.get("active") or not raw_items:
+        est = _sync_yearly_events_now(now_dt=now_dt)
+        en_items = extras.enabled_events(est.get("items") or [])
+        if not est.get("active") or not en_items:
             return True
         shown = float(est.get("shown_at") or 0.0)
         last_key = str(est.get("last_key") or "")
@@ -4813,7 +4899,7 @@ def _playlist_step_can_finish(step: dict, started: float, now: float, now_dt: da
         if stage in ("title", "cont"):
             # Never cut a title mid-scroll or leave a title without showing its count/days screen.
             return False
-        items = extras.sorted_events(raw_items, now_dt)
+        items = extras.sorted_events(en_items, now_dt)
         if not items:
             return True
         idx = _event_resolve_idx(est, items)
@@ -4967,11 +5053,16 @@ async def _playlist_activate(step: dict, force: bool = False, ignore_gate: bool 
         _save_panel_state({"kind": "sensors"})
         await _push_sensors(force=True)
     elif typ == "events":
-        st = extras.load_events()
-        n_ev = len(st.get("items") or [])
+        st = _sync_yearly_events_now()
+        en_items = extras.enabled_events(st.get("items") or [])
+        n_ev = len(en_items)
+        if n_ev <= 0:
+            st["active"] = False
+            extras.save_events(st)
+            return
         st["active"] = True
         st["started_at"] = now
-        st["idx"] = (int(st.get("idx") or 0) % n_ev) if n_ev > 0 else 0
+        st["idx"] = int(st.get("idx") or 0) % n_ev
         st["sub_stage"] = "title"
         st["event_id"] = ""
         st["cont_event_id"] = ""
@@ -5053,6 +5144,7 @@ async def _playlist_tick() -> None:
             return
         now = time.time()
         now_dt = _now_local()
+        _sync_yearly_events_now(now_dt=now_dt)
         cur = int(st.get("current", 0)) % len(steps)
         if st.get("current") != cur:
             st["current"] = cur
@@ -5080,6 +5172,21 @@ async def _playlist_tick() -> None:
                     await _playlist_activate(steps[ev_step_idx], force=True)
                     return
 
+        if not _playlist_step_runnable(steps[cur], now_dt):
+            nxt = _playlist_pick_next_step(steps, (cur + 1) % len(steps), now_dt)
+            if nxt is None:
+                if extras.load_events().get("active") or started > 0:
+                    _events_off()
+                    st["step_started_at"] = 0
+                    extras.save_playlist(st)
+                    await _clear_panel_black()
+                return
+            st["current"] = nxt
+            st["step_started_at"] = now
+            extras.save_playlist(st)
+            await _playlist_activate(steps[nxt], force=True)
+            return
+
         if started <= 0:
             st["step_started_at"] = now
             extras.save_playlist(st)
@@ -5093,12 +5200,18 @@ async def _playlist_tick() -> None:
                 return
             if steps[cur].get("type") == "events":
                 est = extras.load_events()
-                n_ev = len(est.get("items") or [])
+                n_ev = len(extras.enabled_events(est.get("items") or []))
                 if n_ev > 1:
                     est["idx"] = (int(est.get("idx") or 0) + 1) % n_ev
                     est["event_id"] = ""
                     extras.save_events(est)
-            nxt = (cur + 1) % len(steps)
+            nxt = _playlist_pick_next_step(steps, (cur + 1) % len(steps), now_dt)
+            if nxt is None:
+                return
+            if nxt == cur:
+                st["step_started_at"] = now
+                extras.save_playlist(st)
+                return
             st["current"] = nxt
             st["step_started_at"] = now
             extras.save_playlist(st)
@@ -5420,6 +5533,10 @@ async def _sleep_tick(force: bool = False) -> None:
             extras.save_sleep(slp)
             _sleep_holding = False
             try:
+                _sync_yearly_events_now(now_dt=now)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 await _apply_saved_hardware()
                 if was_off and slp.get("restore_last", True):
                     await _restore_last_content(immediate=True)
@@ -5459,7 +5576,7 @@ async def _sleep_tick(force: bool = False) -> None:
 
 def _events_public_state(st: dict) -> dict:
     now = _now_local()
-    extras.sync_yearly_event_dates(st, now)
+    _sync_yearly_events_now(st, now)
     items = []
     for ev in extras.sorted_events(st.get("items") or [], now):
         try:
@@ -5470,6 +5587,7 @@ def _events_public_state(st: dict) -> dict:
             phase, val, sec_left, days = "days", 0, 0, 0
         items.append({
             **ev,
+            "enabled": extras.is_event_enabled(ev),
             "days": days,
             "today": phase == "celebrate",
             "phase": phase,
@@ -5481,14 +5599,32 @@ def _events_public_state(st: dict) -> dict:
 @app.get("/api/events")
 async def events_get():
     st = extras.load_events()
-    return {"state": _events_public_state(st), "fonts": extras.FONT_OPTIONS, "icons": extras.EVENT_ICONS,
-            "active": bool(st.get("active"))}
+    pub = _events_public_state(st)
+    active = bool(st.get("active") and extras.enabled_events(st.get("items")))
+    return {
+        "state": pub,
+        "fonts": extras.FONT_OPTIONS,
+        "icons": extras.EVENT_ICONS,
+        "active": active,
+        "celebrate_s": extras.EVENT_CELEBRATE_S,
+    }
 
 
 @app.put("/api/events")
 async def events_put(payload: dict):
-    # Accepts {font,color,duration,items} and saves; keeps rotation state
-    st = extras.load_events()
+    # Accepts {font,color,duration,countdown_lead_min,items} and saves; adjusts rotation on toggle
+    now_dt = _now_local()
+    prev_st = extras.load_events()
+    was_active = bool(prev_st.get("active"))
+    prev_en_sorted = extras.sorted_events(extras.enabled_events(prev_st.get("items") or []), now_dt)
+    prev_idx = _event_resolve_idx(prev_st, prev_en_sorted) if prev_en_sorted else 0
+    prev_ev_id = (
+        str(prev_en_sorted[prev_idx].get("id") or "")
+        if prev_en_sorted
+        else str(prev_st.get("event_id") or "")
+    )
+
+    st = dict(prev_st)
     if "font" in payload:
         st["font"] = kfonts.normalize_font(payload["font"])
     if "color" in payload:
@@ -5503,16 +5639,36 @@ async def events_put(payload: dict):
         )
     if isinstance(payload.get("items"), list):
         st["items"] = payload["items"]
-    extras.save_events(extras.load_events() | st) if False else None
     # normalize/save through load after writing raw items
     extras._state_save(extras.EVENTS_FILE, st)
     st = extras.load_events()
+    extras.sync_yearly_event_dates(st, now_dt)
     st["font"] = kfonts.normalize_font(st.get("font"))
+
+    new_en_sorted = extras.sorted_events(extras.enabled_events(st.get("items") or []), now_dt)
+    next_idx = 0
+    next_ev_id = ""
+    prev_was_disabled = False
+    if not new_en_sorted:
+        st["active"] = False
+    elif was_active:
+        found = (
+            next((i for i, e in enumerate(new_en_sorted) if str(e.get("id") or "") == prev_ev_id), None)
+            if prev_ev_id
+            else None
+        )
+        if found is not None:
+            next_idx = found
+        else:
+            prev_was_disabled = bool(prev_ev_id)
+            next_idx = prev_idx % len(new_en_sorted)
+        next_ev_id = str(new_en_sorted[next_idx].get("id") or "")
+
     st["last_key"] = ""
     st["last_attempt"] = 0
-    st["idx"] = 0
+    st["idx"] = next_idx
     st["sub_stage"] = "title"
-    st["event_id"] = ""
+    st["event_id"] = next_ev_id
     st["cont_event_id"] = ""
     st["cont_end_val"] = 0
     st["shown_at"] = 0.0
@@ -5524,18 +5680,50 @@ async def events_put(payload: dict):
     st["stage_scrolls"] = False
     extras.save_events(st)
     # Any cached/staged media used the old settings; reset it so active Events apply the
-    # new font/color/duration/countdown window on the very next ticker push.
+    # new font/color/duration/countdown window/enabled list immediately.
     _reset_event_prefetch_cache()
-    # Do not block the UI on GIF rendering/BLE upload: the 0.2 s ticker pushes the update.
-    return {"ok": True, "state": _events_public_state(st), "pushed": False}
+
+    pushed = False
+    if was_active and not new_en_sorted:
+        pl = extras.load_playlist()
+        if pl.get("active"):
+            await _playlist_tick()
+        else:
+            ps = _load_panel_state()
+            if isinstance(ps, dict) and ps.get("kind") == "events":
+                _save_panel_state(None)
+            await _clear_panel_black()
+    elif was_active and prev_was_disabled:
+        pushed = await _push_events(force=True)
+        st = extras.load_events()
+
+    return {
+        "ok": True,
+        "state": _events_public_state(st),
+        "active": bool(st.get("active")),
+        "celebrate_s": extras.EVENT_CELEBRATE_S,
+        "pushed": bool(pushed),
+    }
 
 
 @app.post("/api/events/show")
 async def events_show():
-    _modes_off()
-    st = extras.load_events()
+    now_dt = _now_local()
+    st = _sync_yearly_events_now(extras.load_events(), now_dt)
     if not st.get("items"):
-        raise HTTPException(400, "нет событий — добавьте хотя бы одно")
+        raise HTTPException(
+            400,
+            "нет событий — добавьте хотя бы одно" if _ui_lang() == "ru" else "No events — add at least one event",
+        )
+    if not extras.enabled_events(st.get("items") or []):
+        raise HTTPException(
+            400,
+            "нет включённых событий — включите хотя бы одно"
+            if _ui_lang() == "ru"
+            else "No enabled events — enable at least one event",
+        )
+    _modes_off()
+    st = _sync_yearly_events_now(extras.load_events(), now_dt)
     st["active"] = True
     st["started_at"] = time.time()
     st["idx"] = 0
@@ -5567,13 +5755,14 @@ async def events_stop():
 
 @app.get("/api/events/preview")
 async def events_preview(index: int = 0, lang: Optional[str] = None):
-    st = extras.load_events()
-    items = st.get("items") or []
+    now_dt = _now_local()
+    st = _sync_yearly_events_now(extras.load_events(), now_dt)
+    items = extras.enabled_events(st.get("items") or [])
     if not items:
-        raise HTTPException(404, "no events")
-    items = extras.sorted_events(items, _now_local())
+        raise HTTPException(404, "no enabled events")
+    items = extras.sorted_events(items, now_dt)
     ev = items[index % len(items)]
-    media = await asyncio.to_thread(extras.build_event_media, ev, st, _now_local(), False, _ui_lang(lang))
+    media = await asyncio.to_thread(extras.build_event_media, ev, st, now_dt, False, _ui_lang(lang))
     return Response(content=media["gif"], media_type="image/gif", headers={"Cache-Control": "no-cache"})
 
 
@@ -5873,23 +6062,29 @@ async def playlist_start():
     old = extras.load_playlist()
     resume = old.get("resume") if old.get("active") else _panel_resume_snapshot()
     _modes_off()
-    est = extras.load_events()
+    now_dt = _now_local()
+    est = _sync_yearly_events_now(extras.load_events(), now_dt)
     if est.get("idx"):
         est["idx"] = 0
         est["event_id"] = ""
         extras.save_events(est)
     st = extras.load_playlist()
     steps = st["steps"]
-    start_idx = 0
+    picked = _playlist_pick_next_step(steps, 0, now_dt)
+    start_idx = picked if picked is not None else 0
     ev_step_idx = next((i for i, s in enumerate(steps) if s.get("type") == "events"), None)
-    if ev_step_idx is not None and _events_priority_window_active(est=est)[0]:
+    if ev_step_idx is not None and _events_priority_window_active(est=est, now_dt=now_dt)[0]:
         start_idx = ev_step_idx
+        picked = ev_step_idx
     st["active"] = True
     st["current"] = start_idx
-    st["step_started_at"] = time.time()
+    st["step_started_at"] = time.time() if picked is not None else 0
     st["resume"] = resume
     extras.save_playlist(st)
-    await _playlist_activate(steps[start_idx], force=True)
+    if picked is not None:
+        await _playlist_activate(steps[start_idx], force=True)
+    else:
+        await _clear_panel_black()
     return {"ok": True, "state": st}
 
 
@@ -6086,9 +6281,12 @@ async def _live_panel_meta_raw() -> dict:
             key = f"sensors:{idx}:{c.get('id')}:{c.get('icon')}:{c.get('line1_value')}:{c.get('line2_value')}:{c.get('line1_color')}:{c.get('line2_color')}"
             return {"key": key, "label": f"датчики · {c.get('name')} · {c.get('line1_value')}", "kind": "sensors"}
     est = extras.load_events()
-    if est.get("active") and est.get("items"):
+    en_ev_meta = extras.enabled_events(est.get("items") or [])
+    if est.get("active") and en_ev_meta:
         now_dt = _now_local()
-        items = extras.sorted_events(est.get("items") or [], now_dt)
+        _sync_yearly_events_now(est, now_dt)
+        en_ev_meta = extras.enabled_events(est.get("items") or [])
+        items = extras.sorted_events(en_ev_meta, now_dt)
         idx = _event_resolve_idx(est, items)
         ev = items[idx]
         phase, val = extras.event_phase(ev, now_dt)
@@ -6300,10 +6498,13 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
             smedia = await asyncio.to_thread(ha_mqtt.build_sensor_media, c)
             return smedia["sprite"], smedia["frames"], smedia["interval_ms"], f"датчики · {c.get('name')}"
     est = extras.load_events()
-    if est.get("active") and est.get("items"):
+    en_ev_sp = extras.enabled_events(est.get("items") or [])
+    if est.get("active") and en_ev_sp:
         global _live_event_cd_memo
         now_dt = _now_local()
-        items = extras.sorted_events(est.get("items") or [], now_dt)
+        _sync_yearly_events_now(est, now_dt)
+        en_ev_sp = extras.enabled_events(est.get("items") or [])
+        items = extras.sorted_events(en_ev_sp, now_dt)
         idx = _event_resolve_idx(est, items)
         ev = items[idx]
         lang = _ui_lang()
@@ -6407,10 +6608,11 @@ async def _live_panel_sprite() -> tuple[bytes, int, int, str]:
 @app.get("/api/modes/status")
 async def modes_status():
     clk = _load_clock()
+    est_ms = extras.load_events()
     return {
         "clock": bool(clk.get("enabled")),
         "playlist": bool(extras.load_playlist().get("active")),
-        "events": bool(extras.load_events().get("active")),
+        "events": bool(est_ms.get("active") and extras.enabled_events(est_ms.get("items"))),
         "finance": bool(extras.load_finance().get("active")),
         "weather": bool(weather.load_state().get("active")),
         "astro": bool(astro.load_state().get("active")),
@@ -6428,7 +6630,7 @@ async def backup_export():
     wst = weather.load_state()
     ast_m = astro.load_state()
     pst = _load_preset_config()
-    est = extras.load_events()
+    est = _sync_yearly_events_now(extras.load_events(), now_dt)
     rst = extras.load_reminders()
     fst = extras.load_finance()
     alst = extras.load_alarms()
@@ -6463,7 +6665,8 @@ async def backup_export():
                 "font": est.get("font", "pixel"),
                 "color": est.get("color", "ffb020"),
                 "duration": est.get("duration", 8),
-                "active": bool(est.get("active")),
+                "countdown_lead_min": est.get("countdown_lead_min", extras.EVENT_DEFAULT_COUNTDOWN_LEAD_MIN),
+                "active": bool(est.get("active") and extras.enabled_events(est.get("items"))),
                 "items": est.get("items") or [],
             },
             "reminders": {"font": rst.get("font", "pixel"), "items": rst.get("items") or []},
@@ -6600,13 +6803,21 @@ async def backup_import(file: UploadFile = File(...)):
 
     if isinstance(data.get("events"), dict):
         est = extras.load_events()
-        est.update({k: data["events"][k] for k in ("font", "color", "duration", "items", "active") if k in data["events"]})
+        est.update({
+            k: data["events"][k]
+            for k in ("font", "color", "duration", "countdown_lead_min", "items", "active")
+            if k in data["events"]
+        })
         extras._state_save(extras.EVENTS_FILE, est)
         est = extras.load_events()
+        extras.sync_yearly_event_dates(est, _now_local())
+        if not extras.enabled_events(est.get("items") or []):
+            est["active"] = False
         est["last_key"] = ""
         est["last_attempt"] = 0
         est["shown_at"] = 0.0
         extras.save_events(est)
+        _reset_event_prefetch_cache()
     else:
         est = extras.load_events()
 
@@ -6933,8 +7144,8 @@ async def _restore_last_content(immediate: bool = False) -> None:
             if immediate:
                 await _push_sensors(force=True)
             return
-        est = extras.load_events()
-        if est.get("active") and est.get("items"):
+        est = _sync_yearly_events_now(extras.load_events())
+        if est.get("active") and extras.enabled_events(est.get("items") or []):
             est["last_key"] = ""
             est["last_attempt"] = 0
             est["shown_at"] = 0.0

@@ -298,7 +298,7 @@ EVENTS_DEFAULT = {
 }
 
 
-EVENT_CELEBRATE_S = 86400   # celebrate with fireworks + title for 24 h after target moment
+EVENT_CELEBRATE_S = 3600    # celebrate with fireworks + title for 1 h after target moment
 # Tiny wrap guard for the final frame. The Events runtime now uploads (stages) the next
 # screen to the panel's flash slot while the current local GIF is playing and switches it
 # with a tiny SHOW_IMG/SHOW_GIF command at the screen boundary. The old 3 s / 12 s hold
@@ -345,6 +345,19 @@ def _append_event_hold(frames: list[Image.Image], delays: list[int], hold_ms: in
         left -= step
 
 
+def is_event_enabled(ev: dict) -> bool:
+    """True when an event item is enabled (defaults to True for legacy records)."""
+    if not isinstance(ev, dict):
+        return False
+    val = ev.get("enabled")
+    return True if val is None else bool(val)
+
+
+def enabled_events(items) -> list[dict]:
+    """Return only enabled event items while preserving their relative order."""
+    return [ev for ev in (items or []) if is_event_enabled(ev)]
+
+
 def load_events() -> dict:
     st = _state_load(EVENTS_FILE, EVENTS_DEFAULT)
     items = []
@@ -371,6 +384,7 @@ def load_events() -> dict:
             "icon": icon,
             "color": str(it.get("color") or "").strip().lstrip("#")[:6],
             "yearly": bool(it.get("yearly", False)),
+            "enabled": is_event_enabled(it),
         })
     st["items"] = items
     st["font"] = kfonts.normalize_font(st.get("font"))
@@ -403,6 +417,14 @@ def save_events(st: dict) -> None:
     _state_save(EVENTS_FILE, st)
 
 
+def _naive_local_dt(now: Optional[datetime]) -> datetime:
+    if now is None:
+        return datetime.now()
+    if isinstance(now, datetime):
+        return now.replace(tzinfo=None) if now.tzinfo is not None else now
+    return datetime.combine(now, datetime.min.time())
+
+
 def _date_for_year(yr: int, month: int, day: int) -> date:
     try:
         return date(yr, month, day)
@@ -411,35 +433,33 @@ def _date_for_year(yr: int, month: int, day: int) -> date:
 
 
 def event_target_datetime(event: dict, now: datetime) -> datetime:
-    """Target date+time; when ``yearly`` is enabled, rolls to the next year right after 24 h of celebration."""
-    if not isinstance(now, datetime):
-        now = datetime.combine(now, datetime.min.time())
+    """Target date+time; when ``yearly`` is enabled, rolls to the next year right after 1 h of celebration."""
+    now = _naive_local_dt(now)
     d = date.fromisoformat(event["date"])
     h, m = _hm(str(event.get("time") or "00:00"), (0, 0))
     if not event.get("yearly"):
         return datetime(d.year, d.month, d.day, h, m)
     start_yr = max(d.year, now.year - 1)
-    for yr in range(start_yr, now.year + 3):
+    end_yr = max(d.year, now.year) + 3
+    for yr in range(start_yr, end_yr):
         cd = _date_for_year(yr, d.month, d.day)
         cand = datetime(cd.year, cd.month, cd.day, h, m)
         if (cand - now).total_seconds() >= -float(EVENT_CELEBRATE_S):
             return cand
-    cd = _date_for_year(now.year + 1, d.month, d.day)
+    cd = _date_for_year(max(d.year, now.year) + 1, d.month, d.day)
     return datetime(cd.year, cd.month, cd.day, h, m)
 
 
 def sync_yearly_event_dates(st: dict, now: Optional[datetime] = None) -> bool:
-    """Advance stored YYYY-MM-DD of yearly events once their 24 h celebration has ended."""
-    now = now or datetime.now()
+    """Advance stored YYYY-MM-DD of yearly events once their celebration window has ended."""
+    now_dt = _naive_local_dt(now)
     changed = False
     for it in st.get("items") or []:
         if not isinstance(it, dict) or not it.get("yearly"):
             continue
         try:
             d = date.fromisoformat(it["date"])
-            if d.month == 2 and d.day == 29:
-                continue  # keep 02-29 intact so future leap years hit Feb 29
-            tgt = event_target_datetime(it, now).date()
+            tgt = event_target_datetime(it, now_dt).date()
             if tgt != d:
                 it["date"] = tgt.isoformat()
                 changed = True
@@ -451,15 +471,12 @@ def sync_yearly_event_dates(st: dict, now: Optional[datetime] = None) -> bool:
 
 
 def event_target_date(event: dict, today) -> date:
-    return event_target_datetime(event, today if isinstance(today, datetime) else datetime.combine(today, datetime.min.time())).date()
+    return event_target_datetime(event, _naive_local_dt(today)).date()
 
 
 def event_seconds_left(event: dict, now: Optional[datetime] = None) -> float:
-    if now is None:
-        now = datetime.now()
-    elif not isinstance(now, datetime):
-        now = datetime.combine(now, datetime.min.time())
-    return (event_target_datetime(event, now) - now).total_seconds()
+    now_dt = _naive_local_dt(now)
+    return (event_target_datetime(event, now_dt) - now_dt).total_seconds()
 
 
 def event_phase(event: dict, now: Optional[datetime] = None) -> tuple[str, int]:
@@ -486,32 +503,33 @@ def event_days_left(event: dict, now) -> int:
 
 def sorted_events(items, now: Optional[datetime] = None) -> list[dict]:
     """Climax/celebrating & upcoming events first; truly past events after them (most recent first)."""
-    now = now or datetime.now()
+    now_dt = _naive_local_dt(now)
     def key(ev: dict):
         try:
-            dt_target = event_target_datetime(ev, now)
-            ts = dt_target.timestamp()
-            ds = (dt_target - now).total_seconds()
+            dt_target = event_target_datetime(ev, now_dt)
+            ds = (dt_target - now_dt).total_seconds()
         except Exception:  # noqa: BLE001
             return (3, 0.0)
         # Climax window: final 60s of countdown or first 3 min of celebration -> top priority
         if -180.0 <= ds <= 60.0:
             return (0, abs(ds))
-        # Active 24h celebration window or upcoming future events
+        # Active celebration window or upcoming future events (pure local delta, independent of OS TZ)
         if ds >= -float(EVENT_CELEBRATE_S):
-            return (1, ts if ds > 0 else (now.timestamp() - ds * 0.001 - 1.0))
-        return (2, -ts)
+            if ds > 0.0:
+                return (1, ds)
+            return (1, -1.0 + (-ds) / (float(EVENT_CELEBRATE_S) + 1.0))
+        return (2, -ds)
     return sorted([dict(e) for e in (items or [])], key=key)
 
 
 def event_continuous_choice(items, now: Optional[datetime] = None, st: Optional[dict] = None
                             ) -> Optional[tuple[int, dict, float]]:
-    """Nearest upcoming event inside the continuous-countdown window: (idx, event, seconds_left).
+    """Nearest upcoming enabled event inside the continuous-countdown window: (idx, event, seconds_left).
 
     ``st`` is the Events state (uses countdown_lead_min, 0 = disabled). Returns None when
-    disabled or when no future event is within 0 < seconds_left <= lead_min * 60.
+    disabled or when no future enabled event is within 0 < seconds_left <= lead_min * 60.
     """
-    now = now or datetime.now()
+    now_dt = _naive_local_dt(now)
     st = st if isinstance(st, dict) else {}
     lead = normalize_event_countdown_lead_min(
         st.get("countdown_lead_min"), EVENT_DEFAULT_COUNTDOWN_LEAD_MIN,
@@ -521,10 +539,10 @@ def event_continuous_choice(items, now: Optional[datetime] = None, st: Optional[
     window = float(lead) * 60.0
     best: Optional[tuple[int, dict, float]] = None
     for i, ev in enumerate(items or []):
-        if not isinstance(ev, dict):
+        if not isinstance(ev, dict) or not is_event_enabled(ev):
             continue
         try:
-            ds = event_seconds_left(ev, now)
+            ds = event_seconds_left(ev, now_dt)
         except Exception:  # noqa: BLE001
             continue
         if 0.0 < ds <= window + 1e-6:
@@ -1138,7 +1156,7 @@ def _encode_segmented_timed_gif(
 
 
 def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False, lang: str = "en") -> dict:
-    now = now or datetime.now()
+    now = _naive_local_dt(now)
     ru = normalize_lang(lang) == "ru"
     phase, val = event_phase(event, now)
     if phase == "celebrate":
