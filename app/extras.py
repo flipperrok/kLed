@@ -2152,6 +2152,7 @@ PLAYLIST_STEP_TYPES = [
     {"id": "preset", "name": "Статус"},
     {"id": "pixels", "name": "Рисунок"},
 ]
+PLAYLIST_NO_DURATION_TYPES = ("events", "sensors", "finance")
 PLAYLIST_DEFAULT = {"active": False, "current": 0, "step_started_at": 0, "steps": [], "resume": None,
                     "last_attempt": 0}
 
@@ -2166,14 +2167,15 @@ def load_playlist() -> dict:
         if typ not in [t["id"] for t in PLAYLIST_STEP_TYPES]:
             continue
         step = {"type": typ}
-        if typ != "events":
+        if typ not in PLAYLIST_NO_DURATION_TYPES:
             try:
                 dur = max(0, min(3600, int(s.get("duration", 10))))
             except (TypeError, ValueError):
                 dur = 10
             step["duration"] = dur
-        # "events" steps have no duration: the Events FSM itself signals when the
-        # current event has played its full cycle. Legacy durations are ignored/dropped.
+        # events/sensors/finance steps have no duration: their own FSM signals when the
+        # current event/card has played its full screen cycle. Legacy durations are
+        # ignored/dropped and keep working until the next save migrates them out.
         if typ == "text":
             step["text"] = str(s.get("text") or "").strip()[:600]
             if s.get("color"):

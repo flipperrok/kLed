@@ -3349,6 +3349,11 @@
 
   // ---------------------------------------------------------------- playlist
   const PL_UI = { steps: [], types: [], scenes: [], presets: [], pixels: [], loaded: false };
+  const PL_AUTO_DURATION_HINT = {
+    events: 'Событие проигрывается до конца',
+    sensors: 'Карточка датчика проигрывается до конца',
+    finance: 'Карточка финансов проигрывается до конца',
+  };
   function plEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function plTypeOptions(sel) { return PL_UI.types.map((t) => '<option value="' + t.id + '"' + (t.id === sel ? ' selected' : '') + '>' + plEsc(t.name) + '</option>').join(''); }
   function plSubSelect(st, i) {
@@ -3387,8 +3392,8 @@
       '<span class="ex-idx">' + (i + 1) + '</span>' +
       '<select data-pl-i="' + i + '" data-pl-f="type" class="sm">' + plTypeOptions(st.type) + '</select>' +
       plSubSelect(st, i) +
-      (st.type === 'events'
-        ? '<span class="hint ex-auto-duration">Событие проигрывается до конца</span>'
+      (PL_AUTO_DURATION_HINT[st.type]
+        ? '<span class="hint ex-auto-duration">' + PL_AUTO_DURATION_HINT[st.type] + '</span>'
         : '<label class="ex-toggle">Длительность <input type="number" min="0" max="3600" value="' + (+st.duration || 0) + '" data-pl-i="' + i + '" data-pl-f="duration" class="xs"> с</label>') +
       '<button type="button" class="ex-del" data-pl-del="' + i + '" title="Удалить">×</button>' +
       '</div>'
@@ -3406,7 +3411,7 @@
       PL_UI.types = r.types || []; PL_UI.scenes = r.scenes || []; PL_UI.presets = r.presets || []; PL_UI.pixels = r.pixels || [];
       PL_UI.steps = ((r.state && r.state.steps) || []).map((s) => {
         const c = Object.assign({}, s);
-        if (c.type === 'events') delete c.duration;
+        if (PL_AUTO_DURATION_HINT[c.type]) delete c.duration;
         else if (c.duration == null) c.duration = 10;
         return c;
       });
@@ -3420,10 +3425,10 @@
     const i = +el.dataset.plI, f = el.dataset.plF;
     if (!PL_UI.steps[i]) return;
     if (f === 'duration') {
-      if (PL_UI.steps[i].type !== 'events') PL_UI.steps[i][f] = Math.max(0, Math.min(3600, +el.value || 0));
+      if (!PL_AUTO_DURATION_HINT[PL_UI.steps[i].type]) PL_UI.steps[i][f] = Math.max(0, Math.min(3600, +el.value || 0));
     } else if (f === 'type') {
       PL_UI.steps[i].type = el.value;
-      if (el.value === 'events') delete PL_UI.steps[i].duration;
+      if (PL_AUTO_DURATION_HINT[el.value]) delete PL_UI.steps[i].duration;
       else if (PL_UI.steps[i].duration == null) PL_UI.steps[i].duration = 10;
       if (el.value === 'pixels' && PL_UI.pixels[0]) PL_UI.steps[i].id = PL_UI.pixels[0].id;
       else delete PL_UI.steps[i].id;

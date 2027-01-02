@@ -3234,6 +3234,11 @@ async def _push_sensors(force: bool = False) -> bool:
         started = now
         st["started_at"] = now
         ha_mqtt.save_sensors(st)
+    if (_playlist_auto_step_ctx("sensors") is not None
+            and _playlist_sensors_screen_complete(now, sst=st)):
+        # Playlist sensors step: current card played its full screen; yield to Playlist
+        # instead of uploading the next card right at the boundary.
+        return False
     idx = int(max(0.0, now - started) // rotate) % len(cards)
     card = cards[idx]
     key = f"{idx}|{card.get('id')}|{card.get('icon')}|{card.get('line1_value')}|{card.get('line1_color')}|{card.get('line2_value')}|{card.get('line2_color')}|{len(cards)}"
@@ -4820,6 +4825,13 @@ async def _push_finance(force: bool = False) -> bool:
     if not bst.get("connected"):
         return False
     now = time.time()
+    rotate_early = max(2, int(st.get("rotate_s", 5)))
+    started_early = float(st.get("started_at") or 0)
+    if (_playlist_auto_step_ctx("finance") is not None
+            and _playlist_finance_screen_complete(now, fst=st)):
+        # Playlist finance step: current card played its full screen; yield to Playlist
+        # instead of uploading the next card right at the boundary.
+        return False
     cache = st.get("cache") or {}
     ttl = max(60, int(st.get("refresh_min", 10)) * 60)
     need_fetch = force or not cache.get("rates") or now - float(cache.get("fetched_at") or 0) >= ttl
@@ -4835,8 +4847,8 @@ async def _push_finance(force: bool = False) -> bool:
         stale = need_fetch or not cache.get("rates")
     if not rates:
         return False
-    rotate = max(2, int(st.get("rotate_s", 5)))
-    started = float(st.get("started_at") or 0)
+    rotate = rotate_early
+    started = started_early
     if started <= 0:
         started = now
         st["started_at"] = now
@@ -4990,12 +5002,19 @@ def _events_priority_window_active(est: Optional[dict] = None,
 
 
 def _playlist_step_runnable(step: dict, now_dt: Optional[datetime] = None) -> bool:
-    """False when a step has nothing enabled to show (e.g. 'events' with 0 enabled events)."""
+    """False when a step has nothing enabled to show (e.g. 0 enabled events/sensors/finance)."""
     if not isinstance(step, dict):
         return False
-    if step.get("type") == "events":
+    typ = step.get("type")
+    if typ == "events":
         est = _sync_yearly_events_now(now_dt=now_dt)
         return len(extras.enabled_events(est.get("items") or [])) > 0
+    if typ == "sensors":
+        sst = ha_mqtt.load_sensors()
+        return any(c.get("enabled") for c in (sst.get("cards") or []))
+    if typ == "finance":
+        fst = extras.load_finance()
+        return any(it.get("enabled") for it in (fst.get("items") or []))
     return True
 
 
@@ -5013,13 +5032,14 @@ def _playlist_pick_next_step(steps: list[dict], start_idx: int,
     return None
 
 
-def _playlist_events_step_ctx(pl: Optional[dict] = None) -> Optional[dict]:
-    """Return context when an active multi-step Playlist is currently on an 'events' step."""
+def _playlist_auto_step_ctx(step_type: str, pl: Optional[dict] = None) -> Optional[dict]:
+    """Return context when an active multi-step Playlist is on an auto-duration step type."""
     pl = pl if isinstance(pl, dict) else extras.load_playlist()
     if not pl.get("active"):
         return None
     steps = pl.get("steps") or []
-    # A single-step [events] Playlist behaves like standalone Events (all enabled events rotate).
+    # A single-step Playlist behaves like the standalone mode (events/sensors/finance rotate
+    # all their enabled items internally instead of switching Playlist steps).
     if len(steps) <= 1:
         return None
     try:
@@ -5027,13 +5047,57 @@ def _playlist_events_step_ctx(pl: Optional[dict] = None) -> Optional[dict]:
     except (TypeError, ValueError):
         cur = 0
     step = steps[cur]
-    if not isinstance(step, dict) or step.get("type") != "events":
+    if not isinstance(step, dict) or step.get("type") != step_type:
         return None
     try:
         started = float(pl.get("step_started_at") or 0.0)
     except (TypeError, ValueError):
         started = 0.0
     return {"pl": pl, "step": step, "started": started, "cur": cur}
+
+
+def _playlist_events_step_ctx(pl: Optional[dict] = None) -> Optional[dict]:
+    """Return context when an active multi-step Playlist is currently on an 'events' step."""
+    return _playlist_auto_step_ctx("events", pl)
+
+
+def _playlist_card_screen_complete(now: float, anchor: float, rotate_s: float) -> bool:
+    """True after the current card has played one full screen interval (never cut midway)."""
+    if anchor <= 0 or rotate_s <= 0:
+        return True
+    return float(now) >= (float(anchor) + float(rotate_s) - 0.001)
+
+
+def _playlist_sensors_screen_complete(now: Optional[float] = None,
+                                      sst: Optional[dict] = None) -> bool:
+    """Sensors Playlist step completes after the current sensor card's full rotate_s screen."""
+    ctx = _playlist_auto_step_ctx("sensors")
+    if ctx is None:
+        return False
+    now_val = time.time() if now is None else float(now)
+    sst = sst if isinstance(sst, dict) else ha_mqtt.load_sensors()
+    cards = [c for c in (sst.get("cards") or []) if c.get("enabled")]
+    if not sst.get("active") or not cards:
+        return True
+    rotate = float(max(3, min(60, int(sst.get("rotate_s") or 6))))
+    anchor = float(sst.get("started_at") or ctx.get("started") or 0.0)
+    return _playlist_card_screen_complete(now_val, anchor, rotate)
+
+
+def _playlist_finance_screen_complete(now: Optional[float] = None,
+                                      fst: Optional[dict] = None) -> bool:
+    """Finance Playlist step completes after the current card's full rotate_s screen."""
+    ctx = _playlist_auto_step_ctx("finance")
+    if ctx is None:
+        return False
+    now_val = time.time() if now is None else float(now)
+    fst = fst if isinstance(fst, dict) else extras.load_finance()
+    items = [it for it in (fst.get("items") or []) if it.get("enabled")]
+    if not fst.get("active") or not items:
+        return True
+    rotate = float(max(2, min(60, int(fst.get("rotate_s", 5) or 5))))
+    anchor = float(fst.get("started_at") or ctx.get("started") or 0.0)
+    return _playlist_card_screen_complete(now_val, anchor, rotate)
 
 
 def _playlist_events_cycle_complete(now: Optional[float] = None,
@@ -5109,6 +5173,10 @@ def _playlist_step_can_finish(step: dict, started: float, now: float, now_dt: da
     typ = step.get("type")
     if typ == "events":
         return _playlist_events_cycle_complete(now=now, now_dt=now_dt)
+    if typ == "sensors":
+        return _playlist_sensors_screen_complete(now=now)
+    if typ == "finance":
+        return _playlist_finance_screen_complete(now=now)
 
     dur = float(int(step.get("duration") or 0))
     min_end = started + dur
@@ -5369,8 +5437,12 @@ async def _playlist_tick() -> None:
         if not _playlist_step_runnable(steps[cur], now_dt):
             nxt = _playlist_pick_next_step(steps, (cur + 1) % len(steps), now_dt)
             if nxt is None:
-                if extras.load_events().get("active") or started > 0:
+                if (started > 0 or extras.load_events().get("active")
+                        or ha_mqtt.load_sensors().get("active")
+                        or extras.load_finance().get("active")):
                     _events_off()
+                    _sensors_off()
+                    _finance_off()
                     st["step_started_at"] = 0
                     extras.save_playlist(st)
                     await _clear_panel_black()
@@ -5386,19 +5458,27 @@ async def _playlist_tick() -> None:
             extras.save_playlist(st)
             await _playlist_activate(steps[cur], force=True)
             return
-        if steps[cur].get("type") == "events":
-            # Events step: no Playlist duration. The Events FSM signals completion only
-            # after the current event has played its full screen cycle.
+        cur_type = steps[cur].get("type")
+        if cur_type in extras.PLAYLIST_NO_DURATION_TYPES:
+            # events/sensors/finance steps: no Playlist duration. Their own FSM signals
+            # completion only after the current event/card has played its full screen cycle.
             if len(steps) <= 1:
                 return
-            if not _playlist_events_cycle_complete(now=now, now_dt=now_dt):
+            if cur_type == "events":
+                done = _playlist_events_cycle_complete(now=now, now_dt=now_dt)
+            elif cur_type == "sensors":
+                done = _playlist_sensors_screen_complete(now=now)
+            else:
+                done = _playlist_finance_screen_complete(now=now)
+            if not done:
                 return
-            est = extras.load_events()
-            n_ev = len(extras.enabled_events(est.get("items") or []))
-            if n_ev > 1:
-                est["idx"] = (int(est.get("idx") or 0) + 1) % n_ev
-                est["event_id"] = ""
-                extras.save_events(est)
+            if cur_type == "events":
+                est = extras.load_events()
+                n_ev = len(extras.enabled_events(est.get("items") or []))
+                if n_ev > 1:
+                    est["idx"] = (int(est.get("idx") or 0) + 1) % n_ev
+                    est["event_id"] = ""
+                    extras.save_events(est)
             nxt = _playlist_pick_next_step(steps, (cur + 1) % len(steps), now_dt)
             if nxt is None:
                 return

@@ -1,6 +1,7 @@
 """Regression tests for full scroll completion in Events & Playlist and countdown_lead_min priority."""
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import types
@@ -18,7 +19,7 @@ from test_event_transitions import (  # noqa: E402
     CFG, XMAS, W, H, _FakeBridge, _FakeTime, _base_frames_delays, _gif_frames,
 )
 from test_event_continuous import _gif_countdown_values  # noqa: E402
-from app import extras, fonts as kfonts, main  # noqa: E402
+from app import extras, fonts as kfonts, ha_mqtt, main  # noqa: E402
 from bridge import textfx  # noqa: E402
 
 NY_BANG = {
@@ -107,20 +108,24 @@ class _PlaylistEnv:
         self.patchers = []
 
     async def __aenter__(self):
-        from app import weather
+        from app import weather, ha_mqtt
         self._saved = (
-            extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE,
+            extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE, extras.FINANCE_FILE,
             main.DATA_DIR, main.CLOCK_FILE, main.PANEL_STATE_FILE,
             weather.DATA_DIR, weather.STATE_FILE,
+            ha_mqtt.DATA_DIR, ha_mqtt.SENSORS_FILE,
         )
         extras.DATA_DIR = self.tmp
         extras.EVENTS_FILE = self.tmp / "events.json"
         extras.PLAYLIST_FILE = self.tmp / "playlist.json"
+        extras.FINANCE_FILE = self.tmp / "finance.json"
         main.DATA_DIR = self.tmp
         main.CLOCK_FILE = self.tmp / "clock.json"
         main.PANEL_STATE_FILE = self.tmp / "panel_state.json"
         weather.DATA_DIR = self.tmp
         weather.STATE_FILE = self.tmp / "weather.json"
+        ha_mqtt.DATA_DIR = self.tmp
+        ha_mqtt.SENSORS_FILE = self.tmp / "sensors.json"
         main._reset_event_prefetch_cache()
         main._event_gif_upload_s = 0.0
         main._event_small_gif_upload_s = 0.0
@@ -161,16 +166,19 @@ class _PlaylistEnv:
         main._playlist_off()
         for p in reversed(self.patchers):
             p.stop()
-        from app import weather
+        from app import weather, ha_mqtt
         (
-            extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE,
+            extras.DATA_DIR, extras.EVENTS_FILE, extras.PLAYLIST_FILE, extras.FINANCE_FILE,
             main.DATA_DIR, main.CLOCK_FILE, main.PANEL_STATE_FILE,
             weather.DATA_DIR, weather.STATE_FILE,
+            ha_mqtt.DATA_DIR, ha_mqtt.SENSORS_FILE,
         ) = self._saved
 
     async def step(self, dt: float = 0.05) -> None:
         await main._push_clock()
         await main._push_events()
+        await main._push_sensors()
+        await main._push_finance()
         task = main._event_prefetch_task
         if task is not None and not task.done():
             try:
@@ -406,7 +414,7 @@ class PlaylistEventsNoDurationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(extras.load_events()["active"])
                 self.assertTrue(main._load_clock()["enabled"])
 
-    def test_legacy_events_duration_is_dropped_on_load_other_steps_keep_duration(self):
+    def test_legacy_events_sensors_finance_duration_is_dropped_on_load_other_steps_keep_duration(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             path = tmp_path / "playlist.json"
@@ -415,31 +423,155 @@ class PlaylistEventsNoDurationTest(unittest.IsolatedAsyncioTestCase):
                 extras.save_playlist({
                     "active": False, "steps": [
                         {"type": "events", "duration": 2},
+                        {"type": "sensors", "duration": 3},
+                        {"type": "finance", "duration": 4},
                         {"type": "clock", "duration": 7},
-                        {"type": "text", "text": "Hi", "duration": 4},
+                        {"type": "text", "text": "Hi", "duration": 5},
+                        {"type": "weather", "duration": 6},
                     ],
                 })
                 st = extras.load_playlist()
                 self.assertNotIn("duration", st["steps"][0])
-                self.assertEqual(st["steps"][1]["duration"], 7)
-                self.assertEqual(st["steps"][2]["duration"], 4)
+                self.assertNotIn("duration", st["steps"][1])
+                self.assertNotIn("duration", st["steps"][2])
+                self.assertEqual(st["steps"][3]["duration"], 7)
+                self.assertEqual(st["steps"][4]["duration"], 5)
+                self.assertEqual(st["steps"][5]["duration"], 6)
 
 
 class PlaylistUiDurationVisibilityTest(unittest.TestCase):
-    def test_playlist_editor_hides_duration_only_for_events_step(self):
+    def test_playlist_editor_hides_duration_only_for_events_sensors_finance_steps(self):
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         i18n = (ROOT / "web" / "i18n.js").read_text(encoding="utf-8")
         expected_snippet = (
-            "(st.type === 'events'\n"
-            "        ? '<span class=\"hint ex-auto-duration\">Событие проигрывается до конца</span>'\n"
+            "(PL_AUTO_DURATION_HINT[st.type]\n"
+            "        ? '<span class=\"hint ex-auto-duration\">' + PL_AUTO_DURATION_HINT[st.type] + '</span>'\n"
             "        : '<label class=\"ex-toggle\">Длительность <input type=\"number\""
         )
         self.assertIn(expected_snippet, js)
-        self.assertIn("if (f === 'duration') {\n      if (PL_UI.steps[i].type !== 'events')", js)
+        self.assertIn(
+            "if (f === 'duration') {\n      if (!PL_AUTO_DURATION_HINT[PL_UI.steps[i].type])",
+            js,
+        )
+        m = re.search(r"const PL_AUTO_DURATION_HINT = \{([^}]*)\};", js, re.S)
+        self.assertIsNotNone(m)
+        auto_types = set(re.findall(r"(\w+):\s*'", m.group(1)))
+        self.assertEqual(auto_types, {"events", "sensors", "finance"})
+        for typ in ("clock", "text", "weather", "astro", "eco", "preset", "pixels", "scene"):
+            self.assertNotIn(typ, auto_types)
         self.assertIn('"Событие проигрывается до конца": "Event plays to the end"', i18n)
-        # Every non-events type keeps its own duration input (same conditional covers all types).
-        for typ in ("clock", "text", "weather", "astro", "eco", "sensors", "finance", "scene", "preset", "pixels"):
-            self.assertNotEqual(typ, "events")
+        self.assertIn('"Карточка датчика проигрывается до конца": "Sensor card plays to the end"', i18n)
+        self.assertIn('"Карточка финансов проигрывается до конца": "Finance card plays to the end"', i18n)
+
+
+class PlaylistCardNoDurationTest(unittest.IsolatedAsyncioTestCase):
+    """Sensors/Finance Playlist steps ignore duration and finish the current card's screen."""
+
+    async def test_sensors_step_ignores_legacy_duration_and_does_not_cut_current_card(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cards = [
+            {"id": "s1", "enabled": True, "name": "Комната", "icon": "home",
+             "line1_value": "+23.4°C", "line1_color": "ffd666",
+             "line2_value": "CO2 610", "line2_color": "37eb91"},
+            {"id": "s2", "enabled": True, "name": "Улица", "icon": "out",
+             "line1_value": "-2.5°C", "line1_color": "7fd0ff",
+             "line2_value": "78%", "line2_color": "b8c7e0"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now) as env:
+                ha_mqtt.save_sensors({
+                    "active": False, "rotate_s": 7, "started_at": 0.0,
+                    "last_key": "", "last_attempt": 0.0, "last_push": 0.0, "cards": cards,
+                })
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "sensors", "duration": 2},
+                        {"type": "clock", "duration": 5},
+                    ],
+                })
+                await main.playlist_start()
+                anchor = float(ha_mqtt.load_sensors()["started_at"])
+                self.assertEqual(extras.load_playlist()["current"], 0)
+
+                await env.drive(4.0)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertTrue(str(ha_mqtt.load_sensors()["last_key"]).startswith("0|s1|"))
+                sensor_displays = [
+                    d for d in env.bridge.displays if d["name"] in ("sensor.gif", "sensor.png")
+                ]
+                self.assertEqual(len(sensor_displays), 1)
+
+                switched_at = None
+                for _ in range(int(5.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertIsNotNone(switched_at)
+                self.assertGreaterEqual(switched_at - anchor, 7.0 - 0.05)
+                self.assertLessEqual(switched_at - anchor, 7.6)
+                self.assertTrue(main._load_clock()["enabled"])
+                sensor_displays = [
+                    d for d in env.bridge.displays if d["name"] in ("sensor.gif", "sensor.png")
+                ]
+                self.assertEqual(len(sensor_displays), 1, "second sensor card must not preempt the Playlist switch")
+
+    async def test_finance_step_ignores_legacy_duration_and_does_not_cut_current_card(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now) as env:
+                extras.save_finance({
+                    "active": False, "rotate_s": 6, "refresh_min": 10,
+                    "started_at": 0, "last_key": "", "last_attempt": 0, "last_push": 0,
+                    "was_connected": False,
+                    "cache": {
+                        "fetched_at": 1000.0,
+                        "rates": {
+                            "USD": {"price": 92.45, "change": 0.5},
+                            "EUR": {"price": 100.10, "change": -0.2},
+                            "BTC": {"price": 65000.0, "change": 1.2},
+                        },
+                    },
+                    "items": [
+                        {"id": "usd", "enabled": True},
+                        {"id": "eur", "enabled": True},
+                        {"id": "btc", "enabled": False},
+                    ],
+                })
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "finance", "duration": 2},
+                        {"type": "clock", "duration": 5},
+                    ],
+                })
+                await main.playlist_start()
+                anchor = float(extras.load_finance()["started_at"])
+                self.assertEqual(extras.load_playlist()["current"], 0)
+
+                await env.drive(4.0)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertTrue(str(extras.load_finance()["last_key"]).startswith("0|USD|"))
+                fin_displays = [
+                    d for d in env.bridge.displays if d["name"] in ("finance.gif", "finance.png")
+                ]
+                self.assertEqual(len(fin_displays), 1)
+
+                switched_at = None
+                for _ in range(int(4.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertIsNotNone(switched_at)
+                self.assertGreaterEqual(switched_at - anchor, 6.0 - 0.05)
+                self.assertLessEqual(switched_at - anchor, 6.6)
+                self.assertTrue(main._load_clock()["enabled"])
+                fin_displays = [
+                    d for d in env.bridge.displays if d["name"] in ("finance.gif", "finance.png")
+                ]
+                self.assertEqual(len(fin_displays), 1, "second finance card must not preempt the Playlist switch")
 
 
 class PlaylistBoundaryAndPriorityTest(unittest.IsolatedAsyncioTestCase):
