@@ -2165,11 +2165,15 @@ def load_playlist() -> dict:
         typ = s.get("type")
         if typ not in [t["id"] for t in PLAYLIST_STEP_TYPES]:
             continue
-        try:
-            dur = max(0, min(3600, int(s.get("duration", 10))))
-        except (TypeError, ValueError):
-            dur = 10
-        step = {"type": typ, "duration": dur}
+        step = {"type": typ}
+        if typ != "events":
+            try:
+                dur = max(0, min(3600, int(s.get("duration", 10))))
+            except (TypeError, ValueError):
+                dur = 10
+            step["duration"] = dur
+        # "events" steps have no duration: the Events FSM itself signals when the
+        # current event has played its full cycle. Legacy durations are ignored/dropped.
         if typ == "text":
             step["text"] = str(s.get("text") or "").strip()[:600]
             if s.get("color"):

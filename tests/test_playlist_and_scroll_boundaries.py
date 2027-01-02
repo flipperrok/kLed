@@ -30,6 +30,36 @@ NY_BANG = {
     "color": "30d0ff",
     "yearly": False,
 }
+SHORT_DAYS_A = {
+    "id": "sea_a",
+    "name": "Море",
+    "date": "2026-02-15",
+    "time": "09:00",
+    "icon": "case",
+    "color": "40ff80",
+    "yearly": False,
+    "enabled": True,
+}
+SHORT_DAYS_B = {
+    "id": "sea_b",
+    "name": "Лето",
+    "date": "2026-03-01",
+    "time": "00:00",
+    "icon": "star",
+    "color": "ff4040",
+    "yearly": False,
+    "enabled": True,
+}
+SHORT_HOURS = {
+    "id": "soon",
+    "name": "Лето",
+    "date": "2026-01-01",
+    "time": "22:00",
+    "icon": "gift",
+    "color": "ffb020",
+    "yearly": False,
+    "enabled": True,
+}
 
 
 class _PlaylistFakeBridge(_FakeBridge):
@@ -198,6 +228,220 @@ class EventsNeverCutScrollingTitleTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(frames[first_cd_idx - 1].getbbox())
 
 
+class PlaylistEventsNoDurationTest(unittest.IsolatedAsyncioTestCase):
+    """Events Playlist step ignores duration; Events FSM completion drives switching."""
+
+    async def test_events_step_ignores_legacy_duration_and_plays_full_sub24h_cycle(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cfg = {"font": "pixel", "color": "ffb020", "duration": 8, "countdown_lead_min": 10}
+        title_s = extras.event_title_duration(SHORT_HOURS, cfg)
+        self.assertEqual(title_s, 8.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+                extras.save_events({**cfg, "active": False, "items": [dict(SHORT_HOURS)]})
+                # Legacy playlist still carries duration=2 on the events step; it must be ignored.
+                extras._state_save(extras.PLAYLIST_FILE, {
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "events", "duration": 2},
+                        {"type": "clock", "duration": 6},
+                    ],
+                })
+                await main.playlist_start()
+                t_start = env.clock.t
+
+                # Well past the legacy 2 s Playlist duration: still inside the event's title screen.
+                await env.drive(6.0)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertEqual(extras.load_events()["sub_stage"], "title")
+
+                # Wait for the count screen, then 7 s into it: still on events, not cut at duration=2.
+                while extras.load_events()["sub_stage"] != "count":
+                    await env.step(0.05)
+                count_shown = float(extras.load_events()["shown_at"])
+                count_screen_s = float(extras.load_events()["stage_dur"])
+                self.assertGreater(count_screen_s, 7.0)
+                await env.drive(6.0)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertEqual(extras.load_events()["sub_stage"], "count")
+
+                switched_at = None
+                for _ in range(int(4.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertIsNotNone(switched_at, "events step must switch to clock after full cycle")
+                self.assertGreaterEqual(switched_at - count_shown, count_screen_s - 0.05)
+                self.assertLessEqual(switched_at - count_shown, count_screen_s + 0.6)
+                self.assertGreaterEqual(switched_at - t_start, title_s + count_screen_s - 0.05)
+                cnt_gifs = [d for d in env.bridge.displays if d["name"] == "event_count.gif"]
+                self.assertEqual(len(cnt_gifs), 1)
+                frames, _delays, _tail = _base_frames_delays(cnt_gifs[0]["data"])
+                self.assertEqual(len(frames), 8, "full 8-frame countdown screen must play before switching")
+
+    async def test_events_step_full_days_combined_gif_plays_to_end_before_switch(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cfg = {"font": "pixel", "color": "ffb020", "duration": 8, "countdown_lead_min": 10}
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+                extras.save_events({**cfg, "active": False, "items": [dict(SHORT_DAYS_A)]})
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "events", "duration": 2},
+                        {"type": "clock", "duration": 6},
+                    ],
+                })
+                await main.playlist_start()
+                self.assertEqual(extras.load_events()["sub_stage"], "days")
+                shown = float(extras.load_events()["shown_at"])
+                self.assertEqual(extras.load_events()["event_id"], "sea_a")
+
+                # Legacy Playlist duration=2 expired long ago, but the combined >=24h GIF lasts 8+8 s.
+                await env.drive(12.0)
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertEqual(extras.load_events()["event_id"], "sea_a")
+
+                switched_at = None
+                for _ in range(int(8.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertIsNotNone(switched_at)
+                self.assertGreaterEqual(switched_at - shown, 16.0 - 0.05)
+                self.assertLessEqual(switched_at - shown, 16.8)
+                ev_gifs = [d for d in env.bridge.displays if d["name"] == "event.gif"]
+                self.assertEqual(len(ev_gifs), 1, "one combined title+days GIF for the full >=24h event")
+
+    async def test_multiple_events_play_current_to_end_then_rotate_on_next_visit(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cfg = {"font": "pixel", "color": "ffb020", "duration": 5, "countdown_lead_min": 10}
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+                extras.save_events({**cfg, "active": False, "items": [dict(SHORT_DAYS_A), dict(SHORT_DAYS_B)]})
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "events", "duration": 2},
+                        {"type": "clock", "duration": 3},
+                    ],
+                })
+                await main.playlist_start()
+                shown1 = float(extras.load_events()["shown_at"])
+                self.assertEqual(extras.load_events()["event_id"], "sea_a")
+
+                # The current event plays its whole 5+5 s cycle; the second event never preempts it.
+                while env.clock.t < shown1 + 9.5:
+                    await env.step(0.05)
+                    self.assertEqual(extras.load_playlist()["current"], 0)
+                    self.assertEqual(extras.load_events()["event_id"], "sea_a")
+                switched_at = None
+                for _ in range(int(3.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertIsNotNone(switched_at)
+                self.assertGreaterEqual(switched_at - shown1, 10.0 - 0.05)
+                self.assertEqual(extras.load_events()["idx"], 1)
+
+                # After the clock step, the events step starts the next enabled event.
+                for _ in range(int(8.0 / 0.05)):
+                    await env.step(0.05)
+                    if extras.load_playlist()["current"] == 0 and extras.load_events().get("event_id") == "sea_b":
+                        break
+                self.assertEqual(extras.load_playlist()["current"], 0)
+                self.assertEqual(extras.load_events()["event_id"], "sea_b")
+
+    async def test_disabled_event_is_never_played_and_enabled_one_finishes_cycle(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cfg = {"font": "pixel", "color": "ffb020", "duration": 5, "countdown_lead_min": 10}
+        disabled_a = {**SHORT_DAYS_A, "enabled": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+                extras.save_events({**cfg, "active": False, "items": [disabled_a, dict(SHORT_DAYS_B)]})
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "events"},
+                        {"type": "clock", "duration": 6},
+                    ],
+                })
+                await main.playlist_start()
+                seen: set[str] = set()
+                switched_at = None
+                for _ in range(int(14.0 / 0.05)):
+                    await env.step(0.05)
+                    eid = str(extras.load_events().get("event_id") or "")
+                    if eid:
+                        seen.add(eid)
+                    if extras.load_playlist()["current"] == 1:
+                        switched_at = env.clock.t
+                        break
+                self.assertEqual(seen, {"sea_b"})
+                self.assertIsNotNone(switched_at)
+                self.assertFalse(any(d["name"] == "event_cont.gif" for d in env.bridge.displays))
+
+    async def test_all_events_disabled_events_step_skips_without_hang(self):
+        base_now = datetime(2026, 1, 1, 12, 0, 0)
+        cfg = {"font": "pixel", "color": "ffb020", "duration": 5, "countdown_lead_min": 10}
+        with tempfile.TemporaryDirectory() as tmp:
+            async with _PlaylistEnv(tmp, base_now, image_delay=0.15, gif_delay=0.25) as env:
+                extras.save_events({
+                    **cfg, "active": False,
+                    "items": [{**SHORT_DAYS_A, "enabled": False}, {**SHORT_DAYS_B, "enabled": False}],
+                })
+                extras.save_playlist({
+                    "active": False, "current": 0, "step_started_at": 0,
+                    "steps": [
+                        {"type": "events"},
+                        {"type": "clock", "duration": 6},
+                    ],
+                })
+                await main.playlist_start()
+                await env.drive(2.0)
+                self.assertEqual(extras.load_playlist()["current"], 1)
+                self.assertFalse(extras.load_events()["active"])
+                self.assertTrue(main._load_clock()["enabled"])
+
+    def test_legacy_events_duration_is_dropped_on_load_other_steps_keep_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            path = tmp_path / "playlist.json"
+            with mock.patch.object(extras, "DATA_DIR", tmp_path), \
+                    mock.patch.object(extras, "PLAYLIST_FILE", path):
+                extras.save_playlist({
+                    "active": False, "steps": [
+                        {"type": "events", "duration": 2},
+                        {"type": "clock", "duration": 7},
+                        {"type": "text", "text": "Hi", "duration": 4},
+                    ],
+                })
+                st = extras.load_playlist()
+                self.assertNotIn("duration", st["steps"][0])
+                self.assertEqual(st["steps"][1]["duration"], 7)
+                self.assertEqual(st["steps"][2]["duration"], 4)
+
+
+class PlaylistUiDurationVisibilityTest(unittest.TestCase):
+    def test_playlist_editor_hides_duration_only_for_events_step(self):
+        js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        i18n = (ROOT / "web" / "i18n.js").read_text(encoding="utf-8")
+        expected_snippet = (
+            "(st.type === 'events'\n"
+            "        ? '<span class=\"hint ex-auto-duration\">Событие проигрывается до конца</span>'\n"
+            "        : '<label class=\"ex-toggle\">Длительность <input type=\"number\""
+        )
+        self.assertIn(expected_snippet, js)
+        self.assertIn("if (f === 'duration') {\n      if (PL_UI.steps[i].type !== 'events')", js)
+        self.assertIn('"Событие проигрывается до конца": "Event plays to the end"', i18n)
+        # Every non-events type keeps its own duration input (same conditional covers all types).
+        for typ in ("clock", "text", "weather", "astro", "eco", "sensors", "finance", "scene", "preset", "pixels"):
+            self.assertNotEqual(typ, "events")
+
+
 class PlaylistBoundaryAndPriorityTest(unittest.IsolatedAsyncioTestCase):
     async def test_playlist_events_step_5s_finishes_scroll_and_5s_countdown_before_clock(self):
         base_now = datetime(2025, 12, 31, 18, 0, 0)
@@ -292,7 +536,7 @@ class PlaylistBoundaryAndPriorityTest(unittest.IsolatedAsyncioTestCase):
                     "active": False, "current": 0, "step_started_at": 0,
                     "steps": [
                         {"type": "clock", "duration": 30},
-                        {"type": "events", "duration": 5},
+                        {"type": "events"},
                     ],
                 })
                 await main.playlist_start()

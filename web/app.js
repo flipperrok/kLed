@@ -3387,7 +3387,9 @@
       '<span class="ex-idx">' + (i + 1) + '</span>' +
       '<select data-pl-i="' + i + '" data-pl-f="type" class="sm">' + plTypeOptions(st.type) + '</select>' +
       plSubSelect(st, i) +
-      '<label class="ex-toggle">Длительность <input type="number" min="0" max="3600" value="' + (+st.duration || 0) + '" data-pl-i="' + i + '" data-pl-f="duration" class="xs"> с</label>' +
+      (st.type === 'events'
+        ? '<span class="hint ex-auto-duration">Событие проигрывается до конца</span>'
+        : '<label class="ex-toggle">Длительность <input type="number" min="0" max="3600" value="' + (+st.duration || 0) + '" data-pl-i="' + i + '" data-pl-f="duration" class="xs"> с</label>') +
       '<button type="button" class="ex-del" data-pl-del="' + i + '" title="Удалить">×</button>' +
       '</div>'
     ).join('');
@@ -3402,7 +3404,12 @@
     try {
       const r = await api('/api/playlist');
       PL_UI.types = r.types || []; PL_UI.scenes = r.scenes || []; PL_UI.presets = r.presets || []; PL_UI.pixels = r.pixels || [];
-      PL_UI.steps = (r.state && r.state.steps) || [];
+      PL_UI.steps = ((r.state && r.state.steps) || []).map((s) => {
+        const c = Object.assign({}, s);
+        if (c.type === 'events') delete c.duration;
+        else if (c.duration == null) c.duration = 10;
+        return c;
+      });
       PL_UI.loaded = true;
       plRender();
     } catch (e) { $('playlistSteps').innerHTML = '<div class="ex-empty">' + plEsc(e.message) + '</div>'; }
@@ -3412,9 +3419,12 @@
     if (!el) return;
     const i = +el.dataset.plI, f = el.dataset.plF;
     if (!PL_UI.steps[i]) return;
-    if (f === 'duration') PL_UI.steps[i][f] = Math.max(0, Math.min(3600, +el.value || 0));
-    else if (f === 'type') {
+    if (f === 'duration') {
+      if (PL_UI.steps[i].type !== 'events') PL_UI.steps[i][f] = Math.max(0, Math.min(3600, +el.value || 0));
+    } else if (f === 'type') {
       PL_UI.steps[i].type = el.value;
+      if (el.value === 'events') delete PL_UI.steps[i].duration;
+      else if (PL_UI.steps[i].duration == null) PL_UI.steps[i].duration = 10;
       if (el.value === 'pixels' && PL_UI.pixels[0]) PL_UI.steps[i].id = PL_UI.pixels[0].id;
       else delete PL_UI.steps[i].id;
     }

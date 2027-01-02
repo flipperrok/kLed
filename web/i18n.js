@@ -499,6 +499,7 @@
   "Напоминаний пока нет": "No reminders yet",
   "Нет инструментов": "No instruments",
   "Плейлист пуст — добавьте шаг": "Playlist is empty — add a step",
+  "Событие проигрывается до конца": "Event plays to the end",
   "Событий пока нет — добавьте, например «Новый год» или «Отпуск»": "No events yet — add e.g. “New Year” or “Vacation”",
   "Анимация статуса": "Status animation",
   "Превью ": "Preview ",
