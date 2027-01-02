@@ -78,7 +78,7 @@
           <option value="en">EN</option>
           <option value="ru">RU</option>
         </select>
-        <span class="ver" id="verTag">v2.8.2 · Improv Wi-Fi</span>
+        <span class="ver" id="verTag">v2.9.0 · Improv Wi-Fi</span>
       </div>
     </div>
 
@@ -196,7 +196,7 @@
       catResp = await fetch('../web/firmware/catalog.json');
     }
     catalog = await catResp.json();
-    $('verTag').textContent = 'v' + (catalog.fw_version || '2.8.2') + ' · Improv Wi-Fi';
+    $('verTag').textContent = 'v' + (catalog.fw_version || '2.9.0') + ' · Improv Wi-Fi';
     applyLang();
 
     function setProg(txt, pct) {

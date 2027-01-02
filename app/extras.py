@@ -698,15 +698,19 @@ def _event_days_frames(event: dict, cfg: dict, days: int, target_today: bool = F
 def build_event_days_screen_media(event: dict, cfg: dict, days: int, target_today: bool = False,
                                   lang: str = "en", hold_tail: bool = True,
                                   include_sprite: bool = True) -> dict:
-    """GIF for one "N days" screen (used by the live rotation FSM)."""
+    """Media for one standalone "N days" screen (static PNG + RLE GIF or scrolling GIF)."""
     base_frames, base_delays, dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
+    scrolls = event_days_scrolls(event, cfg, days, target_today, lang)
     frames, delays, gif = _pack_timed_gif(base_frames, base_delays,
                                           hold_ms=EVENT_ROTATE_HOLD_MS if hold_tail else 0)
+    static_png = _encode_png(base_frames[0]) if (not scrolls and base_frames) else b""
     return {
         "gif": gif,
-        "sprite": _sprite_png(frames) if include_sprite else b"",
+        "png": static_png,
+        "scrolls": scrolls,
+        "sprite": _sprite_png([base_frames[0]] if not scrolls else frames) if include_sprite else b"",
         "frames": len(frames),
-        "interval_ms": EVENT_FRAME_MS,
+        "interval_ms": 0 if not scrolls else EVENT_COUNT_STEP_MS,
         "total_s": sum(delays) / 1000.0,
         "screen_s": dur,
         "days": days,
@@ -1118,9 +1122,42 @@ def render_event_title_frame(event: dict, cfg: dict) -> Image.Image:
     return im
 
 
+def render_event_title_prime_frame(event: dict, cfg: dict) -> Image.Image:
+    """Readable 64x16 prime frame for cold BLE GIF uploads: centered when <= 64 px,
+    left-aligned at x=1 (first letters immediately visible instead of a 3 s black screen)
+    when wider than the panel."""
+    accent = _rgb(event.get("color") or cfg.get("color"), AMBER)
+    title = event.get("name") or ""
+    mask = event_title_mask(cfg, title)
+    im = Image.new("RGB", (W, H), BLACK)
+    x = (W - mask.width) // 2 if mask.width <= W else 1
+    kfonts.paste_strip(im, mask, x, accent, y=EVENT_TEXT_Y)
+    return im
+
+
 def _event_title_frames(event: dict, cfg: dict, title_s: float) -> list[Image.Image]:
     frames, _delays, _dur = _event_title_timed_frames(event, cfg)
     return frames
+
+
+def _expand_timed_for_sprite(
+    frames: list[Image.Image],
+    delays_ms: list[int],
+    max_sprite_frames: int = 360,
+) -> tuple[list[Image.Image], int]:
+    """Expand variable-delay GIF frames onto a uniform canvas interval for /api/panel/live/sprite."""
+    if not frames:
+        return [Image.new("RGB", (W, H), BLACK)], EVENT_FRAME_MS
+    total_ms = max(EVENT_COUNT_STEP_MS, sum(max(20, int(d)) for d in delays_ms))
+    has_fast = any(int(d) < 80 for d in delays_ms)
+    step_ms = EVENT_COUNT_STEP_MS if (has_fast and total_ms // EVENT_COUNT_STEP_MS <= max_sprite_frames) else EVENT_FRAME_MS
+    if total_ms // step_ms > max_sprite_frames:
+        step_ms = max(100, int(math.ceil(total_ms / float(max_sprite_frames) / 50.0)) * 50)
+    out: list[Image.Image] = []
+    for fr, d in zip(frames, delays_ms):
+        reps = max(1, int(round(max(20, int(d)) / float(step_ms))))
+        out.extend([fr] * reps)
+    return out, step_ms
 
 
 def _encode_segmented_timed_gif(
@@ -1128,8 +1165,9 @@ def _encode_segmented_timed_gif(
     hold_ms: int = 0,
     max_bytes: int = 25500,
 ) -> tuple[list[Image.Image], list[int], bytes]:
-    """Encode multi-screen preview GIFs while subsampling each screen independently so every
-    scrolling title/term preserves its final full-exit blank frame before the next screen."""
+    """Encode multi-screen GIFs while RLE-merging static holds (<= 30,000 ms/frame for AC6951C
+    int16_t timer safety) and subsampling each scrolling screen independently so every scrolling
+    title/term preserves its final full-exit blank frame before the next screen."""
     active_segs = [(fs, ds) for fs, ds in segments if fs]
     if not active_segs:
         blank = Image.new("RGB", (W, H), BLACK)
@@ -1142,6 +1180,7 @@ def _encode_segmented_timed_gif(
             # Keep 1 Hz per-second countdown ticks untouched unless extreme downsampling is needed.
             seg_stride = 1 if (stride < 8 and all(d >= 1000 for d in seg_d)) else stride
             sf, sd = _subsample_timed(seg_f, seg_d, seg_stride)
+            sf, sd = _merge_identical_timed(sf, sd)
             frames.extend(sf)
             delays.extend(sd)
         if hold_ms > 0:
@@ -1153,6 +1192,61 @@ def _encode_segmented_timed_gif(
                 return last_out
     assert last_out is not None
     return last_out
+
+
+def build_event_full_days_media(
+    event: dict,
+    cfg: dict,
+    days: int,
+    target_today: bool = False,
+    lang: str = "en",
+    hold_tail: bool = True,
+    include_sprite: bool = True,
+) -> dict:
+    """Single compiled GIF for a >=24h / past event: `Title -> Icon & N days` in one <= 25.5 KB
+    file so AC6951C transitions from title to days in hardware at 0.000 s (zero mid-event BLE
+    upload, zero frozen empty icon, zero 100 ms SHOW_GIF black flash)."""
+    ru = normalize_lang(lang) == "ru"
+    title_frames, title_delays, title_dur = _event_title_timed_frames(event, cfg)
+    day_frames, day_delays, day_dur = _event_days_timed_frames(event, cfg, days, target_today, lang)
+    enc_frames, enc_delays, gif = _encode_segmented_timed_gif(
+        [(title_frames, title_delays), (day_frames, day_delays)],
+        hold_ms=EVENT_ROTATE_HOLD_MS if hold_tail else 0,
+    )
+    title_scrolls = event_title_mask(cfg, event.get("name") or "").width > W
+    days_scrolls = event_days_scrolls(event, cfg, days, target_today, lang)
+    prime_png = _encode_png(render_event_title_prime_frame(event, cfg)) if title_scrolls else b""
+    if include_sprite:
+        sp_frames, sp_iv = _expand_timed_for_sprite(enc_frames, enc_delays)
+        sprite = _sprite_png(sp_frames)
+        sp_n = len(sp_frames)
+    else:
+        sprite = b""
+        sp_n = len(enc_frames)
+        sp_iv = EVENT_FRAME_MS
+    if ru:
+        day_label = "прошло" if days < 0 else plural_days(days, "ru")
+        ev_label = f"событие «{event.get('name') or ''}» · {day_label}"
+    else:
+        day_label = "passed" if days < 0 else plural_days(days, "en")
+        ev_label = f"event “{event.get('name') or ''}” · {day_label}"
+    return {
+        "gif": gif,
+        "prime_png": prime_png,
+        "sprite": sprite,
+        "sprite_frames": sp_n,
+        "sprite_interval_ms": sp_iv,
+        "frames": len(enc_frames),
+        "interval_ms": EVENT_FRAME_MS,
+        "total_s": sum(enc_delays) / 1000.0,
+        "screen_s": float(title_dur) + float(day_dur),
+        "title_s": float(title_dur),
+        "days_s": float(day_dur),
+        "days": int(days),
+        "title_scrolls": title_scrolls,
+        "days_scrolls": days_scrolls,
+        "label": ev_label,
+    }
 
 
 def build_event_media(event: dict, cfg: dict, now: Optional[datetime] = None, multi: bool = False, lang: str = "en") -> dict:

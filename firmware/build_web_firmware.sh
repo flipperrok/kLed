@@ -4,7 +4,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PIO="${SCRIPT_DIR}/.venv/bin/pio"
+if [[ -x "${SCRIPT_DIR}/.venv/bin/pio" ]]; then
+  PIO="${SCRIPT_DIR}/.venv/bin/pio"
+elif [[ -x "${HOME}/.platformio/penv/bin/pio" ]]; then
+  PIO="${HOME}/.platformio/penv/bin/pio"
+else
+  PIO="pio"
+fi
 GW_DIR="${SCRIPT_DIR}/kled_gateway"
 OUT_DIR="${SCRIPT_DIR}/../web/firmware"
 
@@ -18,7 +24,7 @@ ENVS=(
   "esp32-oled"
 )
 
-echo "Building clean public firmware v2.8.2 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h & host paths excluded)..."
+echo "Building clean public firmware v2.9.0 (KLED_CLEAN_PUBLIC_BUILD=1, secrets.h & host paths excluded)..."
 cd "${GW_DIR}"
 PLATFORMIO_BUILD_FLAGS="-DKLED_CLEAN_PUBLIC_BUILD=1 -ffile-prefix-map=${HOME}=/home/builder -ffile-prefix-map=/${HOME}=/home/builder" "${PIO}" run \
   -e lilygo-t3s3-epaper \
@@ -29,8 +35,13 @@ PLATFORMIO_BUILD_FLAGS="-DKLED_CLEAN_PUBLIC_BUILD=1 -ffile-prefix-map=${HOME}=/h
 
 for env_name in "${ENVS[@]}"; do
   fbin="${GW_DIR}/.pio/build/${env_name}/firmware.factory.bin"
+  obin="${GW_DIR}/.pio/build/${env_name}/firmware.bin"
   if [[ ! -f "${fbin}" ]]; then
     echo "ERROR: missing ${fbin}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${obin}" ]]; then
+    echo "ERROR: missing ${obin}" >&2
     exit 1
   fi
   gzip -9 -c "${fbin}" > "${OUT_DIR}/${env_name}.factory.bin.gz"
@@ -38,7 +49,7 @@ done
 
 cat > "${OUT_DIR}/catalog.json" <<'JSON'
 {
-  "fw_version": "2.8.2",
+  "fw_version": "2.9.0",
   "improv": true,
   "boards": [
     {

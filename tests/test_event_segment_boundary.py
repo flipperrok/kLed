@@ -171,7 +171,7 @@ class AC6951CHardwareReproTest(unittest.IsolatedAsyncioTestCase):
                 )
 
                 await _drive(sc, target + 186.0)
-                self.assertIn((1, "title"), [h["state"] for h in sc.history])
+                self.assertIn((1, "days"), [h["state"] for h in sc.history])
                 self.assertEqual(sc.bridge.frozen_early, [])
 
 

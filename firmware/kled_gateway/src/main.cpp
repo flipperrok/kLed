@@ -26,7 +26,11 @@
 #if defined(CONFIG_BLUEDROID_ENABLED)
 #include <esp_gap_ble_api.h>
 #endif
+#if defined(CONFIG_BT_NIMBLE_ENABLED) && defined(CONFIG_BT_NIMBLE_LL_CFG_FEAT_LE_2M_PHY)
+#include <host/ble_gap.h>
+#endif
 #include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
 #include <time.h>
 #include <math.h>
 #include <algorithm>
@@ -94,18 +98,19 @@
 #define KLED_STATUS_LED_PIN -1
 #endif
 
-#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+// Pin background display refresh to Core 0 at idle priority so E-Paper / OLED drawing
+// never competes with Arduino's loopTask (WebServer + BLE upload loop) on Core 1.
 #define KLED_BG_TASK_CORE 0
-#else
-#define KLED_BG_TASK_CORE 1
-#endif
+#define KLED_BG_TASK_PRIO 0
 
-#define FW_VERSION "2.8.2"
+#define FW_VERSION "2.9.0"
 #define BLE_CMD_SHAKE_FIRST 0x00
 #define BLE_CMD_SHAKE_SECOND 0x01
 #define BLE_CMD_SEND_TIME 0x01
 #define BLE_CMD_SEND_FILE 0x07
+#define BLE_CMD_DELETE_FILE 0x08
 #define BLE_CMD_SHOW_IMG 0x0B
+#define BLE_CMD_SHOW_GIF 0x0C
 #define BLE_CMD_READ_PROPERTY 0x10
 #define BLE_CMD_SWITCH_LIGHT 0x11
 #define BLE_CMD_SEND_BRIGHTNESS 0x13
@@ -177,6 +182,13 @@ volatile bool bleLinkLost = false;
 volatile bool bleIntentionalClose = false;
 static volatile int g_liveBleRssi = 0;
 static volatile uint32_t g_liveBleRssiSeq = 0;
+static volatile uint32_t g_lastBleActivityMs = 0;
+static volatile bool g_showMediaInFlight = false;
+static uint8_t g_currentPhyMode = 1;  // 1 = 1M PHY, 2 = 2M PHY
+
+static inline void markBleActivity() {
+  g_lastBleActivityMs = millis();
+}
 
 uint64_t epochUnixMs = 0;
 uint32_t epochSetAt = 0;
@@ -445,7 +457,163 @@ static void buildStatus(JsonDocument &d) {
   asl["days_mask"] = sleepCfg.daysMask;
   asl["dim_min"] = sleepCfg.dimMin;
   d["heap"] = ESP.getFreeHeap();
+  d["psram_free"] = (uint32_t)ESP.getFreePsram();
+  d["psram_size"] = (uint32_t)ESP.getPsramSize();
+  d["fast_media"] = true;
   d["uptime"] = (uint32_t)(millis() / 1000);
+}
+
+// ---------------- SHA-256 L1 panel-slot table & L2 PSRAM media cache ---
+
+static void sha256Hex(const uint8_t *data, size_t len, char outHex[65]) {
+  uint8_t digest[32];
+  mbedtls_sha256(data ? data : (const uint8_t *)"", len, digest, 0);
+  static const char kHex[] = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) {
+    outHex[i * 2] = kHex[(digest[i] >> 4) & 0x0F];
+    outHex[i * 2 + 1] = kHex[digest[i] & 0x0F];
+  }
+  outHex[64] = 0;
+}
+
+struct L1PanelSlot {
+  char name[16] = {0};
+  char sha[65] = {0};
+};
+static const int kL1MaxSlots = 20;
+static L1PanelSlot g_l1Slots[kL1MaxSlots];
+
+static void l1ClearAll() {
+  for (int i = 0; i < kL1MaxSlots; i++) {
+    g_l1Slots[i].name[0] = 0;
+    g_l1Slots[i].sha[0] = 0;
+  }
+}
+
+static void l1Evict(const char *name) {
+  if (!name || !name[0]) return;
+  for (int i = 0; i < kL1MaxSlots; i++) {
+    if (strcmp(g_l1Slots[i].name, name) == 0) {
+      g_l1Slots[i].name[0] = 0;
+      g_l1Slots[i].sha[0] = 0;
+    }
+  }
+}
+
+static bool l1Matches(const char *name, const char *shaHex) {
+  if (!name || !name[0] || !shaHex || strlen(shaHex) != 64) return false;
+  for (int i = 0; i < kL1MaxSlots; i++) {
+    if (strcmp(g_l1Slots[i].name, name) == 0) {
+      return strcasecmp(g_l1Slots[i].sha, shaHex) == 0;
+    }
+  }
+  return false;
+}
+
+static void l1Record(const char *name, const char *shaHex) {
+  if (!name || !name[0] || !shaHex || strlen(shaHex) != 64) return;
+  int emptyIdx = -1;
+  for (int i = 0; i < kL1MaxSlots; i++) {
+    if (strcmp(g_l1Slots[i].name, name) == 0) {
+      strlcpy(g_l1Slots[i].sha, shaHex, sizeof(g_l1Slots[i].sha));
+      return;
+    }
+    if (emptyIdx < 0 && g_l1Slots[i].name[0] == 0) emptyIdx = i;
+  }
+  int slot = (emptyIdx >= 0) ? emptyIdx : 0;
+  strlcpy(g_l1Slots[slot].name, name, sizeof(g_l1Slots[slot].name));
+  strlcpy(g_l1Slots[slot].sha, shaHex, sizeof(g_l1Slots[slot].sha));
+}
+
+struct L2MediaEntry {
+  bool used = false;
+  char sha[65] = {0};
+  uint8_t *data = nullptr;
+  size_t len = 0;
+  uint32_t lru = 0;
+};
+static const int kL2MaxEntries = 28;
+static const size_t kL2MaxTotalBytes = 640 * 1024;
+static L2MediaEntry g_l2Cache[kL2MaxEntries];
+static size_t g_l2TotalBytes = 0;
+static uint32_t g_l2Clock = 0;
+
+static void l2ClearAll() {
+  for (int i = 0; i < kL2MaxEntries; i++) {
+    if (g_l2Cache[i].data) {
+      free(g_l2Cache[i].data);
+      g_l2Cache[i].data = nullptr;
+    }
+    g_l2Cache[i].used = false;
+    g_l2Cache[i].sha[0] = 0;
+    g_l2Cache[i].len = 0;
+    g_l2Cache[i].lru = 0;
+  }
+  g_l2TotalBytes = 0;
+}
+
+static const L2MediaEntry *l2Find(const char *shaHex) {
+  if (!shaHex || strlen(shaHex) != 64) return nullptr;
+  for (int i = 0; i < kL2MaxEntries; i++) {
+    if (g_l2Cache[i].used && g_l2Cache[i].data && strcasecmp(g_l2Cache[i].sha, shaHex) == 0) {
+      g_l2Cache[i].lru = ++g_l2Clock;
+      return &g_l2Cache[i];
+    }
+  }
+  return nullptr;
+}
+
+static void l2Store(const char *shaHex, const uint8_t *bytes, size_t len) {
+  if (!psramFound() || !shaHex || strlen(shaHex) != 64 || !bytes || len == 0 || len > 32768) return;
+  for (int i = 0; i < kL2MaxEntries; i++) {
+    if (g_l2Cache[i].used && strcasecmp(g_l2Cache[i].sha, shaHex) == 0) {
+      g_l2Cache[i].lru = ++g_l2Clock;
+      return;
+    }
+  }
+  auto countUsed = []() {
+    int c = 0;
+    for (int i = 0; i < kL2MaxEntries; i++) if (g_l2Cache[i].used) c++;
+    return c;
+  };
+  while ((g_l2TotalBytes + len > kL2MaxTotalBytes || countUsed() >= kL2MaxEntries || ESP.getFreePsram() < len + 196608U) && countUsed() > 0) {
+    int victim = -1;
+    uint32_t bestLru = 0xFFFFFFFFU;
+    for (int i = 0; i < kL2MaxEntries; i++) {
+      if (g_l2Cache[i].used && g_l2Cache[i].lru <= bestLru) {
+        bestLru = g_l2Cache[i].lru;
+        victim = i;
+      }
+    }
+    if (victim < 0) break;
+    if (g_l2Cache[victim].data) free(g_l2Cache[victim].data);
+    g_l2TotalBytes = (g_l2TotalBytes >= g_l2Cache[victim].len) ? (g_l2TotalBytes - g_l2Cache[victim].len) : 0;
+    g_l2Cache[victim].data = nullptr;
+    g_l2Cache[victim].used = false;
+    g_l2Cache[victim].sha[0] = 0;
+    g_l2Cache[victim].len = 0;
+  }
+  if (ESP.getFreePsram() < len + 131072U) return;
+  uint8_t *buf = (uint8_t *)ps_malloc(len);
+  if (!buf) return;  // strictly PSRAM only; never consume internal DRAM for L2 cache
+  int slot = -1;
+  for (int i = 0; i < kL2MaxEntries; i++) {
+    if (!g_l2Cache[i].used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    free(buf);
+    return;
+  }
+  memcpy(buf, bytes, len);
+  g_l2Cache[slot].used = true;
+  strlcpy(g_l2Cache[slot].sha, shaHex, sizeof(g_l2Cache[slot].sha));
+  g_l2Cache[slot].data = buf;
+  g_l2Cache[slot].len = len;
+  g_l2Cache[slot].lru = ++g_l2Clock;
+  g_l2TotalBytes += len;
 }
 
 // -------------------------------------------------- NVS persistence helpers ---
@@ -702,25 +870,50 @@ static void clearBleQueues() {
 
 static bool bleWriteData(const uint8_t *data, size_t len) {
   if (!bleReady || !writeChar) return false;
+  markBleActivity();
   size_t step = bleMtu > 3 ? (size_t)(bleMtu - 3) : 20;
   if (step > 509) step = 509;
   for (size_t i = 0; i < len; i += step) {
     size_t n = min(step, len - i);
-    uint8_t tmp[512];
-    memcpy(tmp, data + i, n);
     bool ok = false;
-    for (int attempt = 0; attempt < 120 && bleReady; attempt++) {
-      if (writeChar->writeValue(tmp, n, !writeNoResponse)) {
+    for (int attempt = 0; attempt < 150 && bleReady; attempt++) {
+      if (writeChar->writeValue((uint8_t *)(data + i), n, !writeNoResponse)) {
         ok = true;
         break;
       }
-      delay(4);
+      delay(2);
       if ((attempt & 7) == 0) yield();
     }
     if (!ok) return false;
-    if (writeNoResponse) delay(2);
   }
+  markBleActivity();
   return true;
+}
+
+static void maybeUpdateBlePhy(int rssi) {
+#if defined(CONFIG_BT_NIMBLE_ENABLED) && defined(CONFIG_BT_NIMBLE_LL_CFG_FEAT_LE_2M_PHY)
+  if (!bleReady || !bleClient || !bleClient->isConnected() || rssi >= 0) return;
+  uint16_t connHandle = bleClient->getConnId();
+  if (rssi >= -78 && g_currentPhyMode != 2) {
+    if (ble_gap_set_prefered_le_phy(
+            connHandle,
+            BLE_GAP_LE_PHY_2M_MASK | BLE_GAP_LE_PHY_1M_MASK,
+            BLE_GAP_LE_PHY_2M_MASK | BLE_GAP_LE_PHY_1M_MASK,
+            BLE_GAP_LE_PHY_CODED_ANY) == 0) {
+      g_currentPhyMode = 2;
+    }
+  } else if (rssi <= -82 && g_currentPhyMode != 1) {
+    if (ble_gap_set_prefered_le_phy(
+            connHandle,
+            BLE_GAP_LE_PHY_1M_MASK,
+            BLE_GAP_LE_PHY_1M_MASK,
+            BLE_GAP_LE_PHY_CODED_ANY) == 0) {
+      g_currentPhyMode = 1;
+    }
+  }
+#else
+  (void)rssi;
+#endif
 }
 
 #if defined(CONFIG_BLUEDROID_ENABLED)
@@ -745,6 +938,7 @@ static void requestBleRssiSample() {
   if (r < 0) {
     g_liveBleRssi = r;
     g_liveBleRssiSeq = g_liveBleRssiSeq + 1;
+    maybeUpdateBlePhy(r);
   }
 #endif
 }
@@ -754,6 +948,8 @@ static void closeBle(bool notifyHost) {
   bleReady = false;
   bleHandshaken = false;
   g_liveBleRssi = 0;
+  g_currentPhyMode = 1;
+  l1ClearAll();
   if (bleClient) {
     if (bleClient->isConnected()) bleClient->disconnect();
     delay(60);
@@ -956,15 +1152,15 @@ static bool connectBleRaw(const char *addrStr, const char *svcUuid, const char *
     if (errOut) *errOut = "BLE connect failed";
     return false;
   }
-  bleClient->updateConnParams(12, 24, 0, 1200);
-  bleMtu = bleClient->getMTU();
-  if (bleMtu < 23) bleMtu = 23;
+  bleClient->updateConnParams(6, 10, 0, 1200);
   BLERemoteService *svc = bleClient->getService(svcUuid);
   if (!svc) {
     if (errOut) *errOut = "service not found";
     closeBle(false);
     return false;
   }
+  bleMtu = bleClient->getMTU();
+  if (bleMtu < 23) bleMtu = 23;
   writeChar = svc->getCharacteristic(writeUuid);
   notifyChar = svc->getCharacteristic(notifyUuid);
   if (!writeChar || !notifyChar) {
@@ -975,10 +1171,13 @@ static bool connectBleRaw(const char *addrStr, const char *svcUuid, const char *
   writeNoResponse = writeChar->canWriteNoResponse();
   notifyChar->registerForNotify(onNotify, true, true);
   clearBleQueues();
+  l1ClearAll();
+  g_currentPhyMode = 1;
   bleLinkLost = false;
   bleReady = true;
   bleHandshaken = false;
   bleAddr = a;
+  markBleActivity();
   requestBleRssiSample();
   sendEventBle(true);
   return true;
@@ -1013,9 +1212,17 @@ static void opWrite(int id, const char *b64, size_t b64len) {
     replyError(id, "bad base64", "device");
     return;
   }
-  // Notice when kLed completes CCHIP handshake step 2
+  // Notice when kLed completes CCHIP handshake step 2 or deletes a file slot
   if (n >= 5 && buf[0] == 0xA0 && buf[1] == BLE_CMD_SHAKE_SECOND) {
     bleHandshaken = true;
+  } else if (n >= 6 && buf[0] == 0xA0 && buf[1] == BLE_CMD_DELETE_FILE) {
+    uint8_t nlen = buf[3];
+    if (nlen > 0 && nlen < 16 && (size_t)(4 + nlen + 2) <= n) {
+      char delName[16] = {0};
+      memcpy(delName, buf + 4, nlen);
+      delName[nlen] = 0;
+      l1Evict(delName);
+    }
   }
   bool ok = bleWriteData(buf, n);
   free(buf);
@@ -1094,13 +1301,25 @@ static void replyUpload(int id, const std::vector<uint8_t> &payload) {
   sendJson(res);
 }
 
-// Core file uploader used by both HTTP RPC (id >= 0) and autonomous alarm mode (silent = true).
+// Core file uploader used by HTTP RPC, binary /panel/show_media, L2 PSRAM cache, and autonomous alarm mode.
 static bool uploadFileCore(int id, const char *name, uint8_t *data, size_t dlen, uint16_t mtu, bool silent) {
   if (!bleReady) {
     if (!silent) replyError(id, "panel not connected", "ble");
     free(data);
     return false;
   }
+  markBleActivity();
+  char fileSha[65] = {0};
+  sha256Hex(data, dlen, fileSha);
+  l2Store(fileSha, data, dlen);
+  if (l1Matches(name, fileSha)) {
+    free(data);
+    std::vector<uint8_t> okPl(1, 1);
+    if (!silent) replyUpload(id, okPl);
+    return true;
+  }
+  l1Evict(name);
+
   size_t nlen = strlen(name);
   size_t plen = 1 + nlen + dlen;
   size_t writeSplit = (size_t)(mtu > 3 ? mtu - 3 : 20);
@@ -1129,61 +1348,65 @@ static bool uploadFileCore(int id, const char *name, uint8_t *data, size_t dlen,
       }
       if (r.size() >= 5 && r[0] == 0xA1 && r[1] == BLE_CMD_SEND_FILE) {
         std::vector<uint8_t> pl(r.begin() + 3, r.end() - 2);
+        bool ok = !pl.empty() && pl[0] == 1;
+        if (ok) l1Record(name, fileSha);
         if (!silent) replyUpload(id, pl);
-        return !pl.empty() && pl[0] == 1;
+        return ok;
       }
     }
     if (!silent) replyError(id, "upload reply timeout", "timeout");
     return false;
   }
 
+  // Zero-copy A2 packet assembly directly onto a stack buffer (saves ~43 KB DRAM per 20 KB GIF).
   size_t chunk = writeSplit - 11;
   if (chunk < 8) chunk = 8;
-  std::vector<uint8_t> stream;
-  stream.reserve(5 + plen);
-  stream.push_back(BLE_CMD_SEND_FILE);
+  uint8_t streamHdr[24];
   uint32_t len32 = (uint32_t)plen;
-  for (int i = 0; i < 4; i++) stream.push_back((len32 >> (8 * i)) & 0xFF);
-  stream.push_back((uint8_t)nlen);
-  stream.insert(stream.end(), name, name + nlen);
-  stream.insert(stream.end(), data, data + dlen);
-  free(data);
-
-  size_t total = (stream.size() + chunk - 1) / chunk;
-  uint16_t session = (uint16_t)(millis() % 500);
-  std::vector<std::vector<uint8_t>> packets;
-  packets.reserve(total);
-  for (size_t i = 0; i < total; i++) {
-    size_t off = i * chunk;
-    size_t n = min(chunk, stream.size() - off);
-    std::vector<uint8_t> pkt;
-    pkt.reserve(11 + n + 2);
-    pkt.push_back(0xA2);
-    pkt.push_back(session & 0xFF);
-    pkt.push_back(session >> 8);
-    pkt.push_back(total & 0xFF);
-    pkt.push_back((total >> 8) & 0xFF);
-    pkt.push_back((i + 1) & 0xFF);
-    pkt.push_back(((i + 1) >> 8) & 0xFF);
-    pkt.push_back(n & 0xFF);
-    pkt.push_back((n >> 8) & 0xFF);
-    pkt.insert(pkt.end(), stream.begin() + off, stream.begin() + off + n);
-    uint16_t crc = crc16Modbus(stream.data() + off, n);
-    pkt.push_back(crc & 0xFF);
-    pkt.push_back(crc >> 8);
-    packets.push_back(std::move(pkt));
+  streamHdr[0] = BLE_CMD_SEND_FILE;
+  for (int i = 0; i < 4; i++) streamHdr[1 + i] = (uint8_t)((len32 >> (8 * i)) & 0xFF);
+  streamHdr[5] = (uint8_t)nlen;
+  size_t hdrPrefixLen = 6 + nlen;
+  if (nlen <= sizeof(streamHdr) - 6) {
+    memcpy(streamHdr + 6, name, nlen);
   }
+  size_t streamSize = 5 + plen;
+  size_t total = (streamSize + chunk - 1) / chunk;
+  uint16_t session = (uint16_t)(millis() % 500);
+
+  auto fillSlice = [&](size_t off, size_t n, uint8_t *dst) {
+    size_t pos = 0;
+    while (pos < n) {
+      size_t cur = off + pos;
+      if (cur < 6) {
+        dst[pos++] = streamHdr[cur];
+      } else if (cur < hdrPrefixLen) {
+        dst[pos++] = (uint8_t)name[cur - 6];
+      } else {
+        size_t dOff = cur - hdrPrefixLen;
+        size_t rem = min(n - pos, dlen - dOff);
+        memcpy(dst + pos, data + dOff, rem);
+        pos += rem;
+      }
+    }
+  };
 
   size_t idx = 0;
   bool haveFinal = false;
   std::vector<uint8_t> finalPayload;
   uint32_t start = millis();
   const uint32_t kDeadline = 10000;
+  // Adaptive burst window: 6 packets / 20 ms on clean signal, auto-fallback to 4 packets / 30 ms on weak RSSI or A4 resend.
+  size_t window = (g_liveBleRssi < 0 && g_liveBleRssi < -82) ? 4 : 6;
+  uint32_t burstDelayMs = (window >= 6) ? 20 : 30;
+  uint8_t pkt[520];
 
   auto processPacket = [&](std::vector<uint8_t> &r) {
     if (r.empty()) return;
     if (r[0] == 0xA4 && r.size() >= 12 && r[9] == 1) {
       uint16_t ridx = (uint16_t)r[10] | ((uint16_t)r[11] << 8);
+      window = 4;
+      burstDelayMs = 30;
       if (ridx > 0 && (size_t)ridx <= total) {
         idx = (size_t)ridx - 1;
       }
@@ -1195,15 +1418,31 @@ static bool uploadFileCore(int id, const char *name, uint8_t *data, size_t dlen,
 
   while (!haveFinal && (uint32_t)(millis() - start) < kDeadline && bleReady) {
     while (idx < total && !haveFinal && (uint32_t)(millis() - start) < kDeadline) {
-      size_t end = min(idx + 4, total);
+      size_t end = min(idx + window, total);
       for (size_t j = idx; j < end; j++) {
-        if (!bleWriteData(packets[j].data(), packets[j].size())) {
+        size_t off = j * chunk;
+        size_t n = min(chunk, streamSize - off);
+        pkt[0] = 0xA2;
+        pkt[1] = (uint8_t)(session & 0xFF);
+        pkt[2] = (uint8_t)(session >> 8);
+        pkt[3] = (uint8_t)(total & 0xFF);
+        pkt[4] = (uint8_t)((total >> 8) & 0xFF);
+        pkt[5] = (uint8_t)((j + 1) & 0xFF);
+        pkt[6] = (uint8_t)(((j + 1) >> 8) & 0xFF);
+        pkt[7] = (uint8_t)(n & 0xFF);
+        pkt[8] = (uint8_t)((n >> 8) & 0xFF);
+        fillSlice(off, n, pkt + 9);
+        uint16_t crc = crc16Modbus(pkt + 9, n);
+        pkt[9 + n] = (uint8_t)(crc & 0xFF);
+        pkt[10 + n] = (uint8_t)(crc >> 8);
+        if (!bleWriteData(pkt, 11 + n)) {
+          free(data);
           if (!silent) replyError(id, "BLE write failed", bleReady ? "ble-write" : "ble");
           return false;
         }
       }
       idx = end;
-      if (idx < total) delay(30);
+      if (idx < total) delay(burstDelayMs);
       serviceBle();
       while (!rxQueue.empty() && !haveFinal) {
         auto r = std::move(rxQueue.front());
@@ -1225,6 +1464,8 @@ static bool uploadFileCore(int id, const char *name, uint8_t *data, size_t dlen,
     }
     if (!bleReady) break;
   }
+  free(data);
+  markBleActivity();
   if (!haveFinal) {
     if (!silent) {
       bool lost = !bleReady;
@@ -1232,8 +1473,10 @@ static bool uploadFileCore(int id, const char *name, uint8_t *data, size_t dlen,
     }
     return false;
   }
+  bool ok = !finalPayload.empty() && finalPayload[0] == 1;
+  if (ok) l1Record(name, fileSha);
   if (!silent) replyUpload(id, finalPayload);
-  return !finalPayload.empty() && finalPayload[0] == 1;
+  return ok;
 }
 
 static bool opUpload(int id, const char *name, uint8_t *data, size_t dlen, uint16_t mtu, int packV2) {
@@ -1265,7 +1508,7 @@ static void opSendCmd(int id, int cmd, const char *b64, size_t b64len, uint16_t 
       replyError(id, "BLE write failed", "ble");
       return;
     }
-    delay(30);
+    delay(2);
     serviceBle();
     replyOk(id);
     return;
@@ -1471,6 +1714,166 @@ static void opUploadSmall(int id, const char *name, const char *b64, size_t b64l
     res["shown_ack"] = acked;
     sendJson(res);
   }
+}
+
+static size_t buildShowImgPayload(const char *name, uint8_t out[36]) {
+  size_t nlen = name ? strlen(name) : 0;
+  if (nlen == 0 || nlen > 24) return 0;
+  out[0] = 0x01;
+  out[1] = (uint8_t)nlen;
+  memcpy(out + 2, name, nlen);
+  const uint8_t tail[7] = {0x02, 0x01, 0x00, 0x03, 0x02, 0x00, 0x00};
+  memcpy(out + 2 + nlen, tail, 7);
+  return 2 + nlen + 7;
+}
+
+static size_t buildShowGifPayload(const char *name, int speed, uint8_t out[36]) {
+  size_t nlen = name ? strlen(name) : 0;
+  if (nlen == 0 || nlen > 24) return 0;
+  int eff = max(0, 1050 - max(0, min(1050, speed)));
+  out[0] = 0x01;
+  out[1] = (uint8_t)nlen;
+  memcpy(out + 2, name, nlen);
+  out[2 + nlen] = 0x03;
+  out[3 + nlen] = 0x02;
+  out[4 + nlen] = (uint8_t)(eff & 0xFF);
+  out[5 + nlen] = (uint8_t)((eff >> 8) & 0xFF);
+  return 6 + nlen;
+}
+
+static bool sendPanelCmdAcked(uint8_t cmd, const uint8_t *pl, size_t plen, uint32_t waitMs = 160) {
+  if (!bleReady || !pl || plen == 0) return false;
+  auto f = makeFrame(cmd, pl, plen);
+  bool acked = false;
+  for (int attempt = 0; attempt < 2 && !acked && bleReady; attempt++) {
+    if (!bleWriteData(f.data(), f.size())) return false;
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < waitMs && bleReady) {
+      serviceBle();
+      while (!rxQueue.empty()) {
+        auto pkt = std::move(rxQueue.front());
+        rxQueue.pop_front();
+        if (pkt.size() >= 4 && pkt[0] == 0xA1 && pkt[1] == cmd) {
+          acked = true;
+          break;
+        }
+      }
+      if (acked) break;
+      delay(2);
+    }
+  }
+  return acked;
+}
+
+static void opShowCached(int id, const char *name, const char *primeName, int speed) {
+  if (!bleReady) {
+    replyError(id, "panel not connected", "ble");
+    return;
+  }
+  markBleActivity();
+  bool primed = false;
+  if (primeName && primeName[0]) {
+    uint8_t pPl[36];
+    size_t pLen = buildShowImgPayload(primeName, pPl);
+    if (pLen == 0) {
+      replyError(id, "bad prime_name", "device");
+      return;
+    }
+    sendPanelCmdAcked(BLE_CMD_SHOW_IMG, pPl, pLen, 150);
+    if (!bleReady) {
+      replyError(id, "BLE link lost", "ble");
+      return;
+    }
+    delay(15);
+    primed = true;
+  }
+  uint8_t gPl[36];
+  size_t gLen = buildShowGifPayload(name, speed, gPl);
+  if (gLen == 0) {
+    replyError(id, "bad slot name", "device");
+    return;
+  }
+  bool acked = sendPanelCmdAcked(BLE_CMD_SHOW_GIF, gPl, gLen, 180);
+  if (!bleReady) {
+    replyError(id, "BLE link lost", "ble");
+    return;
+  }
+  JsonDocument res;
+  res["id"] = id;
+  res["ok"] = true;
+  res["primed"] = primed;
+  res["acked"] = acked;
+  sendJson(res);
+}
+
+static void opShowByHash(int id, const char *name, const char *shaHex, int speed, uint16_t mtu,
+                         const char *primeName, const char *primeShaHex) {
+  if (!bleReady) {
+    replyError(id, "panel not connected", "ble");
+    return;
+  }
+  if (!name || !name[0] || !shaHex || strlen(shaHex) != 64) {
+    replyError(id, "bad sha256 parameters", "device");
+    return;
+  }
+  markBleActivity();
+  bool needGifUpload = !l1Matches(name, shaHex);
+  const L2MediaEntry *gifEntry = nullptr;
+  if (needGifUpload) {
+    gifEntry = l2Find(shaHex);
+    if (!gifEntry) {
+      replyError(id, "gif not in PSRAM cache", "cache-miss");
+      return;
+    }
+  }
+  bool hasPrime = (primeName && primeName[0]);
+  bool needPrimeUpload = hasPrime && primeShaHex && strlen(primeShaHex) == 64 && !l1Matches(primeName, primeShaHex);
+  const L2MediaEntry *primeEntry = nullptr;
+  if (needPrimeUpload) {
+    primeEntry = l2Find(primeShaHex);
+    if (!primeEntry) {
+      replyError(id, "prime not in PSRAM cache", "cache-miss");
+      return;
+    }
+  }
+  if (hasPrime) {
+    if (needPrimeUpload && primeEntry) {
+      uint8_t *pCopy = (uint8_t *)ps_malloc(primeEntry->len);
+      if (!pCopy) pCopy = (uint8_t *)malloc(primeEntry->len);
+      if (!pCopy) {
+        replyError(id, "out of memory", "device");
+        return;
+      }
+      memcpy(pCopy, primeEntry->data, primeEntry->len);
+      if (!uploadFileCore(id, primeName, pCopy, primeEntry->len, mtu, false)) return;
+      g_out = "";
+    }
+    uint8_t pPl[36];
+    size_t pLen = buildShowImgPayload(primeName, pPl);
+    if (pLen > 0) sendPanelCmdAcked(BLE_CMD_SHOW_IMG, pPl, pLen, 150);
+    if (!needGifUpload) delay(15);
+  }
+  if (needGifUpload && gifEntry) {
+    uint8_t *gCopy = (uint8_t *)ps_malloc(gifEntry->len);
+    if (!gCopy) gCopy = (uint8_t *)malloc(gifEntry->len);
+    if (!gCopy) {
+      replyError(id, "out of memory", "device");
+      return;
+    }
+    memcpy(gCopy, gifEntry->data, gifEntry->len);
+    if (!uploadFileCore(id, name, gCopy, gifEntry->len, mtu, false)) return;
+    g_out = "";
+  }
+  uint8_t gPl[36];
+  size_t gLen = buildShowGifPayload(name, speed, gPl);
+  bool acked = (gLen > 0) ? sendPanelCmdAcked(BLE_CMD_SHOW_GIF, gPl, gLen, 180) : false;
+  JsonDocument res;
+  res["id"] = id;
+  res["ok"] = true;
+  res["primed"] = hasPrime;
+  res["acked"] = acked;
+  res["l2_hit"] = true;
+  sendJson(res);
 }
 
 // ---------------- Autonomous BLE handshake, PNG encoder & Sunrise engine ---
@@ -2284,6 +2687,16 @@ static void handleCommand(String text) {
                   afterCmd, afterPl, strlen(afterPl));
   } else if (op == "send_cmd") {
     opSendCmd(id, doc["cmd"] | 0, data.c_str(), data.length(), (uint16_t)(doc["mtu"] | 23), doc["pack_v2_num"] | 1);
+  } else if (op == "show_cached") {
+    const char *name = doc["name"].is<const char *>() ? doc["name"].as<const char *>() : "";
+    const char *primeName = doc["prime_name"].is<const char *>() ? doc["prime_name"].as<const char *>() : "";
+    opShowCached(id, name, primeName, doc["speed"] | 600);
+  } else if (op == "show_by_hash") {
+    const char *name = doc["name"].is<const char *>() ? doc["name"].as<const char *>() : "";
+    const char *sha = doc["sha256"].is<const char *>() ? doc["sha256"].as<const char *>() : "";
+    const char *primeName = doc["prime_name"].is<const char *>() ? doc["prime_name"].as<const char *>() : "";
+    const char *primeSha = doc["prime_sha256"].is<const char *>() ? doc["prime_sha256"].as<const char *>() : "";
+    opShowByHash(id, name, sha, doc["speed"] | 600, (uint16_t)(doc["mtu"] | bleMtu), primeName, primeSha);
   } else {
     replyError(id, "unknown op", "device");
   }
@@ -2737,11 +3150,189 @@ static void httpNotFound() {
 static bool g_otaOk = false;
 static String g_otaErr;
 
+struct RawMediaSession {
+  uint8_t *buf = nullptr;
+  size_t cap = 0;
+  size_t got = 0;
+  String err;
+};
+static RawMediaSession g_rawMedia;
+
+static void resetRawMedia() {
+  if (g_rawMedia.buf) {
+    free(g_rawMedia.buf);
+    g_rawMedia.buf = nullptr;
+  }
+  g_rawMedia.cap = 0;
+  g_rawMedia.got = 0;
+  g_rawMedia.err = "";
+  g_showMediaInFlight = false;
+}
+
+static void httpShowMediaRaw() {
+  HTTPRaw &raw = server.raw();
+  if (raw.status == RAW_START) {
+    resetRawMedia();
+    g_showMediaInFlight = true;
+    markBleActivity();
+    if (!adoptedNow()) adoptedCount++;
+    adoptedAtMs = millis();
+    int cl = server.clientContentLength();
+    size_t maxAllowed = psramFound() ? (128 * 1024) : (40 * 1024);
+    if (cl <= 0 || (size_t)cl > maxAllowed) {
+      g_rawMedia.err = (cl <= 0) ? "empty media body" : "media too large";
+      return;
+    }
+    size_t total = (size_t)cl;
+    g_rawMedia.buf = (uint8_t *)ps_malloc(total);
+    if (!g_rawMedia.buf) g_rawMedia.buf = (uint8_t *)malloc(total);
+    if (!g_rawMedia.buf) {
+      g_rawMedia.err = "out of memory";
+      return;
+    }
+    g_rawMedia.cap = total;
+    g_rawMedia.got = 0;
+  } else if (raw.status == RAW_WRITE) {
+    if (g_rawMedia.err.length() > 0 || !g_rawMedia.buf) return;
+    if (g_rawMedia.got + raw.currentSize > g_rawMedia.cap) {
+      g_rawMedia.err = "body overflow";
+      return;
+    }
+    memcpy(g_rawMedia.buf + g_rawMedia.got, raw.buf, raw.currentSize);
+    g_rawMedia.got += raw.currentSize;
+  } else if (raw.status == RAW_ABORTED) {
+    resetRawMedia();
+    g_rawMedia.err = "upload aborted";
+  }
+}
+
+static String headerOrArg(const char *hdr, const char *argName) {
+  if (server.hasHeader(hdr)) {
+    String v = server.header(hdr);
+    v.trim();
+    if (v.length()) return v;
+  }
+  if (server.hasArg(argName)) {
+    String v = server.arg(argName);
+    v.trim();
+    if (v.length()) return v;
+  }
+  return String("");
+}
+
+static void httpShowMediaDone() {
+  markBleActivity();
+  auto sendMediaErr = [](const char *msg, const char *kind) {
+    resetRawMedia();
+    JsonDocument d;
+    d["ok"] = false;
+    d["error"] = msg;
+    d["kind"] = kind;
+    httpSendJson(d);
+  };
+
+  if (!bleReady) {
+    sendMediaErr("panel not connected", "ble");
+    return;
+  }
+  if (g_rawMedia.err.length() > 0) {
+    String e = g_rawMedia.err;
+    sendMediaErr(e.c_str(), "device");
+    return;
+  }
+  if (!g_rawMedia.buf || g_rawMedia.got == 0 || g_rawMedia.got != g_rawMedia.cap) {
+    sendMediaErr("incomplete media body", "device");
+    return;
+  }
+
+  String name = headerOrArg("X-Media-Name", "name");
+  if (!name.length()) name = "dyn000001";
+  String primeName = headerOrArg("X-Prime-Name", "prime_name");
+  String speedStr = headerOrArg("X-Media-Speed", "speed");
+  String mtuStr = headerOrArg("X-Media-Mtu", "mtu");
+  String primeLenStr = headerOrArg("X-Prime-Len", "prime_len");
+
+  int speed = speedStr.length() ? speedStr.toInt() : 600;
+  uint16_t mtu = mtuStr.length() ? (uint16_t)max(23L, min(512L, mtuStr.toInt())) : bleMtu;
+  size_t primeLen = primeLenStr.length() ? (size_t)max(0L, primeLenStr.toInt()) : 0;
+
+  if (primeLen >= g_rawMedia.got) {
+    sendMediaErr("invalid prime_len", "device");
+    return;
+  }
+  size_t gifLen = g_rawMedia.got - primeLen;
+
+  g_out = "";
+  bool primed = false;
+  if (primeName.length() > 0) {
+    if (primeLen > 0) {
+      uint8_t *pCopy = (uint8_t *)ps_malloc(primeLen);
+      if (!pCopy) pCopy = (uint8_t *)malloc(primeLen);
+      if (!pCopy) {
+        sendMediaErr("out of memory", "device");
+        return;
+      }
+      memcpy(pCopy, g_rawMedia.buf, primeLen);
+      if (!uploadFileCore(0, primeName.c_str(), pCopy, primeLen, mtu, false)) {
+        String errOut = g_out;
+        resetRawMedia();
+        if (errOut.length() == 0) errOut = "{\"ok\":false,\"error\":\"prime upload failed\",\"kind\":\"device\"}";
+        server.send(200, "application/json", errOut);
+        return;
+      }
+      g_out = "";
+    }
+    uint8_t pPl[36];
+    size_t pPlLen = buildShowImgPayload(primeName.c_str(), pPl);
+    if (pPlLen > 0) sendPanelCmdAcked(BLE_CMD_SHOW_IMG, pPl, pPlLen, 150);
+    primed = true;
+  }
+
+  uint8_t *gifBuf = nullptr;
+  if (primeLen == 0) {
+    // Zero-copy handoff of the PSRAM buffer directly to uploadFileCore.
+    gifBuf = g_rawMedia.buf;
+    g_rawMedia.buf = nullptr;
+  } else {
+    gifBuf = (uint8_t *)ps_malloc(gifLen);
+    if (!gifBuf) gifBuf = (uint8_t *)malloc(gifLen);
+    if (!gifBuf) {
+      sendMediaErr("out of memory", "device");
+      return;
+    }
+    memcpy(gifBuf, g_rawMedia.buf + primeLen, gifLen);
+    free(g_rawMedia.buf);
+    g_rawMedia.buf = nullptr;
+  }
+  resetRawMedia();
+
+  g_out = "";
+  if (!uploadFileCore(0, name.c_str(), gifBuf, gifLen, mtu, false)) {
+    if (g_out.length() == 0) g_out = "{\"ok\":false,\"error\":\"gif upload failed\",\"kind\":\"device\"}";
+    server.send(200, "application/json", g_out);
+    return;
+  }
+
+  uint8_t gPl[36];
+  size_t gPlLen = buildShowGifPayload(name.c_str(), speed, gPl);
+  bool acked = (gPlLen > 0) ? sendPanelCmdAcked(BLE_CMD_SHOW_GIF, gPl, gPlLen, 180) : false;
+
+  JsonDocument res;
+  res["ok"] = true;
+  res["fw"] = FW_VERSION;
+  res["fast_media"] = true;
+  res["primed"] = primed;
+  res["acked"] = acked;
+  httpSendJson(res);
+}
+
 static void httpOtaChunk() {
   HTTPUpload &upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     g_otaOk = false;
     g_otaErr = "";
+    resetRawMedia();
+    l2ClearAll();
     closeBle(false);
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       g_otaErr = Update.errorString();
@@ -2876,13 +3467,13 @@ static void einkDrawBars(int x, int yBottom, int level) {
   }
 }
 
-static void einkDraw(const EinkSnapshot &s) {
+static void einkDraw(const EinkSnapshot &s, bool usePartial) {
   if (!epdOk) return;
   bool ru = (strcmp(s.lang, "ru") == 0);
   epd.setRotation(3);  // landscape 250x122
-  epd.setFullWindow();
 
   if (!s.wifi && s.apMode) {
+    epd.setFullWindow();
     String apName = String(s.apSsid).length() ? String(s.apSsid) : String("kLed-Gateway");
     String ver = "v" FW_VERSION;
     epd.firstPage();
@@ -2903,7 +3494,14 @@ static void einkDraw(const EinkSnapshot &s) {
       String foot = String("MAC ") + String(s.mac);
       epdPutText(6, 108, kEpdFont_Mono12, foot, GxEPD_BLACK);
     } while (epd.nextPage());
+    epd.powerOff();
     return;
+  }
+
+  if (usePartial) {
+    epd.setPartialWindow(0, 0, epd.width(), epd.height());
+  } else {
+    epd.setFullWindow();
   }
 
   String ipText = String(s.ip).length() ? String(s.ip) : String(ru ? "нет сети" : "no network");
@@ -2976,6 +3574,7 @@ static void einkDraw(const EinkSnapshot &s) {
       epdPutText(bx + 5, 108, kEpdFont_Mono12, autoBadge, GxEPD_BLACK);
     }
   } while (epd.nextPage());
+  epd.powerOff();
 }
 
 static void displayTask(void *arg) {
@@ -2985,21 +3584,48 @@ static void displayTask(void *arg) {
   epd.setRotation(3);
   epdOk = true;
   uint32_t drawnSeq = 0;
+  uint32_t partialCount = 0;
+  bool firstDraw = true;
+  bool lastApMode = false;
   for (;;) {
     uint32_t seq = einkSeq;
     if (seq == drawnSeq) {
-      vTaskDelay(pdMS_TO_TICKS(120));
+      vTaskDelay(pdMS_TO_TICKS(150));
       continue;
     }
+    // Defer E-Paper SPI refresh while BLE transfers/scans are active and for 3 s afterwards.
+    if (!firstDraw) {
+      uint32_t lastBle = g_lastBleActivityMs;
+      if (up.active || g_showMediaInFlight || g_scanning ||
+          (lastBle != 0 && (uint32_t)(millis() - lastBle) < 3000U)) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        continue;
+      }
+    }
     vTaskDelay(pdMS_TO_TICKS(250));
+    if (!firstDraw) {
+      uint32_t lastBle = g_lastBleActivityMs;
+      if (up.active || g_showMediaInFlight || g_scanning ||
+          (lastBle != 0 && (uint32_t)(millis() - lastBle) < 3000U)) {
+        continue;
+      }
+    }
     seq = einkSeq;
     EinkSnapshot snap;
     portENTER_CRITICAL(&einkMux);
     snap = einkShared;
     portEXIT_CRITICAL(&einkMux);
     drawnSeq = seq;
-    einkDraw(snap);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    bool fullRefresh = firstDraw || (snap.apMode != lastApMode) || (partialCount >= 12);
+    if (fullRefresh) {
+      partialCount = 0;
+    } else {
+      partialCount++;
+    }
+    firstDraw = false;
+    lastApMode = snap.apMode;
+    einkDraw(snap, !fullRefresh);
+    vTaskDelay(pdMS_TO_TICKS(120));
   }
 }
 
@@ -3370,7 +3996,7 @@ void setup() {
   g_apSsid = makeApSsid();
 
 #if KLED_HAS_DISPLAY
-  xTaskCreatePinnedToCore(displayTask, "disp", 12288, nullptr, 1, nullptr, KLED_BG_TASK_CORE);
+  xTaskCreatePinnedToCore(displayTask, "disp", 12288, nullptr, KLED_BG_TASK_PRIO, nullptr, KLED_BG_TASK_CORE);
 #endif
 
   if (g_wifiSsid.length() > 0) {
@@ -3397,6 +4023,10 @@ void setup() {
   BLEDevice::setCustomGapHandler(onBleGapEvent);
 #endif
 
+  static const char *kMediaHeaderKeys[] = {
+    "X-Media-Name", "X-Media-Speed", "X-Media-Mtu", "X-Prime-Name", "X-Prime-Len"
+  };
+  server.collectHeaders(kMediaHeaderKeys, 5);
   server.enableCORS(true);
   server.on("/", HTTP_GET, httpRoot);
   server.on("/status", HTTP_GET, httpStatus);
@@ -3412,6 +4042,7 @@ void setup() {
   server.on("/connecttest.txt", HTTP_GET, httpCaptiveRedirect);
   server.on("/fwlink", HTTP_GET, httpCaptiveRedirect);
   server.on("/rpc", HTTP_POST, httpRpc);
+  server.on("/panel/show_media", HTTP_POST, httpShowMediaDone, httpShowMediaRaw);
   server.on("/ota", HTTP_POST, httpOtaDone, httpOtaChunk);
   server.onNotFound(httpNotFound);
   server.begin();
@@ -3451,17 +4082,29 @@ void loop() {
   static uint32_t lastRssiSample = 0;
   static int shownRssi = 0;
   static int lastObservedRssi = 0;
-  static int rssiChanges = 0;
   static bool rssiInit = false;
   static uint32_t lastBleRssiSample = 0;
   static uint32_t lastBleRssiSeq = 0;
   static int shownBleRssi = 0;
   static int lastObservedBleRssi = 0;
-  static int bleRssiChanges = 0;
   static bool bleRssiInit = false;
+  static uint32_t lastSignalRedrawMs = 0;
+  const uint32_t kRssiSampleIvMs = 60000U;         // poll RSSI at most once per 60 s when BLE is idle
+  const uint32_t kSignalRedrawMinIvMs = 1500000U;  // redraw display for signal bars at most every 25 min
+
+  auto rssiBarsFor = [](int rssi) -> int {
+    if (rssi >= 0) return 0;
+    if (rssi >= -60) return 4;
+    if (rssi >= -70) return 3;
+    if (rssi >= -80) return 2;
+    return 1;
+  };
+
   uint32_t now = millis();
   if ((uint32_t)(now - lastCheck) >= 300) {
     lastCheck = now;
+    bool bleQuiet = !up.active && !g_showMediaInFlight && !g_scanning &&
+                    (g_lastBleActivityMs == 0 || (uint32_t)(now - g_lastBleActivityMs) >= 3000U);
     bool adopted = adoptedNow();
     bool wifi = WiFi.status() == WL_CONNECTED;
     bool armed = (autoCfg.synced && autoCfg.enabled && countActiveAlarms() > 0) || (sleepCfg.synced && sleepCfg.enabled);
@@ -3473,53 +4116,40 @@ void loop() {
       else if (armed) autoTip = ru ? "АВТО-БУД" : "AUTO-ALARM";
     }
     String ip = wifi ? WiFi.localIP().toString() : String("");
-    if (wifi && (!rssiInit || (uint32_t)(now - lastRssiSample) >= 10000)) {
+    if (wifi && (!rssiInit || (bleQuiet && (uint32_t)(now - lastRssiSample) >= kRssiSampleIvMs))) {
       lastRssiSample = now;
       int cur = WiFi.RSSI();
       if (!rssiInit) {
         rssiInit = true;
         shownRssi = cur;
-        lastObservedRssi = cur;
-        rssiChanges = 0;
-      } else if (cur != lastObservedRssi) {
-        lastObservedRssi = cur;
-        rssiChanges++;
       }
+      lastObservedRssi = cur;
     }
     if (!wifi) {
       rssiInit = false;
-      rssiChanges = 0;
     }
 
-    // BLE RSSI follows the exact same rules as Wi-Fi RSSI:
-    // sampled at most once every 10 s, redrawn only on every 5th change (or with a state change).
-    bool bleRssiFirstReady = false;
-    if (bleReady && !g_scanning) {
-      if (!bleRssiInit && (uint32_t)(now - lastBleRssiSample) >= 1500) {
-        lastBleRssiSample = now;
-        requestBleRssiSample();
-      } else if (bleRssiInit && (uint32_t)(now - lastBleRssiSample) >= 10000) {
+    if (bleReady && bleQuiet) {
+      uint32_t wantBleIv = bleRssiInit ? kRssiSampleIvMs : 3500U;
+      if ((uint32_t)(now - lastBleRssiSample) >= wantBleIv) {
         lastBleRssiSample = now;
         requestBleRssiSample();
       }
+    }
+    if (bleReady) {
       uint32_t seq = g_liveBleRssiSeq;
       int curBle = g_liveBleRssi;
       if (seq != lastBleRssiSeq && curBle < 0) {
         lastBleRssiSeq = seq;
+        maybeUpdateBlePhy(curBle);
         if (!bleRssiInit) {
           bleRssiInit = true;
           shownBleRssi = curBle;
-          lastObservedBleRssi = curBle;
-          bleRssiChanges = 0;
-          bleRssiFirstReady = true;
-        } else if (curBle != lastObservedBleRssi) {
-          lastObservedBleRssi = curBle;
-          bleRssiChanges++;
         }
+        lastObservedBleRssi = curBle;
       }
-    } else if (!bleReady) {
+    } else {
       bleRssiInit = false;
-      bleRssiChanges = 0;
     }
 
     String pn = bleReady ? (panelName.length() ? panelName : String("панель")) : String("");
@@ -3528,12 +4158,19 @@ void loop() {
                      (g_apActive ? "p1" : "p0") + "|" + ip + "|" + g_apSsid + "|" + g_uiLang + "|" +
                      (bleReady ? "b1" : "b0") + "|" + pn + "|" + ba + "|" + (armed ? "m1" : "m0") + "|" + autoTip;
     bool stateChanged = (baseSig != lastBaseSig);
-    bool wifiRssiDue = wifi && rssiInit && rssiChanges >= 5;
-    bool bleRssiDue = bleReady && bleRssiInit && bleRssiChanges >= 5;
-    if (stateChanged || bleRssiFirstReady || wifiRssiDue || bleRssiDue) {
+    bool signalDue = false;
+    if (!stateChanged && bleQuiet && (uint32_t)(now - lastSignalRedrawMs) >= kSignalRedrawMinIvMs) {
+      bool wifiBarChanged = wifi && rssiInit &&
+                            (rssiBarsFor(lastObservedRssi) != rssiBarsFor(shownRssi) ||
+                             abs(lastObservedRssi - shownRssi) >= 8);
+      bool bleBarChanged = bleReady && bleRssiInit &&
+                           (rssiBarsFor(lastObservedBleRssi) != rssiBarsFor(shownBleRssi) ||
+                            abs(lastObservedBleRssi - shownBleRssi) >= 8);
+      signalDue = wifiBarChanged || bleBarChanged;
+    }
+    if (stateChanged || signalDue) {
       lastBaseSig = baseSig;
-      rssiChanges = 0;
-      bleRssiChanges = 0;
+      lastSignalRedrawMs = now;
       if (wifi && rssiInit) shownRssi = lastObservedRssi;
       if (bleReady && bleRssiInit) shownBleRssi = lastObservedBleRssi;
       int rssiOut = (wifi && rssiInit) ? shownRssi : 0;

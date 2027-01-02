@@ -2026,6 +2026,34 @@
   let gwScanning = false;
   let gwWaitUntil = 0;
   let gwIpDirty = false;
+  let gwCatalogFw = '2.9.0';
+  let gwCatalogBoards = [];
+  let gwUpdateBoardPicked = false;
+
+  function gwCompareFw(a, b) {
+    const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+    const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+      const da = pa[i] || 0, db = pb[i] || 0;
+      if (da < db) return -1;
+      if (da > db) return 1;
+    }
+    return 0;
+  }
+
+  function gwGuessBoardId(gw) {
+    const disp = String((gw && gw.display) || '').toLowerCase();
+    const chip = String((gw && gw.chip) || '').toUpperCase();
+    if (disp === 'epaper') return 'lilygo-t3s3-epaper';
+    if (disp === 'oled') return 'esp32-oled';
+    if (chip.indexOf('C3') !== -1) return 'esp32c3-headless';
+    if (chip.indexOf('S3') !== -1) {
+      // Pre-2.7 gateways (< 2.7.0) did not report `display` and only ran on LilyGo T3S3 E-Paper.
+      if (!disp && gw && gw.fw && gwCompareFw(gw.fw, '2.7.0') < 0) return 'lilygo-t3s3-epaper';
+      return 'esp32s3-headless';
+    }
+    return 'esp32-headless';
+  }
 
   function gwRender() {
     const g = GW_STATE || {};
@@ -2047,8 +2075,31 @@
       const br = gw.panel && gw.panel.rssi;
       $('gwBleRssi').textContent = (online && pconn && br != null && br < 0) ? (br + ' дБм') : '—';
     }
-    $('gwFw').textContent = (online && gw.fw) ? ('v' + gw.fw) : '—';
+    const hasUpdate = !!(online && gw.fw && gwCatalogFw && gwCompareFw(gw.fw, gwCatalogFw) < 0);
+    $('gwFw').textContent = (online && gw.fw)
+      ? ('v' + gw.fw + (hasUpdate ? (' · доступно v' + gwCatalogFw) : ''))
+      : '—';
     $('gwMac').textContent = (online && gw.mac) ? gw.mac : '—';
+    if ($('gwUpdateBox') && $('gwUpdateBoard') && $('gwUpdateOtaBtn')) {
+      if (hasUpdate && gwCatalogBoards.length) {
+        $('gwUpdateBox').style.display = '';
+        if ($('gwUpdateTitle')) {
+          $('gwUpdateTitle').textContent = 'Доступно обновление прошивки по Wi‑Fi · v' + gwCatalogFw;
+        }
+        const bsel = $('gwUpdateBoard');
+        const isRu = window.kledGetLang && window.kledGetLang() === 'ru';
+        const want = (gwUpdateBoardPicked && bsel.value) ? bsel.value : gwGuessBoardId(gw);
+        bsel.innerHTML = gwCatalogBoards.map((b) =>
+          '<option value="' + plEsc(b.id) + '"' + (b.id === want ? ' selected' : '') + '>' +
+          plEsc((isRu && b.name_ru) ? b.name_ru : b.name) + '</option>'
+        ).join('');
+        bsel.disabled = gwBusy || gwScanning;
+        $('gwUpdateOtaBtn').disabled = gwBusy || gwScanning;
+        $('gwUpdateOtaBtn').textContent = 'Обновить по Wi‑Fi · v' + gwCatalogFw;
+      } else {
+        $('gwUpdateBox').style.display = 'none';
+      }
+    }
     if ($('gwAutoAlarm')) {
       const aa = gw.auto_alarm;
       if (!online || !aa) $('gwAutoAlarm').textContent = '—';
@@ -2262,6 +2313,34 @@
         addLog('gateway ota ' + f.name);
         gwWaitUntil = Date.now() + 25000;
         setTimeout(() => { loadGateway(true); refreshStatus(); }, 7000);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        gwBusy = false; gwRender();
+      }
+    });
+  }
+  if ($('gwUpdateBoard')) {
+    $('gwUpdateBoard').addEventListener('change', () => { gwUpdateBoardPicked = true; });
+  }
+  if ($('gwUpdateOtaBtn') && $('gwUpdateBoard')) {
+    $('gwUpdateOtaBtn').addEventListener('click', async () => {
+      if (gwBusy || gwScanning) return;
+      const boardId = $('gwUpdateBoard').value;
+      if (!boardId) return;
+      gwBusy = true;
+      gwBusyText = 'Загружаю прошивку v' + gwCatalogFw + ' (' + boardId + ') по Wi‑Fi…';
+      gwRender();
+      try {
+        await api('/api/gateway/ota/builtin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ board_id: boardId }),
+        });
+        toast('Прошивка отправлена — шлюз перезагружается (~8 с)');
+        addLog('gateway ota builtin ' + boardId + ' v' + gwCatalogFw);
+        gwWaitUntil = Date.now() + 25000;
+        setTimeout(() => { loadGateway(true); refreshStatus(); }, 7500);
       } catch (err) {
         toast(err.message, true);
       } finally {
@@ -2985,7 +3064,7 @@
   }
 
   // ---------------------------------------------------------------- 1-click Browser Web Serial ESP32 Flasher + Improv Wi-Fi
-  const WF_UI = { boards: [], fwVersion: '2.8.2', port: null, reader: null, busy: false };
+  const WF_UI = { boards: [], fwVersion: '2.9.0', port: null, reader: null, busy: false };
   function wfUpdateSupportNote() {
     const el = $('wfSupportNote');
     if (!el) return;
@@ -3004,7 +3083,9 @@
     try {
       const cat = await api('/api/gateway/webflash/catalog');
       WF_UI.boards = (cat && cat.boards) || [];
-      WF_UI.fwVersion = (cat && cat.fw_version) || '2.8.2';
+      WF_UI.fwVersion = (cat && cat.fw_version) || '2.9.0';
+      gwCatalogBoards = WF_UI.boards;
+      gwCatalogFw = WF_UI.fwVersion;
       if ($('wfVerBadge') && cat && cat.fw_version) $('wfVerBadge').textContent = 'v' + cat.fw_version + ' · Improv Wi‑Fi';
       const cur = sel.value || 'esp32-headless';
       const isRu = window.kledGetLang && window.kledGetLang() === 'ru';
@@ -3016,9 +3097,13 @@
         if ($('wfDownloadLink') && sel.value) {
           $('wfDownloadLink').href = '/api/gateway/webflash/' + encodeURIComponent(sel.value) + '/factory.bin';
         }
+        if ($('wfDownloadOtaLink') && sel.value) {
+          $('wfDownloadOtaLink').href = '/api/gateway/webflash/' + encodeURIComponent(sel.value) + '/ota.bin';
+        }
       };
       sel.onchange = syncDl;
       syncDl();
+      gwRender();
     } catch (e) { /* ignore */ }
   }
   function wfSetProgress(show, text, pct) {

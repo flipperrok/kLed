@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -215,6 +216,7 @@ class Panel:
         pj = PixelJoy(f.device, f.model)
         await pj.connect()
         _install_reliable_upload(pj)
+        _reset_slot_state()
         self.pj, self.found = pj, f
         self.transport = "local"
         try:
@@ -284,6 +286,7 @@ class Panel:
         self.pj = gw
         self.found = FoundInfo(name=chosen_name, address=chosen_addr, model=model)
         self.transport = "gateway"
+        _reset_slot_state()
         try:
             self.firmware = await gw.firmware_version()
         except Exception:  # noqa: BLE001
@@ -310,6 +313,7 @@ class Panel:
                     pass
         self.pj = None
         self.firmware = None
+        _reset_slot_state()
         log.info("disconnected")
 
     async def run(self, factory):
@@ -339,34 +343,127 @@ class Panel:
 
 panel = Panel()
 
-# Rotating slot names shared by every image/GIF upload (direct and staged). The panel's
+# 8-slot SHA-256 LRU panel flash cache (`dyn000001..dyn000008` + `img000001..img000008`).
 # AC6951C ignores SHOW_IMG when the name equals the currently displayed image, and it
-# only (re)loads a GIF when SHOW_GIF causes a real mode transition. Uploads therefore
-# never reuse the active slot, staged names stay reserved until shown, and GIF stages can
-# also preload their first frame as a tiny PNG ("prime") so /show can enter image mode
-# first and then switch to the new GIF.
-_IMG_SLOTS = ("img000001", "img000002", "img000003", "img000004")
-_GIF_SLOTS = ("dyn000001", "dyn000002", "dyn000003", "dyn000004")
+# only (re)loads a GIF when SHOW_GIF causes a real mode transition (IMG -> GIF).
+# By keeping up to 8 dynamic GIF slots (~160 KB total in external SPI flash) and 8 prime
+# PNG slots indexed by SHA-256:
+#   - repeating the currently playing GIF is an instant no-op (0 BLE bytes);
+#   - switching back to any already-uploaded GIF skips CMD_SEND_FILE completely (0 B flash
+#     write!) and performs a ~40-80 ms SHOW_IMG(prime_slot) -> SHOW_GIF(dyn_slot) switch.
+_IMG_SLOTS = tuple(f"img{i:06d}" for i in range(1, 9))
+_GIF_SLOTS = tuple(f"dyn{i:06d}" for i in range(1, 9))
 _img_slot_seq = 0
 _gif_slot_seq = 0
 _active_img_name = ""
 _active_gif_name = ""
+_active_img_sha = ""
+_active_gif_sha = ""
+_active_gif_speed = -1
 _img_staged_at: dict[str, float] = {}
 _gif_staged_at: dict[str, float] = {}
 _gif_prime: dict[str, str] = {}
+_img_slot_sha: dict[str, str] = {}
+_gif_slot_sha: dict[str, str] = {}
+_img_slot_lru: dict[str, int] = {}
+_gif_slot_lru: dict[str, int] = {}
+_slot_lru_seq = 0
+_slots_need_verify: set[str] = set()
 _SLOT_RESERVATION_TTL_S = 180.0
 
 
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _touch_slot_lru(name: str, is_gif: bool = True) -> None:
+    global _slot_lru_seq
+    _slot_lru_seq += 1
+    if is_gif:
+        _gif_slot_lru[name] = _slot_lru_seq
+        pr = _gif_prime.get(name)
+        if pr:
+            _img_slot_lru[pr] = _slot_lru_seq
+    else:
+        _img_slot_lru[name] = _slot_lru_seq
+
+
+def _record_img_slot(name: str, sha: str) -> None:
+    if name in _IMG_SLOTS and sha:
+        _img_slot_sha[name] = sha
+        _slots_need_verify.discard(name)
+        _touch_slot_lru(name, is_gif=False)
+
+
+def _record_gif_slot(name: str, sha: str, prime_name: str = "") -> None:
+    if name in _GIF_SLOTS and sha:
+        _gif_slot_sha[name] = sha
+        _slots_need_verify.discard(name)
+        if prime_name:
+            _gif_prime[name] = prime_name
+        _touch_slot_lru(name, is_gif=True)
+
+
+def _evict_slot(name: str) -> None:
+    _gif_slot_sha.pop(name, None)
+    _gif_slot_lru.pop(name, None)
+    _img_slot_sha.pop(name, None)
+    _img_slot_lru.pop(name, None)
+    _slots_need_verify.discard(name)
+
+
+def _find_cached_gif_slot(sha: str, exclude: tuple[str, ...] | set[str] = ()) -> Optional[str]:
+    if not sha:
+        return None
+    _prune_staged_slots()
+    excl = set(exclude) | set(_gif_staged_at.keys())
+    best: Optional[str] = None
+    best_lru = -1
+    for slot, s_sha in _gif_slot_sha.items():
+        if s_sha == sha and slot not in excl:
+            lru = _gif_slot_lru.get(slot, 0)
+            if lru > best_lru:
+                best = slot
+                best_lru = lru
+    return best
+
+
+def _find_cached_img_slot(sha: str, exclude: tuple[str, ...] | set[str] = ()) -> Optional[str]:
+    if not sha:
+        return None
+    _prune_staged_slots()
+    excl = set(exclude) | set(_img_staged_at.keys())
+    best: Optional[str] = None
+    best_lru = -1
+    for slot, s_sha in _img_slot_sha.items():
+        if s_sha == sha and slot not in excl:
+            lru = _img_slot_lru.get(slot, 0)
+            if lru > best_lru:
+                best = slot
+                best_lru = lru
+    return best
+
+
 def _reset_slot_state() -> None:
-    """Reset active/staged slot bookkeeping (used by tests)."""
+    """Reset active/staged/cached slot bookkeeping (on disconnect, reconnect, or in tests)."""
     global _img_slot_seq, _gif_slot_seq, _active_img_name, _active_gif_name
+    global _active_img_sha, _active_gif_sha, _active_gif_speed, _slot_lru_seq
     _img_slot_seq = 0
     _gif_slot_seq = 0
     _active_img_name = ""
     _active_gif_name = ""
+    _active_img_sha = ""
+    _active_gif_sha = ""
+    _active_gif_speed = -1
+    _slot_lru_seq = 0
     _img_staged_at.clear()
     _gif_staged_at.clear()
     _gif_prime.clear()
+    _img_slot_sha.clear()
+    _gif_slot_sha.clear()
+    _img_slot_lru.clear()
+    _gif_slot_lru.clear()
+    _slots_need_verify.clear()
 
 
 def _prune_staged_slots() -> None:
@@ -384,18 +481,34 @@ def _next_img_slot(exclude: tuple[str, ...] | set[str] = ()) -> str:
     active = {_active_img_name} if _active_img_name else set()
     pending = {name for name, _ts in
                sorted(_img_staged_at.items(), key=lambda kv: kv[1])[-2:]}
+    bound_primes = {
+        pr for gslot, pr in _gif_prime.items()
+        if pr and gslot in _gif_slot_sha
+    }
     blocked = active | pending | set(exclude)
-    for _ in range(n * 2):
-        name = _IMG_SLOTS[_img_slot_seq % n]
-        _img_slot_seq += 1
-        if name not in blocked:
-            return name
-    blocked = active | set(exclude)
+    # 1) Prefer empty (uncached) slots not currently bound as a cached GIF prime.
     for _ in range(n):
-        name = _IMG_SLOTS[_img_slot_seq % n]
+        cand = _IMG_SLOTS[_img_slot_seq % n]
         _img_slot_seq += 1
-        if name not in blocked:
-            return name
+        if cand not in blocked and cand not in _img_slot_sha and cand not in bound_primes:
+            return cand
+    # 2) Any empty (uncached) unblocked slot.
+    for _ in range(n):
+        cand = _IMG_SLOTS[_img_slot_seq % n]
+        _img_slot_seq += 1
+        if cand not in blocked and cand not in _img_slot_sha:
+            return cand
+    # 3) LRU among unblocked slots not bound to an active cached GIF prime.
+    unbound_cands = [s for s in _IMG_SLOTS if s not in blocked and s not in bound_primes]
+    if unbound_cands:
+        return min(unbound_cands, key=lambda s: _img_slot_lru.get(s, 0))
+    # 4) LRU among all unblocked slots.
+    cands = [s for s in _IMG_SLOTS if s not in blocked]
+    if cands:
+        return min(cands, key=lambda s: _img_slot_lru.get(s, 0))
+    fallback = [s for s in _IMG_SLOTS if s not in (active | set(exclude))]
+    if fallback:
+        return min(fallback, key=lambda s: _img_slot_lru.get(s, 0))
     name = _IMG_SLOTS[_img_slot_seq % n]
     _img_slot_seq += 1
     return name
@@ -409,20 +522,37 @@ def _next_gif_slot(exclude: tuple[str, ...] | set[str] = ()) -> str:
     pending = {name for name, _ts in
                sorted(_gif_staged_at.items(), key=lambda kv: kv[1])[-2:]}
     blocked = active | pending | set(exclude)
-    for _ in range(n * 2):
-        name = _GIF_SLOTS[_gif_slot_seq % n]
-        _gif_slot_seq += 1
-        if name not in blocked:
-            return name
-    blocked = active | set(exclude)
+    # 1) Fill empty (uncached) slots sequentially dyn000001..dyn000008 first.
     for _ in range(n):
-        name = _GIF_SLOTS[_gif_slot_seq % n]
+        cand = _GIF_SLOTS[_gif_slot_seq % n]
         _gif_slot_seq += 1
-        if name not in blocked:
-            return name
+        if cand not in blocked and cand not in _gif_slot_sha:
+            return cand
+    # 2) Once all slots hold cached media, evict the least-recently-used unblocked slot.
+    cands = [s for s in _GIF_SLOTS if s not in blocked]
+    if cands:
+        return min(cands, key=lambda s: _gif_slot_lru.get(s, 0))
+    fallback = [s for s in _GIF_SLOTS if s not in (active | set(exclude))]
+    if fallback:
+        return min(fallback, key=lambda s: _gif_slot_lru.get(s, 0))
     name = _GIF_SLOTS[_gif_slot_seq % n]
     _gif_slot_seq += 1
     return name
+
+
+async def _verify_panel_file_exists(pj, name: str) -> bool:
+    """Ask AC6951C whether `name` still exists in SPI flash (ASK_FILE_EXIST 0x09)."""
+    write_fn = getattr(pj, "_write", None)
+    expect_fn = getattr(pj, "_expect", None)
+    if not callable(write_fn) or not callable(expect_fn):
+        return True
+    try:
+        await write_fn(P.ask_file_exist(name))
+        reply = await expect_fn(cmd=P.Cmd.ASK_FILE_EXIST, timeout=1.0)
+        pl = getattr(reply, "payload", b"")
+        return bool(pl and pl[0] == 1)
+    except Exception:  # noqa: BLE001
+        return False
 
 _LEGACY_BRIDGE_STATE_FILE = Path(__file__).resolve().parent / "bridge_state.json"
 _DATA_DIR_ENV = (os.environ.get("DATA_DIR") or "").strip()
@@ -498,11 +628,22 @@ def _model_by_name(name: str) -> Optional[P.Model]:
     return None
 
 
+def _parse_fw_tuple(fw: Any) -> tuple[int, int, int]:
+    s = str(fw or "").strip().lstrip("vV")
+    parts = re.findall(r"\d+", s)
+    if len(parts) >= 3:
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
+    if len(parts) == 2:
+        return (int(parts[0]), int(parts[1]), 0)
+    return (0, 0, 0)
+
+
 class GatewayPanelClient:
     """PixelJoy-compatible client whose BLE operations run on the ESP32 gateway.
 
     Framing, handshake, time sync and everything else stays here; the firmware
-    only executes raw GATT writes, notifications and the paced A2 upload loop.
+    executes GATT writes, notifications, paced A2 uploads and (on v2.9.0+) single-request
+    binary `/panel/show_media` plus L1/L2 SHA-256 cached slot switches.
     """
 
     def __init__(self, conn: GatewayHttpClient, model: P.Model, mtu: int) -> None:
@@ -513,6 +654,25 @@ class GatewayPanelClient:
         self.pack_v2_num = 1
         self._gif_i = 0
         self._img_i = 0
+        self._fast_media_disabled = False
+        self._psram_known_shas: set[str] = set()
+        self._last_gw_uptime = int((conn.info or {}).get("uptime") or 0)
+
+    def supports_fast_media(self) -> bool:
+        if self._fast_media_disabled:
+            return False
+        info = self.conn.info or {}
+        up = int(info.get("uptime") or 0)
+        if up and self._last_gw_uptime and up < self._last_gw_uptime:
+            # Gateway rebooted -> its PSRAM L2 cache is empty.
+            self._psram_known_shas.clear()
+        if up:
+            self._last_gw_uptime = up
+        if info.get("fast_media") is True:
+            return True
+        if info.get("fast_media") is False:
+            return False
+        return _parse_fw_tuple(info.get("fw")) >= (2, 9, 0)
 
     async def _call(self, op: str, timeout: float, **params):
         try:
@@ -652,6 +812,113 @@ class GatewayPanelClient:
     _GIF_NAMES = _GIF_SLOTS
     _IMG_NAMES = _IMG_SLOTS
 
+    async def show_cached_gif(self, name: str, speed: int = 600,
+                              prime_name: Optional[str] = None) -> None:
+        """Switch to an already-uploaded panel flash slot (0 B CMD_SEND_FILE).
+        Uses atomic 1-RPC `show_cached` on v2.9.0+ gateways, falling back to legacy `/rpc`."""
+        if self.supports_fast_media():
+            try:
+                await self._call(
+                    "show_cached",
+                    10.0,
+                    name=name,
+                    prime_name=prime_name or "",
+                    speed=int(speed),
+                    mtu=self.mtu,
+                )
+                return
+            except GatewayError as e:
+                msg = str(e).lower()
+                if e.kind == "unsupported" or "unknown op" in msg:
+                    self._fast_media_disabled = True
+                else:
+                    raise
+        if prime_name:
+            await self._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(prime_name))
+            await asyncio.sleep(0.02)
+        await self._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+
+    async def show_media_fast(
+        self,
+        name: str,
+        gif_data: bytes,
+        gif_sha: str,
+        speed: int = 600,
+        prime_name: str = "",
+        prime_data: bytes = b"",
+        prime_sha: str = "",
+    ) -> Optional[dict]:
+        """v2.9.0+ fast path: try 0-Wi-Fi `show_by_hash` from gateway PSRAM L2 cache first,
+        then single-TCP binary `POST /panel/show_media` (0 Base64, atomic prime->upload->SHOW_GIF).
+        Returns None if the gateway runs older firmware (< 2.9.0) so caller falls back cleanly."""
+        global _gateway_upload_backoff_until
+        if not self.supports_fast_media():
+            return None
+        if time.time() < _gateway_upload_backoff_until:
+            raise TransientPanelError("панель ещё занята предыдущей загрузкой")
+        need_prime_upload = bool(prime_name and prime_data)
+        if gif_sha and gif_sha in self._psram_known_shas and (
+            not need_prime_upload or (prime_sha and prime_sha in self._psram_known_shas)
+        ):
+            try:
+                res = await self._call(
+                    "show_by_hash",
+                    18.0,
+                    name=name,
+                    sha256=gif_sha,
+                    speed=int(speed),
+                    mtu=self.mtu,
+                    prime_name=prime_name or "",
+                    prime_sha256=prime_sha if need_prime_upload else "",
+                )
+                return {"primed": bool(prime_name), "l2_hit": True, **(res or {})}
+            except GatewayError as e:
+                msg = str(e).lower()
+                if e.kind == "cache-miss" or "cache" in msg:
+                    self._psram_known_shas.discard(gif_sha)
+                    if prime_sha:
+                        self._psram_known_shas.discard(prime_sha)
+                elif e.kind == "unsupported" or "unknown op" in msg:
+                    self._fast_media_disabled = True
+                    return None
+                elif e.kind == "timeout":
+                    _gateway_upload_backoff_until = time.time() + 3.0
+                    raise TransientPanelError("панель не успела принять файл (таймаут загрузки)") from e
+                else:
+                    raise
+
+        body = (prime_data if need_prime_upload else b"") + gif_data
+        p_len = len(prime_data) if need_prime_upload else 0
+        params = {
+            "name": name,
+            "speed": int(speed),
+            "mtu": self.mtu,
+            "prime_name": prime_name or "",
+            "prime_len": p_len,
+        }
+        hdrs = {
+            "X-Media-Name": name,
+            "X-Media-Speed": str(int(speed)),
+            "X-Media-Mtu": str(int(self.mtu)),
+            "X-Prime-Name": prime_name or "",
+            "X-Prime-Len": str(p_len),
+        }
+        try:
+            res = await self.conn.post_binary("/panel/show_media", body, params=params, headers=hdrs, timeout=20.0)
+        except GatewayError as e:
+            if e.kind == "unsupported":
+                self._fast_media_disabled = True
+                return None
+            if e.kind == "timeout":
+                _gateway_upload_backoff_until = time.time() + 3.0
+                raise TransientPanelError("панель не успела принять файл (таймаут загрузки)") from e
+            raise
+        if gif_sha:
+            self._psram_known_shas.add(gif_sha)
+        if need_prime_upload and prime_sha:
+            self._psram_known_shas.add(prime_sha)
+        return {"primed": bool(prime_name), "l2_hit": False, **(res or {})}
+
     async def show_png(self, png: bytes, name: Optional[str] = None) -> None:
         global _active_img_name, _active_gif_name
         if not name:
@@ -704,6 +971,7 @@ async def _auto_reconnect_loop() -> None:
                         log.warning("gateway changed; dropping stale panel link")
                         panel.pj = None
                         panel.firmware = None
+                        _reset_slot_state()
         if not st.get("auto") or not st.get("address") or panel.connected:
             continue
         try:
@@ -761,6 +1029,7 @@ async def _gateway_heartbeat_loop() -> None:
                         log.warning("gateway reports BLE disconnected; dropping stale panel link")
                         panel.pj = None
                         panel.firmware = None
+                        _reset_slot_state()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1020,10 +1289,7 @@ async def text(req: TextReq):
                 once=req.once,
             )
             if mkind == "png":
-                name = _next_img_slot()
-                await pj.show_png(payload, name=name)
-                globals()["_active_img_name"] = name
-                globals()["_active_gif_name"] = ""
+                await _show_png_reliable(pj, payload)
             else:
                 await _show_gif_reliable(pj, payload, textfx.DEFAULT_GIF_SPEED)
             return total, mode, mkind, interval, n_frames, final_png
@@ -1067,10 +1333,7 @@ async def text_fx(req: TextFxReq):
             once=req.once,
         )
         if mkind == "png":
-            name = _next_img_slot()
-            await pj.show_png(payload, name=name)
-            globals()["_active_img_name"] = name
-            globals()["_active_gif_name"] = ""
+            await _show_png_reliable(pj, payload)
         else:
             await _show_gif_reliable(pj, payload, textfx.DEFAULT_GIF_SPEED)
         return mkind, interval, n_frames, final_png
@@ -1155,6 +1418,52 @@ def _gif_first_frame_png(data: bytes, w: int, h: int) -> bytes:
     return buf.getvalue()
 
 
+async def _show_png_reliable(pj: PixelJoy, png_bytes: bytes) -> dict:
+    """Display a prepared 64x16 PNG using the 8-slot SHA-256 LRU panel flash cache."""
+    global _active_img_name, _active_gif_name, _active_img_sha, _active_gif_sha, _active_gif_speed
+    png_sha = _sha256_hex(png_bytes)
+    if _active_img_name and _img_slot_sha.get(_active_img_name) == png_sha:
+        _touch_slot_lru(_active_img_name, is_gif=False)
+        return {"name": _active_img_name, "cached": True, "noop": True}
+
+    has_low_level = callable(getattr(pj, "upload", None)) and callable(getattr(pj, "_send_cmd", None))
+    cached_slot = _find_cached_img_slot(png_sha, exclude=(_active_img_name,))
+    if cached_slot and cached_slot in _slots_need_verify:
+        if not await _verify_panel_file_exists(pj, cached_slot):
+            _evict_slot(cached_slot)
+            cached_slot = None
+        else:
+            _slots_need_verify.discard(cached_slot)
+
+    if cached_slot and has_low_level:
+        await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(cached_slot))
+        _active_img_name = cached_slot
+        _active_img_sha = png_sha
+        _active_gif_name = ""
+        _active_gif_sha = ""
+        _active_gif_speed = -1
+        _img_staged_at.pop(cached_slot, None)
+        _touch_slot_lru(cached_slot, is_gif=False)
+        return {"name": cached_slot, "cached": True, "noop": False}
+
+    name = _next_img_slot()
+    _evict_slot(name)
+    show_png_fn = getattr(pj, "show_png", None)
+    if show_png_fn is not None:
+        await show_png_fn(png_bytes, name=name)
+    else:
+        await pj.upload(name, png_bytes)
+        await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(name))
+    _record_img_slot(name, png_sha)
+    _active_img_name = name
+    _active_img_sha = png_sha
+    _active_gif_name = ""
+    _active_gif_sha = ""
+    _active_gif_speed = -1
+    _img_staged_at.pop(name, None)
+    return {"name": name, "cached": False, "noop": False}
+
+
 @app.post("/image")
 async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
     if fit not in {"stretch", "contain", "cover"}:
@@ -1164,17 +1473,11 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
         raise HTTPException(400, "empty file")
 
     async def work(pj: PixelJoy):
-        global _active_img_name, _active_gif_name
         w, h = pj.model.width, pj.model.height
         try:
             img = Image.open(io.BytesIO(data))
             if fit == "stretch" and img.format == "PNG" and img.mode == "RGB" and img.size == (w, h):
-                name = _next_img_slot()
-                await pj.show_png(data, name=name)
-                _active_img_name = name
-                _active_gif_name = ""
-                _img_staged_at.pop(name, None)
-                return
+                return await _show_png_reliable(pj, data)
             img.load()
         except Exception as e:  # noqa: BLE001
             raise HTTPException(400, f"cannot read image: {e}")
@@ -1190,14 +1493,10 @@ async def image(file: UploadFile = File(...), fit: str = Form("stretch")):
             out.paste(copy, ((w - copy.width) // 2, (h - copy.height) // 2))
         buf = io.BytesIO()
         out.save(buf, "PNG")
-        name = _next_img_slot()
-        await pj.show_png(buf.getvalue(), name=name)
-        _active_img_name = name
-        _active_gif_name = ""
-        _img_staged_at.pop(name, None)
+        return await _show_png_reliable(pj, buf.getvalue())
 
-    await panel.run(work)
-    return {"ok": True, "fit": fit}
+    res = await panel.run(work)
+    return {"ok": True, "fit": fit, **(res or {})}
 
 
 def _prepare_gif(data: bytes, w: int, h: int) -> bytes:
@@ -1220,16 +1519,38 @@ async def _show_gif_reliable(
     prime_png_override: Optional[bytes] = None,
     force_prime: bool = False,
 ) -> dict:
-    """Display a prepared GIF with an automatic first-frame SHOW_IMG prime whenever
-    leaving GIF mode (AC6951C ignores same-mode GIF->GIF SHOW_GIF), uploading a
-    chunked GIF > 3500 B, or explicitly requested via ``force_prime`` / ``prime_png_override``
-    (e.g. countdown wall-clock prime PNG valid at T_start + T_prime while GIF frame 0 starts
-    at the wall-clock second valid after GIF upload + 100 ms SHOW_GIF startup)."""
-    global _active_img_name, _active_gif_name
+    """Display a prepared GIF using the 8-slot SHA-256 LRU panel flash cache:
+    - If `out` (by SHA-256) is already the active playing GIF at `speed`, returns immediately
+      without re-uploading or re-sending SHOW_GIF (zero flicker, zero BLE bytes).
+    - If `out` is already stored in one of `dyn000001..dyn000008`, skips `CMD_SEND_FILE`
+      completely (0 B flash write) and switches via `SHOW_IMG(prime_slot) -> SHOW_GIF(slot)`.
+    - Otherwise allocates an LRU slot, primes via SHOW_IMG when needed, uploads `out`, and
+      records SHA-256 in the slot table (using single-request binary `/panel/show_media` on
+      v2.9.0+ gateways with automatic fallback to `/rpc` on v2.6.3 / v2.8.2 and Local BLE)."""
+    global _active_img_name, _active_gif_name, _active_img_sha, _active_gif_sha, _active_gif_speed
     w, h = pj.model.width, pj.model.height
-    primed = False
-    prime_name = ""
-    if force_prime or prime_png_override or _active_gif_name or len(out) > 3500:
+    gif_sha = _sha256_hex(out)
+
+    # 1) Already playing this exact GIF at this speed -> instant no-op.
+    if (
+        _active_gif_name
+        and _gif_slot_sha.get(_active_gif_name) == gif_sha
+        and _active_gif_speed == int(speed)
+    ):
+        _touch_slot_lru(_active_gif_name, is_gif=True)
+        return {
+            "name": _active_gif_name,
+            "primed": False,
+            "prime_name": _gif_prime.get(_active_gif_name) or None,
+            "cached": True,
+            "noop": True,
+        }
+
+    has_low_level = callable(getattr(pj, "upload", None)) and callable(getattr(pj, "_send_cmd", None))
+    need_prime = bool(force_prime or prime_png_override or _active_gif_name or len(out) > 3500)
+    prime_png = b""
+    prime_sha = ""
+    if need_prime:
         if prime_png_override:
             prime_png = prime_png_override
         else:
@@ -1238,28 +1559,194 @@ async def _show_gif_reliable(
             except Exception:  # noqa: BLE001
                 prime_png = b""
         if prime_png:
-            prime_name = _next_img_slot()
+            prime_sha = _sha256_hex(prime_png)
+
+    # 2) L1 Panel Flash Slot Cache Hit -> 0-byte CMD_SEND_FILE switch!
+    cached_slot = _find_cached_gif_slot(gif_sha)
+    if cached_slot and cached_slot in _slots_need_verify:
+        if not await _verify_panel_file_exists(pj, cached_slot):
+            _evict_slot(cached_slot)
+            cached_slot = None
+        else:
+            _slots_need_verify.discard(cached_slot)
+
+    if cached_slot is not None:
+        primed = False
+        prime_name = ""
+        send_prime_cmd_slot = ""
+        if need_prime and prime_png:
+            if _active_img_name and _img_slot_sha.get(_active_img_name) == prime_sha:
+                # Panel is already in Image Mode (8) showing the exact prime PNG!
+                prime_name = _active_img_name
+                primed = True
+            else:
+                cand_prime = _find_cached_img_slot(prime_sha, exclude=(_active_img_name,))
+                if cand_prime and cand_prime in _slots_need_verify:
+                    if not await _verify_panel_file_exists(pj, cand_prime):
+                        _evict_slot(cand_prime)
+                        cand_prime = None
+                    else:
+                        _slots_need_verify.discard(cand_prime)
+                if cand_prime:
+                    prime_name = cand_prime
+                    send_prime_cmd_slot = cand_prime
+                    primed = True
+                else:
+                    # Only the tiny prime PNG changed (e.g. dynamic countdown second override).
+                    prime_name = _next_img_slot()
+                    _evict_slot(prime_name)
+                    show_png_fn = getattr(pj, "show_png", None)
+                    if show_png_fn is not None:
+                        await show_png_fn(prime_png, name=prime_name)
+                    else:
+                        await pj.upload(prime_name, prime_png)
+                        await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(prime_name))
+                    _record_img_slot(prime_name, prime_sha)
+                    _active_img_name = prime_name
+                    _active_img_sha = prime_sha
+                    _active_gif_name = ""
+                    _active_gif_sha = ""
+                    _active_gif_speed = -1
+                    _img_staged_at.pop(prime_name, None)
+                    primed = True
+
+        if isinstance(pj, GatewayPanelClient):
+            await pj.show_cached_gif(cached_slot, speed, prime_name=send_prime_cmd_slot or None)
+        elif has_low_level:
+            if send_prime_cmd_slot:
+                await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(send_prime_cmd_slot))
+                await asyncio.sleep(0.02)
+            await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(cached_slot, speed))
+        else:
+            if send_prime_cmd_slot:
+                await pj.show_png(prime_png, name=send_prime_cmd_slot)
+            await pj.show_gif(out, speed, name=cached_slot)
+
+        if prime_name:
+            _gif_prime[cached_slot] = prime_name
+        _touch_slot_lru(cached_slot, is_gif=True)
+        _active_gif_name = cached_slot
+        _active_gif_sha = gif_sha
+        _active_gif_speed = int(speed)
+        _active_img_name = ""
+        _active_img_sha = ""
+        _gif_staged_at.pop(cached_slot, None)
+        return {
+            "name": cached_slot,
+            "primed": primed,
+            "prime_name": prime_name or None,
+            "cached": True,
+            "noop": False,
+        }
+
+    # 3) Cache miss -> allocate LRU slot(s), upload (using v2.9.0 fast binary when available), and record SHA.
+    name = _next_gif_slot()
+    _evict_slot(name)
+    primed = False
+    prime_name = ""
+    cached_prime_slot: Optional[str] = None
+    already_showing_prime = False
+
+    if need_prime and prime_png:
+        if _active_img_name and _img_slot_sha.get(_active_img_name) == prime_sha:
+            prime_name = _active_img_name
+            already_showing_prime = True
+        else:
+            cached_prime_slot = _find_cached_img_slot(prime_sha, exclude=(_active_img_name,))
+            if cached_prime_slot and cached_prime_slot in _slots_need_verify:
+                if not await _verify_panel_file_exists(pj, cached_prime_slot):
+                    _evict_slot(cached_prime_slot)
+                    cached_prime_slot = None
+                else:
+                    _slots_need_verify.discard(cached_prime_slot)
+            if cached_prime_slot:
+                prime_name = cached_prime_slot
+            else:
+                prime_name = _next_img_slot()
+                _evict_slot(prime_name)
+
+    if isinstance(pj, GatewayPanelClient) and pj.supports_fast_media():
+        fast_prime_name = "" if already_showing_prime else prime_name
+        fast_prime_bytes = b"" if (already_showing_prime or cached_prime_slot) else prime_png
+        fast_res = await pj.show_media_fast(
+            name,
+            out,
+            gif_sha,
+            speed,
+            prime_name=fast_prime_name,
+            prime_data=fast_prime_bytes,
+            prime_sha=prime_sha,
+        )
+        if fast_res is not None:
+            if prime_name and prime_sha and not cached_prime_slot and not already_showing_prime:
+                _record_img_slot(prime_name, prime_sha)
+            _record_gif_slot(name, gif_sha, prime_name)
+            _active_gif_name = name
+            _active_gif_sha = gif_sha
+            _active_gif_speed = int(speed)
+            _active_img_name = ""
+            _active_img_sha = ""
+            _gif_staged_at.pop(name, None)
+            if prime_name:
+                _img_staged_at.pop(prime_name, None)
+            return {
+                "name": name,
+                "primed": bool(prime_name),
+                "prime_name": prime_name or None,
+                "cached": False,
+                "noop": False,
+                "l2_hit": bool(fast_res.get("l2_hit")),
+            }
+
+    if need_prime and prime_png:
+        if already_showing_prime:
+            primed = True
+        elif cached_prime_slot and has_low_level:
+            await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(cached_prime_slot))
+            _active_img_name = cached_prime_slot
+            _active_img_sha = prime_sha
+            _active_gif_name = ""
+            _active_gif_sha = ""
+            _active_gif_speed = -1
+            _img_staged_at.pop(cached_prime_slot, None)
+            _touch_slot_lru(cached_prime_slot, is_gif=False)
+            primed = True
+        else:
             show_png_fn = getattr(pj, "show_png", None)
             if show_png_fn is not None:
                 await show_png_fn(prime_png, name=prime_name)
             else:
                 await pj.upload(prime_name, prime_png)
                 await pj._send_cmd(P.Cmd.SHOW_IMG, P.show_img_payload(prime_name))
+            _record_img_slot(prime_name, prime_sha)
             _active_img_name = prime_name
+            _active_img_sha = prime_sha
             _active_gif_name = ""
+            _active_gif_sha = ""
+            _active_gif_speed = -1
             _img_staged_at.pop(prime_name, None)
             primed = True
-    name = _next_gif_slot()
+
     show_gif_fn = getattr(pj, "show_gif", None)
     if show_gif_fn is not None:
         await show_gif_fn(out, speed, name=name)
     else:
         await pj.upload(name, out)
         await pj._send_cmd(P.Cmd.SHOW_GIF, P.show_gif_payload(name, speed))
+    _record_gif_slot(name, gif_sha, prime_name)
     _active_gif_name = name
+    _active_gif_sha = gif_sha
+    _active_gif_speed = int(speed)
     _active_img_name = ""
+    _active_img_sha = ""
     _gif_staged_at.pop(name, None)
-    return {"name": name, "primed": primed, "prime_name": prime_name or None}
+    return {
+        "name": name,
+        "primed": primed,
+        "prime_name": prime_name or None,
+        "cached": False,
+        "noop": False,
+    }
 
 
 @app.post("/gif")
@@ -1378,9 +1865,12 @@ async def stage(file: UploadFile = File(...), kind: str = Form("image"),
                     prime_name = _next_img_slot()
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(400, f"cannot read gif first frame: {e}")
+        _evict_slot(name)
         await pj.upload(name, payload)
         if kind == "gif" and prime_payload is not None:
+            _evict_slot(prime_name)
             await pj.upload(prime_name, prime_payload)
+            _record_img_slot(prime_name, _sha256_hex(prime_payload))
             _img_staged_at[prime_name] = time.time()
             old_prime = _gif_prime.get(name)
             if old_prime and old_prime != prime_name:
@@ -1389,8 +1879,10 @@ async def stage(file: UploadFile = File(...), kind: str = Form("image"),
         elif kind == "gif":
             _gif_prime.pop(name, None)
         if kind == "gif":
+            _record_gif_slot(name, _sha256_hex(payload), prime_name)
             _gif_staged_at[name] = time.time()
         else:
+            _record_img_slot(name, _sha256_hex(payload))
             _img_staged_at[name] = time.time()
         return {"ok": True, "kind": kind, "name": name, "bytes": len(payload),
                 "speed": speed, "prime_name": prime_name or None,
@@ -1409,7 +1901,7 @@ async def show_staged(req: ShowReq):
         raise HTTPException(400, "bad staged media name")
 
     async def work(pj: PixelJoy):
-        global _active_img_name, _active_gif_name
+        global _active_img_name, _active_gif_name, _active_img_sha, _active_gif_sha, _active_gif_speed
         primed = False
         prime_ack = None
         if req.kind == "gif":
@@ -1423,20 +1915,29 @@ async def show_staged(req: ShowReq):
                     prime_ack = True
                 primed = True
                 _active_img_name = prime_name
+                _active_img_sha = _img_slot_sha.get(prime_name, "")
                 _active_gif_name = ""
+                _active_gif_sha = ""
+                _active_gif_speed = -1
                 _img_staged_at.pop(prime_name, None)
             acked = await _send_cmd_acked(
                 pj, P.Cmd.SHOW_GIF, P.show_gif_payload(req.name, req.speed))
             if prime_ack is False:
                 acked = False
             _active_gif_name = req.name
+            _active_gif_sha = _gif_slot_sha.get(req.name, "")
+            _active_gif_speed = int(req.speed)
             _active_img_name = ""
+            _active_img_sha = ""
             _gif_staged_at.pop(req.name, None)
         else:
             acked = await _send_cmd_acked(
                 pj, P.Cmd.SHOW_IMG, P.show_img_payload(req.name))
             _active_img_name = req.name
+            _active_img_sha = _img_slot_sha.get(req.name, "")
             _active_gif_name = ""
+            _active_gif_sha = ""
+            _active_gif_speed = -1
             _img_staged_at.pop(req.name, None)
         return {"ok": True, "kind": req.kind, "name": req.name,
                 "primed": primed, "acked": acked}
@@ -1546,6 +2047,7 @@ async def gateway_set_config(req: GatewayConfigReq):
                 log.info("gateway IP changed; reconnecting panel via new gateway")
                 panel.pj = None
                 panel.firmware = None
+                _reset_slot_state()
     out = await _gateway_public_status()
     gw = out.get("gateway") or {}
     gwp = gw.get("panel") if isinstance(gw, dict) else None
@@ -1652,6 +2154,7 @@ async def gateway_ota(file: UploadFile = File(...)):
     async with panel.lock:
         panel.pj = None
         panel.firmware = None
+        _reset_slot_state()
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=8.0)) as hc:
             r = await hc.post(

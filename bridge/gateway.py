@@ -20,7 +20,11 @@ import httpx
 
 log = logging.getLogger("kled-bridge")
 
-SYSTEM_KEYS = ("fw", "chip", "mac", "ip", "rssi", "adopted", "panel", "scanning", "uptime", "auto_alarm", "ota")
+SYSTEM_KEYS = (
+    "fw", "chip", "display", "mac", "ip", "rssi", "adopted", "panel",
+    "scanning", "uptime", "auto_alarm", "auto_sleep", "ota",
+    "heap", "psram_free", "psram_size", "fast_media",
+)
 
 
 class GatewayError(RuntimeError):
@@ -136,6 +140,62 @@ class GatewayHttpClient:
             dt = time.time() - t0
             if dt > 1.5:
                 log.info("gateway call %s took %.2fs", op, dt)
+
+    async def post_binary(
+        self,
+        path: str,
+        body: bytes,
+        params: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+        timeout: float = 20.0,
+    ) -> dict:
+        """Stream raw binary media to a v2.9.0+ gateway endpoint (e.g. POST /panel/show_media)."""
+        if not self.base_url:
+            raise GatewayError("IP шлюза не указан", "offline")
+        t0 = time.time()
+        req_headers = {
+            "Content-Type": "application/octet-stream",
+            "Connection": "close",
+            **(headers or {}),
+        }
+        async with self._lock:
+            try:
+                r = await self._client.post(
+                    self.base_url + path,
+                    params=params,
+                    content=body,
+                    headers=req_headers,
+                    timeout=httpx.Timeout(timeout + 8.0, connect=4.0),
+                )
+            except httpx.HTTPError as e:
+                self.online = False
+                self.last_error = f"нет связи со шлюзом {gateway_host(self.base_url)} ({e.__class__.__name__})"
+                raise GatewayError(self.last_error, "offline") from e
+        dt = time.time() - t0
+        if dt > 1.5:
+            log.info("gateway binary %s (%d B) took %.2fs", path, len(body), dt)
+        if r.status_code == 404:
+            raise GatewayError(f"шлюз не поддерживает {path}", "unsupported")
+        if r.status_code != 200:
+            self.online = False
+            self.last_error = f"шлюз ответил HTTP {r.status_code}"
+            raise GatewayError(self.last_error, "gateway")
+        try:
+            res = r.json()
+        except Exception as e:  # noqa: BLE001
+            raise GatewayError("шлюз вернул некорректный ответ", "gateway") from e
+        if not isinstance(res, dict):
+            raise GatewayError("шлюз вернул некорректный ответ", "gateway")
+        if not res.get("ok", False):
+            raise GatewayError(str(res.get("error") or f"gateway {path} failed"), str(res.get("kind") or "device"))
+        self._absorb(res)
+        if self.info:
+            self.info["adopted"] = True
+        now = time.time()
+        self.online = True
+        self.last_ok = now
+        self.last_error = ""
+        return res
 
     async def status(self, timeout: float = 6.0) -> dict:
         if not self.base_url:

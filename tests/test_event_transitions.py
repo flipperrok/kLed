@@ -523,36 +523,32 @@ class EventSeamlessDirectRotationTest(unittest.IsolatedAsyncioTestCase):
                         tmp, [NY, XMAS], base_now,
                         image_delay=image_delay, gif_delay=gif_delay, duration=8,
                     ) as sc:
-                        # 1) NY scrolling title -> NY 8s hardware count_gif (1 upload, 0 BLE during 8s!) -> XMAS title
+                        # 1) NY scrolling title -> NY 8s hardware count_gif (1 upload, 0 BLE during 8s!)
+                        #    -> XMAS single combined >=24h event.gif (Title -> Icon & 6 days in 1 GIF!)
                         self.assertTrue(await sc.tick_until(
-                            lambda st: st.get("idx") == 1 and st.get("sub_stage") == "title"
+                            lambda st: st.get("idx") == 1 and st.get("sub_stage") == "days"
                         ))
                         cnt_calls = [c for c in sc.bridge.displays if c["name"] == "event_count.gif"]
                         self.assertEqual(len(cnt_calls), 1, "8s countdown must be 1 local hardware GIF, not 8 PNGs")
                         base_f, base_d, _tail = _base_frames_delays(cnt_calls[0]["data"])
                         self.assertEqual(len(base_f), 8)
                         self.assertEqual(base_d[1:], [1000] * 7)
-                        # First visible frame of XMAS title illuminates right after count_gif ends (no 2s freeze).
+                        # First visible prime frame of XMAS illuminates right after count_gif ends (no 2s freeze).
                         xmas_call = sc.bridge.displays[-1]
+                        self.assertEqual(xmas_call["name"], "event.gif")
                         self.assertLessEqual(
                             xmas_call["first_visible_at"] - (cnt_calls[0]["end"] + cnt_calls[0]["expected_s"]),
                             image_delay + 0.08,
                         )
+                        xmas_shown = float(extras.load_events().get("shown_at") or 0.0)
 
-                        # 2) XMAS ("Рождество") scrolls 100% to completion before days_gif starts.
-                        xmas_title_shown = float(extras.load_events().get("shown_at") or 0.0)
-                        self.assertTrue(await sc.tick_until(
-                            lambda st: st.get("idx") == 1 and st.get("sub_stage") == "days"
-                        ))
-                        days_call = sc.bridge.displays[-1]
-                        self.assertEqual(days_call["name"], "event.gif")
-                        self.assertGreaterEqual(days_call["start"] - xmas_title_shown, xmas_scroll_s - 1e-3)
-
-                        # 3) Rotate back to NY title cleanly.
+                        # 2) Rotate back to NY title only AFTER full XMAS (title scroll + 8s days) finishes.
                         self.assertTrue(await sc.tick_until(
                             lambda st: st.get("idx") == 0 and st.get("sub_stage") == "title",
                             max_ticks=1500,
                         ))
+                        ny_back_call = sc.bridge.displays[-1]
+                        self.assertGreaterEqual(ny_back_call["start"] - xmas_shown, xmas_scroll_s + 8.0 - 1e-3)
                         self.assertEqual(sc.bridge.stage_calls, [])
                         self.assertEqual(sc.bridge.frozen_early, [])
 
@@ -682,7 +678,7 @@ class EventSeamlessDirectRotationTest(unittest.IsolatedAsyncioTestCase):
                     await sc.settle()
                     sc._record(extras.load_events())
                     sc.clock.t += 0.1
-                self.assertIn((1, "title"), [h["state"] for h in sc.history])
+                self.assertIn((1, "days"), [h["state"] for h in sc.history])
                 self.assertEqual(sc.bridge.stage_calls, [])
                 self.assertEqual(sc.bridge.frozen_early, [])
 
@@ -703,27 +699,38 @@ class BridgeDirectSlotAndPrimeTest(unittest.IsolatedAsyncioTestCase):
         self.b.panel.pj, self.b.panel.found, self.b.panel.lock = self.old_pj, self.old_found, self.old_lock
         self.b._reset_slot_state()
 
-    async def test_gif_to_gif_automatically_primes_show_img_and_rotates_four_slots(self):
+    async def test_gif_to_gif_automatically_primes_show_img_and_rotates_eight_slots_with_sha_cache(self):
         from starlette.datastructures import Headers, UploadFile
-        gif = extras.build_event_days_screen_media(XMAS, CFG, 7, False, "ru")["gif"]
+        gifs = [extras.build_event_days_screen_media(XMAS, CFG, d, False, "ru")["gif"] for d in range(1, 10)]
         gif_names = []
-        for i in range(5):
-            up = UploadFile(file=io.BytesIO(gif), filename="event.gif", headers=Headers({}))
+        for i, g_bytes in enumerate(gifs):
+            up = UploadFile(file=io.BytesIO(g_bytes), filename="event.gif", headers=Headers({}))
             res = await self.b.gif(file=up, speed=600, raw=True)
             gif_names.append(res["name"])
             if i >= 1:
                 self.assertTrue(res["primed"], "consecutive GIF->GIF must prime via SHOW_IMG on AC6951C")
-        self.assertEqual(gif_names, ["dyn000001", "dyn000002", "dyn000003", "dyn000004", "dyn000001"])
-        # Verify sequence on panel: GIF 1, then IMG prime -> GIF 2, IMG prime -> GIF 3, ...
-        kinds = [op for op, _name in self.pj.sequence]
-        self.assertEqual(kinds, ["gif", "img", "gif", "img", "gif", "img", "gif", "img", "gif"])
+        self.assertEqual(
+            gif_names,
+            [
+                "dyn000001", "dyn000002", "dyn000003", "dyn000004",
+                "dyn000005", "dyn000006", "dyn000007", "dyn000008",
+                "dyn000001",
+            ],
+        )
+        # Repeating the currently active GIF is a zero-command no-op.
+        seq_before = len(self.pj.sequence)
+        same_up = UploadFile(file=io.BytesIO(gifs[-1]), filename="event.gif", headers=Headers({}))
+        same_res = await self.b.gif(file=same_up, speed=600, raw=True)
+        self.assertTrue(same_res["cached"])
+        self.assertTrue(same_res["noop"])
+        self.assertEqual(len(self.pj.sequence), seq_before)
 
         # Custom prime_b64 override primes exact supplied PNG bytes even from non-GIF mode.
         self.b._reset_slot_state()
         self.pj.sequence.clear()
         self.pj.last_png = b""
         custom_png = extras._encode_png(extras.render_event_countdown_frame(NY, CFG, 85))
-        up2 = UploadFile(file=io.BytesIO(gif), filename="event_cont.gif", headers=Headers({}))
+        up2 = UploadFile(file=io.BytesIO(gifs[0]), filename="event_cont.gif", headers=Headers({}))
         res2 = await self.b.gif(
             file=up2, speed=600, raw=True, prime=True,
             prime_b64=base64.b64encode(custom_png).decode("ascii"),

@@ -764,6 +764,13 @@
               <div class="gw-item"><span class="gw-k">Прошивка</span><span class="gw-v" id="gwFw">—</span></div>
               <div class="gw-item"><span class="gw-k">MAC шлюза</span><span class="gw-v" id="gwMac">—</span></div>
             </div>
+            <div class="wf-improv-box" id="gwUpdateBox" style="display:none;margin-top:12px">
+              <div class="lbl micro" id="gwUpdateTitle" style="margin-bottom:8px">Доступно обновление прошивки по Wi‑Fi</div>
+              <div class="wf-row">
+                <select id="gwUpdateBoard" class="grow"></select>
+                <button class="btn primary" id="gwUpdateOtaBtn" type="button">Обновить по Wi‑Fi</button>
+              </div>
+            </div>
             <div class="gw-panels" id="gwDevices" style="display:none"></div>
             <div class="field" style="margin-top:12px">
               <label class="lbl micro">Соединение с панелью</label>
@@ -778,7 +785,7 @@
           <div class="settings-card gw-card webflash-card">
             <div class="gw-head">
               <div class="lbl micro">Прошивка ESP32 по USB из браузера (1 клик · Web Serial)</div>
-              <span class="hint" id="wfVerBadge">v2.8.2 · Improv Wi‑Fi</span>
+              <span class="hint" id="wfVerBadge">v2.9.0 · Improv Wi‑Fi</span>
             </div>
             <div class="hint" style="margin:0 0 12px 0">Подключите любую плату ESP32 USB‑кабелем к этому компьютеру, выберите профиль и нажмите «Прошить по USB» (Chrome / Edge / Brave). Установка Python и PlatformIO не требуется.</div>
             <div class="wf-row">
@@ -789,6 +796,7 @@
               <button class="btn primary" id="wfFlashBtn" type="button">Прошить по USB</button>
               <button class="btn" id="wfImprovBtn" type="button" title="Передать SSID и пароль Wi‑Fi подключённой по USB плате">Настроить Wi‑Fi по USB</button>
               <a class="btn ghost" id="wfDownloadLink" href="/api/gateway/webflash/esp32-headless/factory.bin" download>Скачать .bin</a>
+              <a class="btn ghost" id="wfDownloadOtaLink" href="/api/gateway/webflash/esp32-headless/ota.bin" download>OTA .bin</a>
             </div>
             <div id="wfProgressWrap" style="display:none;margin-top:12px">
               <div class="lbl-row"><span class="hint" id="wfStatusText">Подготовка…</span><span class="val" id="wfPct">0 %</span></div>
