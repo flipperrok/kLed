@@ -485,9 +485,9 @@ class V018BugfixesAndFirmwareCatalogTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_show.status_code, 200)
                     self.assertTrue(extras.load_events()["active"])
 
-                    # 4) Version & WebFlash OTA endpoints expose kLed 0.19.0 and valid 0xE9 OTA binary.
+                    # 4) Version & WebFlash OTA endpoints expose kLed 0.19.1 and valid 0xE9 OTA binary.
                     ver = (await client.get("/api/version")).json()
-                    self.assertEqual(ver["version"], "0.19.0")
+                    self.assertEqual(ver["version"], "0.19.1")
                     cat = (await client.get("/api/gateway/webflash/catalog")).json()
                     self.assertEqual(cat["fw_version"], "2.9.0")
                     ota_resp = await client.get("/api/gateway/webflash/lilygo-t3s3-epaper/ota.bin")
